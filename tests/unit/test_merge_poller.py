@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from apps.code_review_pipeline.merge_poller import MergePoller
@@ -45,17 +47,47 @@ class _FakeGitHub:
         return self._ci_status
 
 
+class _ExternalGitHub:
+    """可控 PR 合并/关闭状态的假 GitHub，同时记录 CI 是否被读取。"""
+
+    def __init__(
+        self,
+        prs: dict[int, dict[str, Any] | Exception] | None = None,
+        *,
+        ci_status: CiStatus | None = None,
+    ) -> None:
+        self._prs = prs or {}
+        self._ci_status = ci_status or CiStatus(state=CI_SUCCESS)
+        self.pr_calls: list[int] = []
+        self.ci_calls: list[str] = []
+
+    async def get_pr(self, repo, pr_number: int) -> dict[str, Any]:
+        self.pr_calls.append(pr_number)
+        pr = self._prs.get(pr_number, {"state": "open"})
+        if isinstance(pr, Exception):
+            raise pr
+        return pr
+
+    async def get_ci_status(self, repo, ref: str) -> CiStatus:
+        self.ci_calls.append(ref)
+        return self._ci_status
+
+
 def _make_record(
     state: str = MergeState.WATCHING.value,
     repo: str = "owner/repo",
     pr_number: int = 42,
     head_sha: str = "abc123",
+    approver: str = "",
+    merged_sha: str = "",
 ) -> MergeRecord:
     return MergeRecord(
         repo=repo,
         pr_number=pr_number,
         head_sha=head_sha,
         state=state,
+        approver=approver,
+        merged_sha=merged_sha,
     )
 
 
@@ -248,3 +280,239 @@ async def test_awaiting_approval_does_not_starve_other_records() -> None:
     result = await poller.poll_once()
 
     assert [r.pr_number for r in result.approvals] == [2]
+
+
+_EXTERNAL_SHA = "4e2852eabcdef0123456789"
+_MERGED_PR = {
+    "merged": True,
+    "state": "closed",
+    "merge_commit_sha": _EXTERNAL_SHA,
+}
+_CLOSED_PR = {"merged": False, "state": "closed", "merge_commit_sha": None}
+_OPEN_PR = {"merged": False, "state": "open", "merge_commit_sha": None}
+
+
+@pytest.mark.asyncio
+async def test_t1_awaiting_approval_external_merge_supersedes() -> None:
+    """T1：待批时 PR 已在通道外合并 → superseded，不再发审批卡。"""
+    store = MergeStore()
+    record = _make_record(state=MergeState.AWAITING_APPROVAL.value)
+    store.save(record)
+    github = _ExternalGitHub({42: _MERGED_PR})
+
+    result = await MergePoller(store, github).poll_once()
+
+    assert result.approvals == ()
+    assert result.ci_failures == ()
+    assert len(result.external_resolutions) == 1
+    resolution = result.external_resolutions[0]
+    assert resolution.outcome == "superseded"
+    assert "未经本通道审批" in resolution.detail
+    assert _EXTERNAL_SHA in resolution.detail
+
+    updated = store.get(record.identity)
+    assert updated is not None
+    assert updated.state == MergeState.SUPERSEDED.value
+    assert "未经本通道审批" in updated.failure_reason
+    assert _EXTERNAL_SHA in updated.failure_reason
+    assert updated.transitions[-1]["from"] == MergeState.AWAITING_APPROVAL.value
+    assert updated.transitions[-1]["action"] == "supersede"
+    assert updated.transitions[-1]["to"] == MergeState.SUPERSEDED.value
+    # 命中外部合并后本轮不再读 CI、不进审批集合。
+    assert github.ci_calls == []
+    assert store.list_open() == []
+
+
+@pytest.mark.asyncio
+async def test_t2_merging_external_merge_completes_with_external_sha() -> None:
+    """T2：merging 期间外部合并是成功 → merged + 外部 sha + 空 approver。"""
+    store = MergeStore()
+    record = _make_record(state=MergeState.MERGING.value)
+    store.save(record)
+    github = _ExternalGitHub({42: _MERGED_PR})
+
+    result = await MergePoller(store, github).poll_once()
+
+    assert result.approvals == ()
+    assert len(result.external_resolutions) == 1
+    resolution = result.external_resolutions[0]
+    assert resolution.outcome == "merged"
+    assert resolution.detail == _EXTERNAL_SHA
+
+    updated = store.get(record.identity)
+    assert updated is not None
+    assert updated.state == MergeState.MERGED.value
+    assert updated.merged_sha == _EXTERNAL_SHA
+    assert updated.approver == ""
+    assert updated.failure_reason == (
+        f"外部合并，未经本通道审批（sha {_EXTERNAL_SHA}）"
+    )
+    assert updated.transitions[-1]["from"] == MergeState.MERGING.value
+    assert updated.transitions[-1]["action"] == "complete"
+    assert updated.transitions[-1]["to"] == MergeState.MERGED.value
+    assert github.ci_calls == []
+    assert store.list_open() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "expected_state", "expected_outcome", "expected_reason"),
+    [
+        (
+            MergeState.AWAITING_APPROVAL.value,
+            MergeState.SUPERSEDED.value,
+            "superseded",
+            "PR 已在 GitHub 侧关闭，未经本通道审批",
+        ),
+        (
+            MergeState.WATCHING.value,
+            MergeState.FAILED.value,
+            "failed",
+            "PR 已在 GitHub 侧关闭，未经本通道审批",
+        ),
+        (
+            MergeState.CI_FAILED.value,
+            MergeState.FAILED.value,
+            "failed",
+            "PR 已在 GitHub 侧关闭，未经本通道审批",
+        ),
+        (
+            MergeState.MERGING.value,
+            MergeState.FAILED.value,
+            "failed",
+            "PR 已在 GitHub 侧关闭，未经本通道合并",
+        ),
+    ],
+)
+async def test_t3_closed_without_merge_maps_by_state(
+    state: str,
+    expected_state: str,
+    expected_outcome: str,
+    expected_reason: str,
+) -> None:
+    """T3：PR 关闭但未合并，按当前状态落 superseded / failed。"""
+    store = MergeStore()
+    record = _make_record(state=state)
+    store.save(record)
+    github = _ExternalGitHub({42: _CLOSED_PR})
+
+    result = await MergePoller(store, github).poll_once()
+
+    assert len(result.external_resolutions) == 1
+    resolution = result.external_resolutions[0]
+    assert resolution.outcome == expected_outcome
+    assert resolution.detail == expected_reason
+    updated = store.get(record.identity)
+    assert updated is not None
+    assert updated.state == expected_state
+    assert updated.failure_reason == expected_reason
+    assert github.ci_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state", [MergeState.WATCHING.value, MergeState.CI_FAILED.value]
+)
+async def test_t4_open_states_merged_go_failed_with_external_sha(
+    state: str,
+) -> None:
+    """T4：观察/CI 失败期间被外部合并 → failed，reason 含外部 sha。"""
+    store = MergeStore()
+    record = _make_record(state=state)
+    store.save(record)
+    github = _ExternalGitHub({42: _MERGED_PR})
+
+    result = await MergePoller(store, github).poll_once()
+
+    assert result.approvals == ()
+    assert len(result.external_resolutions) == 1
+    assert result.external_resolutions[0].outcome == "failed"
+    updated = store.get(record.identity)
+    assert updated is not None
+    assert updated.state == MergeState.FAILED.value
+    assert f"外部 sha {_EXTERNAL_SHA}" in updated.failure_reason
+    assert store.list_open() == []
+
+
+@pytest.mark.asyncio
+async def test_t5_get_pr_error_only_warns_and_ci_still_runs(caplog) -> None:
+    """T5：读 PR 失败只告警、状态不变，CI 逻辑与其他记录照跑。"""
+    store = MergeStore()
+    broken = _make_record(pr_number=1, head_sha="sha1")
+    merged = _make_record(pr_number=2, head_sha="sha2")
+    store.save(broken)
+    store.save(merged)
+    github = _ExternalGitHub(
+        {1: RuntimeError("404 not found"), 2: _MERGED_PR}
+    )
+
+    with caplog.at_level("WARNING", logger="moa.merge_poller"):
+        result = await MergePoller(store, github).poll_once()
+
+    assert "PR read failed" in caplog.text
+    # 读失败的那条按 CI 原逻辑推进（CI 绿 → awaiting_approval）。
+    broken_updated = store.get(broken.identity)
+    assert broken_updated is not None
+    assert broken_updated.state == MergeState.AWAITING_APPROVAL.value
+    assert [r.pr_number for r in result.approvals] == [1]
+    # 另一条记录仍被复查并终结。
+    merged_updated = store.get(merged.identity)
+    assert merged_updated is not None
+    assert merged_updated.state == MergeState.FAILED.value
+    assert [r.record.pr_number for r in result.external_resolutions] == [2]
+    assert github.ci_calls == ["sha1"]
+    assert github.pr_calls == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_t6_double_without_get_pr_does_not_raise() -> None:
+    """T6：只实现 get_ci_status 的旧替身不触发 AttributeError。"""
+    store = MergeStore()
+    record = _make_record()
+    store.save(record)
+    github = _FakeGitHub(CiStatus(state=CI_SUCCESS))
+    assert not hasattr(github, "get_pr")
+
+    result = await MergePoller(store, github).poll_once()
+
+    assert result.external_resolutions == ()
+    assert [r.pr_number for r in result.approvals] == [42]
+    assert store.get(record.identity).state == (
+        MergeState.AWAITING_APPROVAL.value
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_pr_is_reviewed_at_most_once_per_round() -> None:
+    """R4：同一 PR 每轮最多复查一次 get_pr（多条记录共用结果）。"""
+    store = MergeStore()
+    store.save(_make_record(head_sha="sha-old"))
+    store.save(_make_record(head_sha="sha-new"))
+    github = _ExternalGitHub({42: _OPEN_PR})
+
+    result = await MergePoller(store, github).poll_once()
+
+    assert github.pr_calls == [42]
+    assert {r.head_sha for r in result.approvals} == {"sha-old", "sha-new"}
+
+
+@pytest.mark.asyncio
+async def test_external_merge_with_empty_sha_omits_sha_segment() -> None:
+    """外部 sha 为空时写空、reason 省略 sha 段，不伪造。"""
+    store = MergeStore()
+    record = _make_record(state=MergeState.AWAITING_APPROVAL.value)
+    store.save(record)
+    github = _ExternalGitHub(
+        {42: {"merged": True, "state": "closed", "merge_commit_sha": None}}
+    )
+
+    result = await MergePoller(store, github).poll_once()
+
+    assert result.external_resolutions[0].detail == (
+        "PR 已在 GitHub 侧合并，未经本通道审批"
+    )
+    updated = store.get(record.identity)
+    assert updated is not None
+    assert updated.failure_reason == (
+        "PR 已在 GitHub 侧合并，未经本通道审批"
+    )
