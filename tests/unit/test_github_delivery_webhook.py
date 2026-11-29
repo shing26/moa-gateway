@@ -634,3 +634,53 @@ def test_opened_sends_card_and_holds_claim(
     assert len(notifier.opened) == 1
     assert state.claimed
     assert state.released == []
+
+
+def test_f3_synchronize_claims_entry_card_so_reconcile_keeps_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F3：synchronize 刻意不发进入卡 → 对账不得把它标成"对账补发"。"""
+    import asyncio
+
+    from app.routes import github_delivery as route
+    from apps.code_review_pipeline import reconcile as governance
+
+    class _OpenGitHub:
+        async def list_open_pulls(self, repo: Any) -> list[dict[str, Any]]:
+            return [
+                {
+                    "number": 26,
+                    "title": "T",
+                    "html_url": "u",
+                    "head": {"sha": "cafe1111dead"},
+                }
+            ]
+
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _FakeDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    monkeypatch.setattr(settings, "governance_repos", ("shing26/moa-gateway",))
+    monkeypatch.setattr(route, "_delivery_state", lambda: state)
+    client = app_client(app)
+
+    response = _post(client, _pr_payload("synchronize", 26, "cafe1111dead"))
+
+    assert response.status_code == 202
+    assert notifier.opened == []
+    key = governance.card_claim_key("shing26/moa-gateway", 26, "cafe1111dead")
+    assert key in state.claimed
+
+    result = asyncio.run(
+        governance.reconcile_once(
+            _OpenGitHub(),
+            store,
+            notifier,
+            ("shing26/moa-gateway",),
+            state=state,
+        )
+    )
+
+    assert result.backfilled == 0
+    assert notifier.opened == []
+    assert state.claimed == {key}

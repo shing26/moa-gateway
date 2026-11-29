@@ -24,8 +24,10 @@ from typing import Any
 
 from app.config import settings
 from apps.code_review_pipeline.merge_state import (
+    InvalidMergeTransition,
     MergeAction,
     MergeState,
+    can,
     initial_transition,
 )
 from apps.code_review_pipeline.merge_store import MergeRecord
@@ -179,6 +181,34 @@ async def release_card(
     if state is None:
         return
     await state.release(card_claim_key(repo, pr_number, head_sha))
+
+
+async def mark_entry_card_skipped(
+    state: DeliveryState | None,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    *,
+    ttl_s: int | None = None,
+) -> None:
+    """占住发卡 claim 但不发卡（F3）：``synchronize`` 的进入卡是刻意不发的。
+
+    不占住 claim 的话，下一轮对账会把这条 ``watching`` 记录当成"发卡失败"，
+    给它补一张写着"来源: 对账补发（webhook 可能漏投）"的卡——那是假指控。
+    ``claim_card`` 本身已 fail-open，这里只兜住自定义 state 的异常并告警。
+    """
+    if state is None:
+        return
+    try:
+        await claim_card(state, repo, pr_number, head_sha, ttl_s=ttl_s)
+    except Exception:  # noqa: BLE001 - 占位失败只告警；下一轮最坏是多一张补发卡
+        logger.warning(
+            "failed to mark entry card skipped for %s#%s@%s",
+            repo,
+            pr_number,
+            head_sha,
+            exc_info=True,
+        )
 
 
 async def send_entry_card(
@@ -357,6 +387,22 @@ async def reconcile_once(
             if same_identity is None:
                 # C6：head 变了 → 旧记录 supersede，再按新 sha 建记录。
                 for old in same_pr:
+                    current = MergeState(old.state)
+                    if current is MergeState.MERGING:
+                        # F1：merging 的结论由 poller 的外部复查决定，对账不发明
+                        # 合并/作废结论（MERGING 也不接受 SUPERSEDE）。
+                        logger.info(
+                            "reconcile: %s is merging; leave it to poller",
+                            old.task_key,
+                        )
+                        continue
+                    if not can(current, MergeAction.SUPERSEDE):
+                        logger.info(
+                            "reconcile: %s cannot be superseded from %s; skip",
+                            old.task_key,
+                            current.value,
+                        )
+                        continue
                     actions.append(
                         ReconcileAction(
                             kind="supersede",
@@ -366,13 +412,23 @@ async def reconcile_once(
                             state=MergeState.SUPERSEDED.value,
                         )
                     )
+                    superseded += 1
                     if dry_run:
                         continue
-                    updated = store.transition(
-                        old.identity, MergeAction.SUPERSEDE, at=at
-                    )
+                    try:
+                        updated = store.transition(
+                            old.identity, MergeAction.SUPERSEDE, at=at
+                        )
+                    except InvalidMergeTransition:
+                        # can() 判的是快照：别的写入者可能已抢先迁移该记录。
+                        # 单条记录失败不影响本轮其它记录（F1）。
+                        logger.warning(
+                            "reconcile: supersede raced for %s; skip",
+                            old.task_key,
+                            exc_info=True,
+                        )
+                        continue
                     await _safe_resolved(notifier, updated, "superseded")
-                    superseded += 1
 
                 record = MergeRecord(
                     repo=repo_spec,
@@ -428,7 +484,23 @@ async def reconcile_once(
         for record in records:
             if record.pr_number in open_by_number:
                 continue
-            pr = await github.get_pr(repo, record.pr_number)
+            if MergeState(record.state) is MergeState.MERGING:
+                # F1：merging → COMPLETE / FAIL 的语义归 merge_poller
+                # （_external_resolution），对账重复实现会写出与它矛盾的结论。
+                logger.info(
+                    "reconcile: %s is merging; leave it to poller",
+                    record.task_key,
+                )
+                continue
+            try:
+                pr = await github.get_pr(repo, record.pr_number)
+            except Exception:  # noqa: BLE001 - 读 PR 失败≠合并/关闭：只告警跳过该记录
+                logger.warning(
+                    "reconcile: PR read failed for %s; skip",
+                    record.task_key,
+                    exc_info=True,
+                )
+                continue
             merged = bool(pr.get("merged"))
             pr_state = str(pr.get("state") or "").lower()
             if merged:
@@ -441,6 +513,14 @@ async def reconcile_once(
                 detail = reason
             else:
                 # 竞态：列表之后刚被打开/还没同步。下一轮再看。
+                continue
+            current = MergeState(record.state)
+            if not can(current, MergeAction.FAIL):
+                logger.info(
+                    "reconcile: %s cannot fail from %s; skip",
+                    record.task_key,
+                    current.value,
+                )
                 continue
             actions.append(
                 ReconcileAction(
@@ -455,9 +535,17 @@ async def reconcile_once(
             terminated += 1
             if dry_run:
                 continue
-            updated = store.transition(
-                record.identity, MergeAction.FAIL, at=at, failure_reason=reason
-            )
+            try:
+                updated = store.transition(
+                    record.identity, MergeAction.FAIL, at=at, failure_reason=reason
+                )
+            except InvalidMergeTransition:
+                logger.warning(
+                    "reconcile: terminate raced for %s; skip",
+                    record.task_key,
+                    exc_info=True,
+                )
+                continue
             await _safe_resolved(notifier, updated, outcome, detail)
 
     return ReconcileResult(

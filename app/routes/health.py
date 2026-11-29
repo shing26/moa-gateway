@@ -146,7 +146,10 @@ async def _delivery_check() -> tuple[str, dict[str, object]]:
     if not reconcile_state.get("ok"):
         error = str(reconcile_state.get("error") or "unknown")[:60]
         return f"degraded: 上次对账失败：{error}", fields
-    max_lag = 3 * int(settings.governance_reconcile_interval_s)
+    # D5 的阈值必须与 reconcile 的常量同源，否则两处各自漂移（F4）。
+    max_lag = governance.RECONCILE_LAG_MULTIPLIER * int(
+        settings.governance_reconcile_interval_s
+    )
     if lag is not None and lag > max_lag:
         return f"degraded: 对账已 {lag:.0f}s 未运行（阈值 {max_lag}s）", fields
     return "ok", fields

@@ -256,6 +256,15 @@ def _on_synchronize(
         transitions=tuple(initial_transition(_now_iso())),
     )
     merge_store.save(record)
+    # F3：synchronize 的进入卡按契约 §4 刻意不发；先把该 sha 的 claim 占住，
+    # 否则下一轮对账会把它当成"发卡失败"补一张"来源: 对账补发"的卡（假指控）。
+    background_tasks.add_task(
+        governance.mark_entry_card_skipped,
+        _delivery_state(),
+        repo,
+        pr_number,
+        head_sha,
+    )
     notifier = _notifier()
     for old in superseded:
         background_tasks.add_task(_notify_resolved, notifier, old, "superseded")

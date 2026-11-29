@@ -7,7 +7,12 @@ from typing import Any
 import pytest
 
 from apps.code_review_pipeline import reconcile as governance
-from apps.code_review_pipeline.merge_state import MergeState, initial_transition
+from apps.code_review_pipeline.merge_state import (
+    InvalidMergeTransition,
+    MergeAction,
+    MergeState,
+    initial_transition,
+)
 from apps.code_review_pipeline.merge_store import MergeRecord, MergeStore
 
 REPO = "shing26/moa-gateway"
@@ -35,10 +40,12 @@ class FakeGitHub:
         pulls: dict[str, list[dict[str, Any]]] | None = None,
         prs: dict[tuple[str, int], dict[str, Any]] | None = None,
         error: Exception | None = None,
+        pr_errors: dict[tuple[str, int], Exception] | None = None,
     ) -> None:
         self._pulls = pulls or {}
         self._prs = prs or {}
         self._error = error
+        self._pr_errors = pr_errors or {}
         self.calls: list[tuple[str, str, int]] = []
 
     async def list_open_pulls(self, repo) -> list[dict[str, Any]]:
@@ -51,8 +58,9 @@ class FakeGitHub:
     async def get_pr(self, repo, pr_number: int) -> dict[str, Any]:
         name = f"{repo.owner}/{repo.name}"
         self.calls.append(("pr", name, pr_number))
-        if self._error is not None:
-            raise self._error
+        error = self._pr_errors.get((name, pr_number), self._error)
+        if error is not None:
+            raise error
         return dict(self._prs.get((name, pr_number), {}))
 
 
@@ -123,6 +131,18 @@ def _watching(pr_number: int = 184, sha: str = "sha-old") -> MergeRecord:
         head_sha=sha,
         transitions=tuple(initial_transition(_iso())),
     )
+
+
+def _merging(pr_number: int = 184, sha: str = "sha-old") -> MergeRecord:
+    """真的走状态机到 ``merging``，而不是直接写一个 state 字符串。"""
+    record = _watching(pr_number, sha)
+    store = MergeStore()
+    store.save(record)
+    store.transition(record.identity, MergeAction.CI_GREEN, at=_iso())
+    store.transition(record.identity, MergeAction.APPROVE, at=_iso())
+    merged = store.get(record.identity)
+    assert merged is not None and merged.state == MergeState.MERGING.value
+    return merged
 
 
 @pytest.mark.asyncio
@@ -342,6 +362,202 @@ async def test_empty_repo_list_short_circuits_without_github_calls() -> None:
 
     assert result.repos == ()
     assert github.calls == []
+
+
+# ── 修复轮 1：F1/F2/F4 ────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_f1_merging_record_is_skipped_and_round_continues() -> None:
+    """F1：merging 记录不做任何 transition；后续仓库照常处理。"""
+    store = MergeStore()
+    merging = _merging(184, "sha-old")
+    store.save(merging)
+    other = "other/repo"
+    notifier = RecordingNotifier()
+    github = FakeGitHub(
+        pulls={
+            REPO: [_pull(184, "sha-new")],
+            other: [_pull(7, "sha-7", title="other")],
+        }
+    )
+
+    result = await governance.reconcile_once(
+        github, store, notifier, (REPO, other), state=FakeDeliveryState()
+    )
+
+    assert store.get(merging.identity).state == MergeState.MERGING.value
+    assert result.superseded == 0
+    assert notifier.resolved == []
+    assert [action.kind for action in result.actions].count("supersede") == 0
+    new = store.get((REPO, 184, "sha-new"))
+    assert new is not None and new.state == MergeState.WATCHING.value
+    assert store.get((other, 7, "sha-7")) is not None
+    assert result.backfilled == 2
+    assert ("pulls", other, 0) in github.calls
+
+
+@pytest.mark.asyncio
+async def test_f1_merging_record_is_not_terminated_when_pr_leaves_open_list() -> None:
+    """F1：merging 的终态结论交 poller；对账不得用 FAIL/COMPLETE 替它裁决。"""
+    store = MergeStore()
+    merging = _merging(184, "sha-old")
+    store.save(merging)
+    notifier = RecordingNotifier()
+    github = FakeGitHub(
+        pulls={REPO: []},
+        prs={
+            (REPO, 184): {
+                "merged": True,
+                "state": "closed",
+                "merge_commit_sha": "abc123",
+            }
+        },
+    )
+
+    result = await governance.reconcile_once(
+        github, store, notifier, (REPO,), state=FakeDeliveryState()
+    )
+
+    assert store.get(merging.identity).state == MergeState.MERGING.value
+    assert result.terminated == 0
+    assert result.actions == ()
+    assert notifier.resolved == []
+    assert ("pr", REPO, 184) not in github.calls
+
+
+@pytest.mark.asyncio
+async def test_f1_get_pr_failure_skips_record_and_round_continues() -> None:
+    """F1：单条 get_pr 失败只跳过该记录，后续记录照常终结。"""
+    store = MergeStore()
+    store.save(_watching(184, "sha-a"))
+    store.save(_watching(185, "sha-b"))
+    notifier = RecordingNotifier()
+    github = FakeGitHub(
+        pulls={REPO: []},
+        prs={(REPO, 185): {"merged": True, "state": "closed", "merge_commit_sha": "x"}},
+        pr_errors={(REPO, 184): RuntimeError("404")},
+    )
+
+    result = await governance.reconcile_once(
+        github, store, notifier, (REPO,), state=FakeDeliveryState()
+    )
+
+    assert store.get((REPO, 184, "sha-a")).state == MergeState.WATCHING.value
+    assert store.get((REPO, 185, "sha-b")).state == MergeState.FAILED.value
+    assert result.terminated == 1
+    assert [item["task_key"] for item in notifier.resolved] == [f"{REPO}#185@sha-b"]
+
+
+class _RacingStore(MergeStore):
+    """第一次 supersede 被别的写入者抢先（``InvalidMergeTransition``）。"""
+
+    def __init__(self, race_identity: tuple[str, int, str]) -> None:
+        super().__init__()
+        self._race_identity = race_identity
+
+    def transition(
+        self, identity: tuple[str, int, str], action: MergeAction, *, at: str, **updates: Any
+    ) -> MergeRecord:  # type: ignore[override]
+        if identity == self._race_identity and action is MergeAction.SUPERSEDE:
+            raise InvalidMergeTransition(MergeState.WATCHING, action)
+        return super().transition(identity, action, at=at, **updates)
+
+
+@pytest.mark.asyncio
+async def test_f1_invalid_transition_on_one_record_does_not_abort_round() -> None:
+    """F1：can() 过期导致的 InvalidMergeTransition 只跳过该记录。"""
+    store = _RacingStore((REPO, 184, "sha-old"))
+    store.save(_watching(184, "sha-old"))
+    other = "other/repo"
+    other_record = MergeRecord(
+        repo=other,
+        pr_number=7,
+        head_sha="sha-7",
+        transitions=tuple(initial_transition(_iso())),
+    )
+    store.save(other_record)
+    notifier = RecordingNotifier()
+    github = FakeGitHub(
+        pulls={
+            REPO: [_pull(184, "sha-new")],
+            other: [_pull(7, "sha-7b")],
+        }
+    )
+
+    await governance.reconcile_once(
+        github, store, notifier, (REPO, other), state=FakeDeliveryState()
+    )
+
+    assert store.get((REPO, 184, "sha-old")).state == MergeState.WATCHING.value
+    assert store.get((other, 7, "sha-7")).state == MergeState.SUPERSEDED.value
+    assert store.get((other, 7, "sha-7b")) is not None
+
+
+@pytest.mark.asyncio
+async def test_f2_dry_run_counts_match_actions() -> None:
+    """F2/F5：dry-run 的三个计数与 ``actions`` 逐项相等，真实执行同值。"""
+
+    async def _run(dry_run: bool) -> Any:
+        store = MergeStore()
+        store.save(_watching(184, "sha-old"))
+        notifier = RecordingNotifier()
+        github = FakeGitHub(
+            pulls={REPO: [_pull(184, "sha-new"), _pull(185, "sha-185")]}
+        )
+        result = await governance.reconcile_once(
+            github,
+            store,
+            notifier,
+            (REPO,),
+            dry_run=dry_run,
+            state=FakeDeliveryState(),
+        )
+        kinds = [action.kind for action in result.actions]
+        assert result.backfilled == kinds.count("backfill")
+        assert result.terminated == kinds.count("terminate")
+        assert result.superseded == kinds.count("supersede")
+        return result
+
+    dry = await _run(True)
+    real = await _run(False)
+
+    assert dry.actions == real.actions
+    assert (dry.backfilled, dry.terminated, dry.superseded) == (
+        real.backfilled,
+        real.terminated,
+        real.superseded,
+    )
+    assert (dry.backfilled, dry.terminated, dry.superseded) == (2, 0, 1)
+
+
+@pytest.mark.asyncio
+async def test_f4_health_lag_threshold_comes_from_constant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F4：/healthz 的对账滞后阈值取 ``RECONCILE_LAG_MULTIPLIER``。"""
+    from datetime import UTC, datetime, timedelta
+
+    from app.config import settings
+    from app.routes import health
+
+    old_at = (datetime.now(UTC) - timedelta(seconds=1000)).isoformat()
+    state = FakeDeliveryState()
+    await state.write(governance.DELIVERY_LAST_RECEIVED_KEY, {"at": old_at})
+    await state.write(
+        governance.RECONCILE_STATE_KEY,
+        {"at": old_at, "ok": True, "backfilled": 2},
+    )
+    monkeypatch.setattr(governance, "build_delivery_state", lambda: state)
+    monkeypatch.setattr(governance, "RECONCILE_LAG_MULTIPLIER", 37)
+    monkeypatch.setattr(settings, "governance_repos", (REPO,))
+    monkeypatch.setattr(settings, "governance_reconcile_interval_s", 10)
+
+    check, fields = await health._delivery_check()
+
+    assert check.startswith("degraded")
+    assert "370s" in check
+    assert fields["last_reconcile_at"] == old_at
 
 
 class _FakeRedisClient:
