@@ -40,6 +40,12 @@ from apps.code_review_pipeline.merge_preflight import MERGE_WORKER_HEARTBEAT_KEY
 from apps.code_review_pipeline.merge_poller import MergePoller
 from apps.code_review_pipeline.merge_state import MergeState
 from apps.code_review_pipeline.notifications.merge_notifier import MergeNotifier
+from apps.code_review_pipeline.reconcile import (
+    build_delivery_state,
+    reconcile_error_summary,
+    reconcile_once,
+    write_reconcile_state,
+)
 from apps.code_review_pipeline.routing.github_client import GitHubRepo
 from apps.code_review_pipeline.routing.github_provider import build_github_client
 
@@ -94,6 +100,9 @@ class MergeWorker:
         push_card_sender=None,
         push_registry_dir: str | Path | None = None,
         run_state_of: Callable[[str], Any] | None = None,
+        reconcile_repos: tuple[str, ...] | None = None,
+        reconcile_interval_s: float | None = None,
+        delivery_state: Any | None = None,
     ) -> None:
         self._store = store
         self._github = github
@@ -110,6 +119,19 @@ class MergeWorker:
         self._push_card_sender = push_card_sender
         self._push_registry_dir = push_registry_dir
         self._run_state_of = run_state_of or self._default_run_state
+        # 对账是独立于 CI 轮询的一段（D1）。默认读 settings；空 = 对账关闭。
+        self._reconcile_repos = tuple(
+            reconcile_repos
+            if reconcile_repos is not None
+            else settings.governance_repos
+        )
+        self._reconcile_interval_s = float(
+            reconcile_interval_s
+            if reconcile_interval_s is not None
+            else settings.governance_reconcile_interval_s
+        )
+        self._delivery_state = delivery_state
+        self._last_reconcile_at: float | None = None
         self._poller = MergePoller(
             store,
             github,
@@ -207,6 +229,9 @@ class MergeWorker:
         # 只按侧车时间与 run 状态判定，不读 Redis。任何异常只告警：这张卡
         # 是展示层，不能中断轮询、心跳或摘要。
         await self._sweep_push_cards()
+        # 对账：只补状态/补卡/终结，不碰 CI。每轮检查一次是否到期；异常只告警并
+        # 写 moa:reconcile:state(ok=false)，本轮心跳与摘要照常（C8）。
+        await self._maybe_reconcile()
         # 心跳写在轮询末尾：它证明的是"这一轮真的跑完了"，而不是"进程还活着"。
         # 写失败只告警——Redis 抖动不该让合并通道停摆（下一轮会重试）。
         try:
@@ -226,6 +251,60 @@ class MergeWorker:
         if self._run_store is None:
             raise RuntimeError("merge worker has no delivery run store")
         return self._run_store.load(run_id).state
+
+    @property
+    def _delivery_state_obj(self) -> Any:
+        if self._delivery_state is None:
+            self._delivery_state = build_delivery_state()
+        return self._delivery_state
+
+    async def _maybe_reconcile(self) -> None:
+        """按 ``GOVERNANCE_RECONCILE_INTERVAL_S`` 触发一轮对账（C4–C8）。"""
+        if not self._reconcile_repos:
+            return
+        now = time.monotonic()
+        if (
+            self._last_reconcile_at is not None
+            and now - self._last_reconcile_at < self._reconcile_interval_s
+        ):
+            return
+        # 先记时间再跑：失败也不该让下一轮立刻重试、把日志刷屏。
+        self._last_reconcile_at = now
+        state = self._delivery_state_obj
+        try:
+            result = await reconcile_once(
+                self._github,
+                self._store,
+                self._notifier,
+                self._reconcile_repos,
+                state=state,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 对账失败只告警；worker 必须继续跑完本轮
+            logger.warning("governance reconcile failed: %s", exc, exc_info=True)
+            await write_reconcile_state(
+                state,
+                ok=False,
+                repos=self._reconcile_repos,
+                error=reconcile_error_summary(exc),
+            )
+            return
+        await write_reconcile_state(
+            state,
+            ok=True,
+            repos=result.repos,
+            backfilled=result.backfilled,
+            terminated=result.terminated,
+            superseded=result.superseded,
+        )
+        if result.backfilled or result.terminated or result.superseded:
+            logger.info(
+                "governance reconcile: backfilled=%d terminated=%d superseded=%d",
+                result.backfilled,
+                result.terminated,
+                result.superseded,
+            )
 
     async def _sweep_push_cards(self) -> None:
         try:

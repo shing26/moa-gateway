@@ -92,6 +92,66 @@ async def _merge_worker_check() -> str:
         return f"degraded: merge worker 检查失败：{str(exc)[:60]}"
 
 
+def _age_since(iso_value: Any) -> float | None:
+    """ISO 时间戳到现在的秒数；解析不了就返回 None（观测面不猜）。"""
+    if not isinstance(iso_value, str) or not iso_value.strip():
+        return None
+    from datetime import UTC, datetime
+
+    try:
+        at = datetime.fromisoformat(iso_value)
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    return max(0.0, (datetime.now(UTC) - at).total_seconds())
+
+
+async def _delivery_check() -> tuple[str, dict[str, object]]:
+    """投递/对账三段状态（D5）。
+
+    ``GOVERNANCE_REPOS`` 为空时**在碰 Redis 之前**返回 ``disabled``：默认部署
+    不受影响，``test_health_merge_worker`` / ``test_healthz_cache`` 也靠这一点
+    保持连接次数不变。这些字段放在 ``checks`` 之外，不参与 ``all_healthy``。
+    """
+    fields: dict[str, object] = {
+        "last_delivery_at": None,
+        "last_reconcile_at": None,
+        "reconcile_lag_s": None,
+        "backfilled_last_run": None,
+    }
+    if not settings.governance_repos:
+        return "disabled", fields
+    try:
+        from apps.code_review_pipeline import reconcile as governance
+
+        state = governance.build_delivery_state()
+        received = await state.read(governance.DELIVERY_LAST_RECEIVED_KEY)
+        reconcile_state = await state.read(governance.RECONCILE_STATE_KEY)
+    except Exception as exc:  # noqa: BLE001 - 主动读取观测键：异常降级为字符串
+        return f"degraded: 投递状态读取失败：{str(exc)[:60]}", fields
+
+    if received:
+        fields["last_delivery_at"] = received.get("at")
+    if not reconcile_state:
+        return (
+            "degraded: 对账尚未运行（GOVERNANCE_REPOS 已开启）",
+            fields,
+        )
+
+    fields["last_reconcile_at"] = reconcile_state.get("at")
+    fields["backfilled_last_run"] = reconcile_state.get("backfilled")
+    lag = _age_since(reconcile_state.get("at"))
+    fields["reconcile_lag_s"] = lag
+    if not reconcile_state.get("ok"):
+        error = str(reconcile_state.get("error") or "unknown")[:60]
+        return f"degraded: 上次对账失败：{error}", fields
+    max_lag = 3 * int(settings.governance_reconcile_interval_s)
+    if lag is not None and lag > max_lag:
+        return f"degraded: 对账已 {lag:.0f}s 未运行（阈值 {max_lag}s）", fields
+    return "ok", fields
+
+
 @router.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "version": "0.1.0"}
@@ -133,6 +193,9 @@ async def healthz() -> dict[str, object]:
     # 合并 worker 是独立进程（ADR-021）：通道开着但进程没起时，卡片永远不来。
     # disabled/running 都算健康；degraded 会把整体 status 拉下来。
     checks["merge_worker"] = await _merge_worker_check()
+    # 投递/对账：只加不减。disabled / ok 算健康；degraded 前缀把 status 拉下来。
+    delivery_check, delivery_fields = await _delivery_check()
+    checks["delivery"] = delivery_check
     # "memory" 是受支持的零配置模式，与 redis 的 fallback_memory 同级；
     # 只有 "degraded: ..." 才代表配置与实际不符，需要告警。
     healthy_values = {
@@ -168,6 +231,7 @@ async def healthz() -> dict[str, object]:
         "engine": engine_name,
         "hitl": hitl_state,
         "audit_chain": check_chain["detail"],
+        **delivery_fields,
     }
     _healthz_cache["at"] = now
     _healthz_cache["result"] = result

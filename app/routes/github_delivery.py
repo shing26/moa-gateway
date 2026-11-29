@@ -29,16 +29,16 @@ MergeNotifier / MergeExecutor 承担；worker 照常驱动 poller。
 
 from __future__ import annotations
 
-import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import JSONResponse
 
 from app.config import settings
 from app.deps import logger, merge_store
 from app.middleware.auth import insecure_mode_enabled
+from apps.code_review_pipeline import reconcile as governance
 from apps.code_review_pipeline.merge_state import MergeAction, initial_transition
 from apps.code_review_pipeline.merge_store import MergeRecord
 from apps.code_review_pipeline.notifications.merge_notifier import MergeNotifier
@@ -67,8 +67,70 @@ def _open_records_for(repo: str, pr_number: int) -> list[MergeRecord]:
     ]
 
 
+def _delivery_state() -> governance.DeliveryState | None:
+    """投递可观测与发卡 claim 的 Redis 视图。
+
+    只在 ``GOVERNANCE_REPOS`` 非空时返回：默认部署里这些键的**唯一读者**
+    （``/healthz`` 的 delivery 段、对账 worker）都按 D5 在碰 Redis 之前短路，
+    写了也没有消费者；而单测会继承宿主机真实的 Redis，写进去的 claim 会在
+    后续轮次里残留，让"同一个 PR 发一次卡"的既有断言偶发变红。
+    """
+    if not settings.governance_repos:
+        return None
+    return governance.build_delivery_state()
+
+
+async def _record_received(
+    *, event: str, delivery_id: str, action: str, body: dict[str, Any]
+) -> None:
+    state = _delivery_state()
+    if state is None:
+        return
+    repository = body.get("repository")
+    repo = (
+        str(repository.get("full_name", ""))
+        if isinstance(repository, dict)
+        else ""
+    )
+    x_github_event = str(event or "")
+    await state.write(
+        governance.DELIVERY_LAST_RECEIVED_KEY,
+        {
+            "at": _now_iso(),
+            "delivery_id": str(delivery_id or ""),
+            "event": x_github_event,
+            "action": str(action or ""),
+            "repo": repo,
+            "number": int(body.get("number") or 0),
+        },
+        ttl_s=governance.DELIVERY_STATE_TTL_S,
+    )
+
+
+async def _record_error(status: int, reason: str) -> None:
+    state = _delivery_state()
+    if state is None:
+        return
+    await state.write(
+        governance.DELIVERY_LAST_ERROR_KEY,
+        {"at": _now_iso(), "status": int(status), "reason": str(reason)},
+        ttl_s=governance.DELIVERY_STATE_TTL_S,
+    )
+
+
+def _is_storage_unavailable(exc: BaseException) -> bool:
+    """``psycopg.OperationalError`` = 存储连不上（C2）。其余异常照常上抛。"""
+    try:
+        import psycopg
+    except ImportError:  # pragma: no cover - psycopg 是硬依赖，这里只是防御
+        return False
+    return isinstance(exc, psycopg.OperationalError)
+
+
 @router.post("/webhook/github/delivery")
-async def github_delivery_webhook(request: Request) -> JSONResponse:
+async def github_delivery_webhook(
+    request: Request, background_tasks: BackgroundTasks
+) -> JSONResponse:
     if not settings.delivery_webhook_enabled:
         return JSONResponse({"error": "not_found"}, status_code=404)
 
@@ -85,7 +147,24 @@ async def github_delivery_webhook(request: Request) -> JSONResponse:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
 
     body = await request.json()
+    if not isinstance(body, dict):
+        body = {}
     action = str(body.get("action", ""))
+    delivery_id = request.headers.get("X-GitHub-Delivery", "")
+    event = request.headers.get("X-GitHub-Event", "")
+    await _record_received(
+        event=event, delivery_id=delivery_id, action=action, body=body
+    )
+
+    # C3 最小护栏（P0-A）：存在且不是 pull_request 的事件一律 200 ignored。
+    # 头缺失时保持改动前的行为（仍按 pull_request 处理），所以既有 14 条
+    # 不带该头的 webhook 用例零改动通过。完整事件分流与 issue 卡片留 P0-B。
+    if event and event.strip().lower() != "pull_request":
+        logger.info(
+            "delivery webhook: event %r is not pull_request; ignored", event
+        )
+        return JSONResponse({"status": "ignored"}, status_code=200)
+
     if action not in _HANDLED_ACTIONS:
         return JSONResponse({"status": "ignored"}, status_code=200)
 
@@ -102,15 +181,30 @@ async def github_delivery_webhook(request: Request) -> JSONResponse:
             status_code=400,
         )
 
-    if action == "opened" or action == "reopened":
-        return await _on_opened(repo, pr_number, head_sha, pr)
-    if action == "synchronize":
-        return await _on_synchronize(repo, pr_number, head_sha)
-    return await _on_closed(repo, pr_number, pr)
+    try:
+        if action == "opened" or action == "reopened":
+            return _on_opened(repo, pr_number, head_sha, pr, background_tasks)
+        if action == "synchronize":
+            return _on_synchronize(repo, pr_number, head_sha, background_tasks)
+        return _on_closed(repo, pr_number, pr, background_tasks)
+    except Exception as exc:  # noqa: BLE001 - 只有存储不可用才转成 503，其余原样上抛
+        if not _is_storage_unavailable(exc):
+            raise
+        logger.warning(
+            "delivery webhook: storage unavailable (delivery=%s): %s",
+            delivery_id,
+            exc,
+        )
+        await _record_error(503, "storage_unavailable")
+        return JSONResponse({"error": "storage_unavailable"}, status_code=503)
 
 
-async def _on_opened(
-    repo: str, pr_number: int, head_sha: str, pr: dict[str, Any]
+def _on_opened(
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    pr: dict[str, Any],
+    background_tasks: BackgroundTasks,
 ) -> JSONResponse:
     identity = (repo, pr_number, head_sha)
     if merge_store.get(identity) is not None:
@@ -124,23 +218,36 @@ async def _on_opened(
         head_sha=head_sha,
         transitions=tuple(initial_transition(_now_iso())),
     )
+    # D3：先落库（毫秒级），再把发卡排进后台。进程在排队后崩溃，记录仍在，
+    # 对账会补卡；落库失败由外层转成 503。
     merge_store.save(record)
-    sent = await _notifier().send_pr_opened_card(
+    background_tasks.add_task(
+        governance.send_entry_card,
+        _notifier(),
         record,
         title=str(pr.get("title", "")),
         url=str(pr.get("html_url", "")),
+        source=governance.WEBHOOK_CARD_SOURCE,
+        state=_delivery_state(),
     )
     logger.info(
-        "delivery webhook: watching %s#%s@%s (card_sent=%s)",
+        "delivery webhook: watching %s#%s@%s (card=queued)",
         repo,
         pr_number,
         head_sha[:12],
-        sent,
     )
-    return JSONResponse({"status": "accepted", "state": "watching"}, status_code=202)
+    return JSONResponse(
+        {"status": "accepted", "state": "watching", "card": "queued"},
+        status_code=202,
+    )
 
 
-async def _on_synchronize(repo: str, pr_number: int, head_sha: str) -> JSONResponse:
+def _on_synchronize(
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    background_tasks: BackgroundTasks,
+) -> JSONResponse:
     superseded = merge_store.supersede_older(repo, pr_number, keep_sha=head_sha, at=_now_iso())
     record = MergeRecord(
         repo=repo,
@@ -151,7 +258,7 @@ async def _on_synchronize(repo: str, pr_number: int, head_sha: str) -> JSONRespo
     merge_store.save(record)
     notifier = _notifier()
     for old in superseded:
-        await _notify_resolved(notifier, old, "superseded")
+        background_tasks.add_task(_notify_resolved, notifier, old, "superseded")
     logger.info(
         "delivery webhook: new head %s#%s@%s (superseded=%d)",
         repo,
@@ -164,13 +271,17 @@ async def _on_synchronize(repo: str, pr_number: int, head_sha: str) -> JSONRespo
             "status": "accepted",
             "state": "watching",
             "superseded": len(superseded),
+            "card": "queued",
         },
         status_code=202,
     )
 
 
-async def _on_closed(
-    repo: str, pr_number: int, pr: dict[str, Any]
+def _on_closed(
+    repo: str,
+    pr_number: int,
+    pr: dict[str, Any],
+    background_tasks: BackgroundTasks,
 ) -> JSONResponse:
     merged = bool(pr.get("merged", False))
     closed = _open_records_for(repo, pr_number)
@@ -187,14 +298,17 @@ async def _on_closed(
             failure_reason=reason,
         )
         if merged:
-            await _notify_resolved(
+            background_tasks.add_task(
+                _notify_resolved,
                 notifier,
                 updated,
                 "external_merged",
                 detail=str(pr.get("merge_commit_sha") or ""),
             )
         else:
-            await _notify_resolved(notifier, updated, "failed", detail=reason)
+            background_tasks.add_task(
+                _notify_resolved, notifier, updated, "failed", detail=reason
+            )
     logger.info(
         "delivery webhook: closed %s#%s merged=%s terminated=%d",
         repo,
@@ -202,7 +316,9 @@ async def _on_closed(
         merged,
         len(closed),
     )
-    return JSONResponse({"status": "accepted", "terminated": len(closed)})
+    return JSONResponse(
+        {"status": "accepted", "terminated": len(closed), "card": "queued"}
+    )
 
 
 async def _notify_resolved(

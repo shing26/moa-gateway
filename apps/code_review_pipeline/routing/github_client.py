@@ -392,6 +392,44 @@ class GitHubClient:
                 return out
             page += 1
 
+    async def list_open_pulls(self, repo: GitHubRepo) -> list[dict[str, Any]]:
+        """列出仓库当前所有 open PR（对账的正向事实来源）。
+
+        必须翻页：GitHub 默认每页 30 条、上限 100；只取第一页会让"第 101 个
+        open PR"永远不被对账看见，而且只在老仓库上出现，极难复现。
+        """
+        return await self._list_open(
+            f"/repos/{repo.owner}/{repo.name}/pulls",
+            f"列出 {repo.owner}/{repo.name} 的 open PR",
+        )
+
+    async def list_open_issues(self, repo: GitHubRepo) -> list[dict[str, Any]]:
+        """列出仓库当前所有 open issue。
+
+        GitHub 的 issues 端点会把 PR 也返回（每条带 ``pull_request`` 键）；
+        这里过滤掉它们——PR 归 ``list_open_pulls``，两套身份不能混。
+        """
+        items = await self._list_open(
+            f"/repos/{repo.owner}/{repo.name}/issues",
+            f"列出 {repo.owner}/{repo.name} 的 open issue",
+        )
+        return [item for item in items if "pull_request" not in item]
+
+    async def _list_open(self, path: str, action: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            resp = await self._client.get(
+                path,
+                params={"state": "open", "per_page": 100, "page": page},
+            )
+            _raise_github_error(resp, action)
+            batch = list(resp.json())
+            out.extend(batch)
+            if len(batch) < 100:
+                return out
+            page += 1
+
     async def create_review(
         self,
         repo: GitHubRepo,

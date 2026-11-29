@@ -379,6 +379,26 @@ class Settings:
             os.getenv("CODE_REVIEW_MERGE_POLL_INTERVAL_S"), 60,
             name="CODE_REVIEW_MERGE_POLL_INTERVAL_S",
         )
+        # ── 仓库治理对账（P0-A / repo-governance-personal-20261130）──────────
+        # 逗号分隔的 owner/name。**默认空 = 对账关闭**（webhook 仍是唯一入口），
+        # 不从 config/repos/*.toml 推断：交付档案与"治理哪些仓库"是两个概念。
+        self.governance_repos: tuple[str, ...] = tuple(
+            item.strip()
+            for item in os.getenv("GOVERNANCE_REPOS", "").split(",")
+            if item.strip()
+        )
+        # 对账周期独立于 CI 轮询：CI 仍按 CODE_REVIEW_MERGE_POLL_INTERVAL_S 走。
+        self.governance_reconcile_interval_s: int = _parse_int(
+            os.getenv("GOVERNANCE_RECONCILE_INTERVAL_S"),
+            180,
+            name="GOVERNANCE_RECONCILE_INTERVAL_S",
+        )
+        # 发卡幂等 claim 的 TTL（秒），默认 7 天。
+        self.governance_card_claim_ttl_s: int = _parse_int(
+            os.getenv("GOVERNANCE_CARD_CLAIM_TTL_S"),
+            604800,
+            name="GOVERNANCE_CARD_CLAIM_TTL_S",
+        )
         # ── GitHub 原生合并审批（ADR-040）────────────────────────────────
         # 默认关：白名单 login 在 PR 上评论 ``APPROVE <bundle_hash>`` 就触发真实
         # 合并，是新增的外部写入口，必须显式打开。未开时 worker 不读评论、不调
@@ -514,6 +534,16 @@ class Settings:
             raise ValueError(
                 f"CODE_REVIEW_MERGE_POLL_INTERVAL_S 必须为正整数，"
                 f"得到 {self.code_review_merge_poll_interval_s}"
+            )
+        if self.governance_reconcile_interval_s <= 0:
+            raise ValueError(
+                "GOVERNANCE_RECONCILE_INTERVAL_S 必须为正整数，"
+                f"得到 {self.governance_reconcile_interval_s}"
+            )
+        if self.governance_card_claim_ttl_s <= 0:
+            raise ValueError(
+                "GOVERNANCE_CARD_CLAIM_TTL_S 必须为正整数，"
+                f"得到 {self.governance_card_claim_ttl_s}"
             )
         if self.delivery_topology not in {"single", "verified"}:
             raise ValueError(

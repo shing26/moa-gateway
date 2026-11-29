@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 import app.routes.health as health_module
+from apps.code_review_pipeline import reconcile as reconcile_module
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -184,3 +185,141 @@ def test_env_template_documents_default_merge_worker_start() -> None:
     template = (PROJECT_ROOT / ".env.template").read_text(encoding="utf-8")
 
     assert "--profile merge" not in template
+
+
+# ── P0-A：/healthz 的 delivery 段（C9 / D5）─────────────────────────────
+
+_GOV_REPO = "shing26/moa-gateway"
+
+
+def _iso_seconds_ago(seconds: float) -> str:
+    from datetime import UTC, datetime, timedelta
+
+    return (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
+
+
+class _FakeDeliveryState:
+    def __init__(self, data: dict[str, dict]) -> None:
+        self._data = data
+
+    async def read(self, key: str):
+        return self._data.get(key)
+
+
+def _patch_delivery(monkeypatch, data: dict[str, dict]) -> None:
+    monkeypatch.setattr(
+        reconcile_module,
+        "build_delivery_state",
+        lambda: _FakeDeliveryState(data),
+    )
+
+
+@pytest.mark.asyncio
+async def test_delivery_disabled_when_governance_repos_empty(monkeypatch) -> None:
+    """C9：GOVERNANCE_REPOS 为空 → checks.delivery == disabled，status 不变。"""
+    monkeypatch.setattr(health_module.settings, "code_review_merge_enabled", False)
+    monkeypatch.setattr(health_module.settings, "governance_repos", ())
+    _prepare_healthz(monkeypatch)
+
+    result = await health_module.healthz()
+
+    assert result["checks"]["delivery"] == "disabled"
+    assert result["status"] == "healthy"
+    for field in (
+        "last_delivery_at",
+        "last_reconcile_at",
+        "reconcile_lag_s",
+        "backfilled_last_run",
+    ):
+        assert field in result
+        assert result[field] is None
+
+
+@pytest.mark.asyncio
+async def test_delivery_ok_when_reconcile_state_is_fresh(monkeypatch) -> None:
+    monkeypatch.setattr(health_module.settings, "code_review_merge_enabled", False)
+    monkeypatch.setattr(health_module.settings, "governance_repos", (_GOV_REPO,))
+    monkeypatch.setattr(health_module.settings, "governance_reconcile_interval_s", 180)
+    _patch_delivery(
+        monkeypatch,
+        {
+            reconcile_module.DELIVERY_LAST_RECEIVED_KEY: {
+                "at": _iso_seconds_ago(5),
+                "delivery_id": "d1",
+            },
+            reconcile_module.RECONCILE_STATE_KEY: {
+                "at": _iso_seconds_ago(10),
+                "ok": True,
+                "backfilled": 2,
+            },
+        },
+    )
+    _prepare_healthz(monkeypatch)
+
+    result = await health_module.healthz()
+
+    assert result["checks"]["delivery"] == "ok"
+    assert result["last_delivery_at"] is not None
+    assert result["last_reconcile_at"] is not None
+    assert result["backfilled_last_run"] == 2
+    assert 0 <= result["reconcile_lag_s"] < 180
+    assert result["status"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_delivery_degraded_when_reconcile_is_stale(monkeypatch) -> None:
+    monkeypatch.setattr(health_module.settings, "code_review_merge_enabled", False)
+    monkeypatch.setattr(health_module.settings, "governance_repos", (_GOV_REPO,))
+    monkeypatch.setattr(health_module.settings, "governance_reconcile_interval_s", 180)
+    _patch_delivery(
+        monkeypatch,
+        {
+            reconcile_module.RECONCILE_STATE_KEY: {
+                "at": _iso_seconds_ago(1000),
+                "ok": True,
+            }
+        },
+    )
+    _prepare_healthz(monkeypatch)
+
+    result = await health_module.healthz()
+
+    assert result["checks"]["delivery"].startswith("degraded:")
+    assert "未运行" in result["checks"]["delivery"]
+    assert result["status"] == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_delivery_degraded_when_reconcile_never_ran(monkeypatch) -> None:
+    monkeypatch.setattr(health_module.settings, "code_review_merge_enabled", False)
+    monkeypatch.setattr(health_module.settings, "governance_repos", (_GOV_REPO,))
+    _patch_delivery(monkeypatch, {})
+    _prepare_healthz(monkeypatch)
+
+    result = await health_module.healthz()
+
+    assert result["checks"]["delivery"].startswith("degraded:")
+    assert "尚未运行" in result["checks"]["delivery"]
+    assert result["status"] == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_delivery_degraded_when_last_reconcile_failed(monkeypatch) -> None:
+    monkeypatch.setattr(health_module.settings, "code_review_merge_enabled", False)
+    monkeypatch.setattr(health_module.settings, "governance_repos", (_GOV_REPO,))
+    _patch_delivery(
+        monkeypatch,
+        {
+            reconcile_module.RECONCILE_STATE_KEY: {
+                "at": _iso_seconds_ago(1),
+                "ok": False,
+                "error": "RuntimeError: github down",
+            }
+        },
+    )
+    _prepare_healthz(monkeypatch)
+
+    result = await health_module.healthz()
+
+    assert "上次对账失败" in result["checks"]["delivery"]
+    assert "github down" in result["checks"]["delivery"]

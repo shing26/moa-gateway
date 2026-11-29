@@ -286,7 +286,7 @@ class MergeNotifier:
         return await card_sender.send_card_with_id(card)
 
     async def send_pr_opened_card(
-        self, record: MergeRecord, *, title: str, url: str
+        self, record: MergeRecord, *, title: str, url: str, source: str = ""
     ) -> bool:
         """PR 进入合并通道时的通知卡（issue #26）。
 
@@ -294,6 +294,10 @@ class MergeNotifier:
         渲染批准/拒绝等于承诺一个点了必然无效的动作（见 feishu_cards.py 的
         ``_NO_ACTION_KINDS`` 注释）。CI 绿后的审批卡由 poller 触发
         ``send_approval_card``，那条路才带按钮和 HITL 登记。
+
+        ``source`` 是**诚实性要求**（P0-A §5）：对账补发的卡必须写明来源，
+        否则一张补发的卡与实时卡长得一样，等于把一次通道故障藏起来。空值
+        保持既有调用点的文案零变化。
         """
         if not self._default_target:
             logger.info(
@@ -319,6 +323,8 @@ class MergeNotifier:
             entered_at = str(record.transitions[-1].get("at") or "")
         if entered_at:
             lines.append(f"进入时间: {entered_at}")
+        if source:
+            lines.append(f"来源: {source}")
         lines.append(
             "事件通知（本卡不会更新）；CI 结论另发审批或失败卡"
         )

@@ -27,7 +27,10 @@ class RecordingNotifier:
         self.opened: list[dict[str, Any]] = []
         self.resolved: list[dict[str, Any]] = []
 
-    async def send_pr_opened_card(self, record: Any, *, title: str, url: str) -> bool:
+    async def send_pr_opened_card(
+        self, record: Any, *, title: str, url: str, source: str = ""
+    ) -> bool:
+        # source 是 P0-A 新增的可选参数；既有断言只关心 title/url，保持零变化。
         self.opened.append(
             {"task_key": record.task_key, "title": title, "url": url}
         )
@@ -67,12 +70,18 @@ def _post(
     *,
     secret: str | None = None,
     signed: bool = True,
+    event: str | None = None,
+    delivery_id: str | None = None,
 ) -> Any:
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if signed:
         used = _SECRET if secret is None else secret
         headers["X-Hub-Signature-256"] = sign_payload(raw, used)
+    if event is not None:
+        headers["X-GitHub-Event"] = event
+    if delivery_id is not None:
+        headers["X-GitHub-Delivery"] = delivery_id
     return client.post("/webhook/github/delivery", content=raw, headers=headers)
 
 
@@ -423,3 +432,205 @@ def test_missing_secret_fails_closed_without_gateway_token(
     )
     assert signed_with_empty_secret.status_code == 401
     assert signed_with_empty_secret.json() == {"error": "unauthorized"}
+
+
+# ── P0-A：快回执 / 落库失败 503 / 事件头护栏 / 发卡 claim ───────────────
+
+
+class _StoreCheckingNotifier(RecordingNotifier):
+    """C1：发卡时 store 里必须已有记录（证明"先落库、后发卡"的顺序）。"""
+
+    def __init__(self, store: MergeStore) -> None:
+        super().__init__()
+        self._store = store
+        self.sources: list[str] = []
+
+    async def send_pr_opened_card(
+        self, record: Any, *, title: str, url: str, source: str = ""
+    ) -> bool:
+        assert self._store.get(record.identity) is not None
+        self.sources.append(source)
+        return await super().send_pr_opened_card(
+            record, title=title, url=url, source=source
+        )
+
+
+def test_opened_returns_202_with_queued_card_and_stores_before_sending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C1：202 + card=queued；后台发卡时记录已落库（顺序，不是墙钟）。"""
+    store = MergeStore()
+    notifier = _StoreCheckingNotifier(store)
+    _wire(monkeypatch, store, notifier)
+    client = app_client(app)
+
+    response = _post(
+        client,
+        _pr_payload(
+            "opened",
+            26,
+            "bee00000face",
+            title="feat: queued card",
+            html_url="https://github.com/shing26/moa-gateway/pull/26",
+        ),
+    )
+
+    assert response.status_code == 202
+    assert response.json().get("card") == "queued"
+    assert len(notifier.opened) == 1
+    assert notifier.sources == ["webhook"]
+
+
+class _OperationalStore(MergeStore):
+    """store 读/写抛 ``psycopg.OperationalError`` 的替身（C2）。"""
+
+    def __init__(self, *, fail_on: str) -> None:
+        super().__init__()
+        self._fail_on = fail_on
+
+    def get(self, identity: tuple[str, int, str]):
+        if self._fail_on == "read":
+            import psycopg
+
+            raise psycopg.OperationalError("consuming input failed: connection abort")
+        return super().get(identity)
+
+    def save(self, record: Any) -> None:
+        if self._fail_on == "write":
+            import psycopg
+
+            raise psycopg.OperationalError("consuming input failed: connection abort")
+        super().save(record)
+
+
+@pytest.mark.parametrize("fail_on", ["read", "write"])
+def test_storage_failure_returns_503_and_logs_delivery_id(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fail_on: str
+) -> None:
+    """C2：落库读/写失败 → 503 storage_unavailable，日志含 X-GitHub-Delivery。"""
+    store = _OperationalStore(fail_on=fail_on)
+    _wire(monkeypatch, store, RecordingNotifier())
+    client = app_client(app)
+
+    with caplog.at_level("WARNING"):
+        response = _post(
+            client,
+            _pr_payload("opened", 26, "bee00000face"),
+            delivery_id="delivery-c2-123",
+        )
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "storage_unavailable"}
+    assert "delivery-c2-123" in caplog.text
+
+
+@pytest.mark.parametrize("event", ["issues", "check_suite", "pull_request_review"])
+def test_non_pull_request_event_is_ignored_without_store_write(
+    monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    """C3：X-GitHub-Event 存在且非 pull_request → 200 ignored，store 不写入。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    _wire(monkeypatch, store, notifier)
+    client = app_client(app)
+
+    response = _post(
+        client,
+        _pr_payload("opened", 26, "bee00000face"),
+        event=event,
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
+    assert store.list_open() == []
+    assert notifier.opened == []
+
+
+def test_pull_request_event_header_keeps_normal_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C3：显式 ``X-GitHub-Event: pull_request`` 与缺头完全同一条路径。"""
+    store = MergeStore()
+    _wire(monkeypatch, store, RecordingNotifier())
+    client = app_client(app)
+
+    response = _post(
+        client,
+        _pr_payload("opened", 26, "bee00000face"),
+        event="pull_request",
+    )
+
+    assert response.status_code == 202
+    assert len(store.list_open()) == 1
+
+
+class _FakeDeliveryState:
+    """进程内 claim：只为单测证明"已 claim → 不再发卡"。"""
+
+    def __init__(self, claimed: set[str] | None = None) -> None:
+        self.claimed = set(claimed or ())
+        self.released: list[str] = []
+        self.writes: list[str] = []
+
+    async def claim(self, key: str, ttl_s: int) -> bool:
+        if key in self.claimed:
+            return False
+        self.claimed.add(key)
+        return True
+
+    async def release(self, key: str) -> None:
+        self.released.append(key)
+        self.claimed.discard(key)
+
+    async def write(self, key: str, payload: dict, *, ttl_s: int | None = None) -> None:
+        self.writes.append(key)
+
+    async def read(self, key: str) -> dict | None:
+        return None
+
+
+def test_opened_skips_card_when_claim_already_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D4：同 (repo, number, sha, kind) 已 claim → 记录落库但不重复发卡。"""
+    from apps.code_review_pipeline import reconcile as governance
+    from app.routes import github_delivery as route
+
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _FakeDeliveryState(
+        claimed={
+            governance.card_claim_key("shing26/moa-gateway", 26, "bee00000face")
+        }
+    )
+    _wire(monkeypatch, store, notifier)
+    monkeypatch.setattr(settings, "governance_repos", ("shing26/moa-gateway",))
+    monkeypatch.setattr(route, "_delivery_state", lambda: state)
+    client = app_client(app)
+
+    response = _post(client, _pr_payload("opened", 26, "bee00000face"))
+
+    assert response.status_code == 202
+    assert len(store.list_open()) == 1
+    assert notifier.opened == []
+
+
+def test_opened_sends_card_and_holds_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.routes import github_delivery as route
+
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _FakeDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    monkeypatch.setattr(settings, "governance_repos", ("shing26/moa-gateway",))
+    monkeypatch.setattr(route, "_delivery_state", lambda: state)
+    client = app_client(app)
+
+    response = _post(client, _pr_payload("opened", 26, "bee00000face"))
+
+    assert response.status_code == 202
+    assert len(notifier.opened) == 1
+    assert state.claimed
+    assert state.released == []

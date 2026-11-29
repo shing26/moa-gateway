@@ -1187,3 +1187,22 @@ async def test_superseded_resolved_card_shows_external_reason() -> None:
     assert "4e2852e" in text
     assert "head 变了" not in text
     assert not _has_action_buttons(card)
+
+
+@pytest.mark.asyncio
+async def test_pr_opened_card_renders_source_only_when_given() -> None:
+    """P0-A §5：来源行是二选一——空值保持既有文案，非空如实渲染。"""
+    record = _make_record(state=MergeState.WATCHING.value)
+    sender = _FakeCardSender()
+    notifier = MergeNotifier(card_sender=sender, default_target="chat_123")
+
+    assert await notifier.send_pr_opened_card(record, title="t", url="u")
+    assert "来源:" not in _card_text(sender.sent_cards[-1])
+
+    assert await notifier.send_pr_opened_card(
+        record,
+        title="t",
+        url="u",
+        source="对账补发（webhook 可能漏投）",
+    )
+    assert "来源: 对账补发（webhook 可能漏投）" in _card_text(sender.sent_cards[-1])

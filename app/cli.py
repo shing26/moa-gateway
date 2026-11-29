@@ -31,6 +31,10 @@ from apps.code_review_pipeline.delivery.approval_port import (
     build_push_approval_port as _build_push_approval_port,
 )
 
+# 兼容既有导入：测试与外部脚本从 ``app.cli`` 取这个类名。列进 ``__all__``
+# 让死代码检查知道它是**有意的再导出**，不是没人用的 import。
+__all__ = ["TerminalPushApprovalPort"]
+
 
 def _identity_from_task_key(task_key: str) -> tuple[str, int, str]:
     """``owner/repo#42@sha`` -> ``(repo, 42, sha)``。
@@ -1055,6 +1059,79 @@ def cmd_delivery_abandon(args: argparse.Namespace) -> int:
     return outcome.exit_code
 
 
+def cmd_delivery_reconcile(args: argparse.Namespace) -> int:
+    """只读对账预览：列出将补的记录/卡片，**不写 store、不发卡、不写 Redis**。
+
+    ``--dry-run`` 是显式声明；本命令无论是否给出都按只读执行——CLI 是观察窗口，
+    不是第二个对账执行者（worker 才是）。
+    """
+    from app.config import settings
+    from apps.code_review_pipeline.merge_store import build_merge_store
+    from apps.code_review_pipeline.notifications.merge_notifier import MergeNotifier
+    from apps.code_review_pipeline.reconcile import build_delivery_state, reconcile_once
+    from apps.code_review_pipeline.routing.github_provider import build_github_client
+
+    repos = tuple(settings.governance_repos)
+    if not repos:
+        print(
+            "对账未启用：GOVERNANCE_REPOS 为空。"
+            "设置逗号分隔的 owner/name 后重试。",
+            file=sys.stderr,
+        )
+        return 2
+    if not settings.github_token:
+        print("GITHUB_TOKEN 未配置", file=sys.stderr)
+        return 2
+
+    github = build_github_client()
+    store = build_merge_store()
+    notifier = MergeNotifier(
+        default_target=settings.code_review_merge_channel or None
+    )
+
+    async def execute():
+        try:
+            return await reconcile_once(
+                github,
+                store,
+                notifier,
+                repos,
+                dry_run=True,
+                state=build_delivery_state(),
+            )
+        finally:
+            close = getattr(github, "aclose", None)
+            if close is not None:
+                await close()
+            close_store = getattr(store, "close", None)
+            if close_store is not None:
+                await close_store()
+
+    try:
+        result = asyncio.run(execute())
+    except Exception as exc:  # noqa: BLE001 - CLI 要把对账失败说成人话，不抛栈
+        print(f"对账失败：{exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        payload = result.to_dict()
+        payload["dry_run"] = True
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print("对账（只读）：" + ", ".join(result.repos))
+    print(f"将补记录: {result.backfilled}")
+    print(f"将终结: {result.terminated}")
+    print(f"将作废: {result.superseded}")
+    for action in result.actions:
+        detail = f" — {action.detail}" if action.detail else ""
+        print(
+            f"- {action.kind} {action.repo}#{action.pr_number}@"
+            f"{action.head_sha[:12]} -> {action.state}{detail}"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m app.cli", description="moa-gateway 操作入口"
@@ -1187,6 +1264,18 @@ def build_parser() -> argparse.ArgumentParser:
     delivery_digest.add_argument("--send", action="store_true")
     delivery_digest.add_argument("--json", action="store_true")
     delivery_digest.set_defaults(func=cmd_delivery_digest)
+
+    delivery_reconcile = delivery_sub.add_parser(
+        "reconcile",
+        help="只读对账预览：列出将补的 open PR 记录/卡片（不写库、不发卡）",
+    )
+    delivery_reconcile.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="显式声明只读（本命令始终只读）",
+    )
+    delivery_reconcile.add_argument("--json", action="store_true")
+    delivery_reconcile.set_defaults(func=cmd_delivery_reconcile)
 
     return parser
 
