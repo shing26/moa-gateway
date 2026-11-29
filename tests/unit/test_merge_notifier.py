@@ -948,3 +948,40 @@ async def test_t5_no_job_names_degrades_to_plain_ci_failed() -> None:
     assert len(sender.updates) == 1
     _message_id, card = sender.updates[0]
     assert card.agent_output == "❌ 合并失败：CI 未通过"
+
+
+def test_withdraw_pending_approval_removes_hitl_entry() -> None:
+    """公开撤登记入口撤掉 HITL 待批记录，供 worker 终结外部合并/关闭使用。"""
+    record = _make_record()
+    store = _FakeSessionStore()
+    store.stored[record.task_key] = object()
+    notifier = MergeNotifier(session_store=store)
+
+    notifier.withdraw_pending_approval(record)
+
+    assert store.removed == [record.task_key]
+    assert record.task_key not in store.stored
+
+
+@pytest.mark.asyncio
+async def test_superseded_resolved_card_shows_external_reason() -> None:
+    """外部合并/关闭的作废卡展示真实原因，不再是「head 变了」的旧文案。"""
+    record = _make_record(card_message_id="om_old")
+    sender = _ResolvedCardSender()
+    notifier = MergeNotifier(card_sender=sender, default_target="chat_123")
+    detail = (
+        "PR 已在 GitHub 侧合并，未经本通道审批（外部 sha 4e2852e）"
+    )
+
+    ok = await notifier.send_resolved_card(record, "superseded", detail)
+
+    assert ok
+    assert len(sender.updates) == 1
+    message_id, card = sender.updates[0]
+    assert message_id == "om_old"
+    assert card.hitl_kind == "merge_resolved_superseded"
+    text = _card_text(card)
+    assert "未经本通道审批" in text
+    assert "4e2852e" in text
+    assert "head 变了" not in text
+    assert not _has_action_buttons(card)

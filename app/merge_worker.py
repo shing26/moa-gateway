@@ -142,6 +142,28 @@ class MergeWorker:
     async def _run_once(self) -> None:
         """轮询一次：读 CI 状态，推进状态机，发卡片。"""
         result = await self._poller.poll_once()
+        # 通道外合并/关闭：记录已由 poller 终结。先撤 HITL 待批登记，再就地
+        # 把旧卡改成无按钮终态；两步各自失败只告警，不中断本轮，也不再发审批卡。
+        for resolution in result.external_resolutions:
+            record = resolution.record
+            try:
+                self._notifier.withdraw_pending_approval(record)
+            except Exception:  # 撤登记失败只告警，改卡与轮询继续
+                logger.warning(
+                    "failed to withdraw pending approval for %s",
+                    record.task_key,
+                    exc_info=True,
+                )
+            try:
+                await self._notifier.send_resolved_card(
+                    record, resolution.outcome, resolution.detail
+                )
+            except Exception:  # 改卡是展示层：异常只告警，不中断轮询
+                logger.warning(
+                    "failed to send resolved card for %s",
+                    record.task_key,
+                    exc_info=True,
+                )
         sent_this_round: set[tuple[str, int, str]] = set()
         for record in result.approvals:
             try:

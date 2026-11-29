@@ -366,6 +366,8 @@ class MergeNotifier:
             approver = record.approver or detail or "未知"
             return f"🚫 已拒绝（审批人 {approver}）"
         if outcome == "superseded":
+            if detail.strip():
+                return f"⚠️ 本卡已作废：{detail.strip()}"
             return (
                 f"⚠️ 本卡已作废：PR head 变了（{record.head_sha[:12]}）；"
                 "新记录已重建"
@@ -424,6 +426,10 @@ class MergeNotifier:
             reason="CI 通过，等待人工审批合并",
         )
         self._hitl_store.store_hitl(record.task_key, request)
+
+    def withdraw_pending_approval(self, record: MergeRecord) -> None:
+        """公开撤登记入口：worker 终结外部合并/关闭前调用。"""
+        self._withdraw_pending_approval(record)
 
     def _withdraw_pending_approval(self, record: MergeRecord) -> None:
         self._hitl_store.remove_hitl(record.task_key)

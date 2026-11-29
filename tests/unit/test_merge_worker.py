@@ -788,6 +788,8 @@ async def test_d2_a5_triage_only_uses_the_four_read_methods(
     await worker._run_once()  # noqa: SLF001 - 单测直接驱动一轮
 
     assert github.calls == [
+        # poller 先复查 PR 是否已在通道外合并/关闭，再做 CI 判定。
+        "get_pr",
         "get_ci_status",
         "get_check_run_status",
         "list_workflow_runs_for_sha",
@@ -996,3 +998,281 @@ async def test_push_card_sweep_failure_does_not_break_poll_heartbeat_or_digest(
     assert heartbeat.calls == 1
     assert "push approval card sweep failed" in caplog.text
     assert store.list_open()[0].state == MergeState.AWAITING_APPROVAL.value
+
+
+_EXTERNAL_WORKER_SHA = "4e2852e0000000000000000000000000000000"
+_MERGED_WORKER_PR = {
+    "merged": True,
+    "state": "closed",
+    "merge_commit_sha": _EXTERNAL_WORKER_SHA,
+}
+
+
+class _ExternalWorkerGitHub:
+    def __init__(self, pr: dict[str, Any]) -> None:
+        self._pr = pr
+        self.ci_calls = 0
+
+    async def get_ci_status(self, repo, ref: str) -> CiStatus:
+        self.ci_calls += 1
+        return CiStatus(state=CI_SUCCESS)
+
+    async def get_pr(self, repo, pr_number: int) -> dict[str, Any]:
+        return self._pr
+
+
+class _LifecycleNotifier:
+    """记录 worker 对外部终结记录调用的每一步。"""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, ...]] = []
+
+    async def send_approval_card(self, record, pr_details=None):
+        self.events.append(("approval", record.task_key))
+        return ApprovalCardDelivery(True, "om_new")
+
+    async def send_ci_failure_card(self, record, triage=None, pr_details=None) -> None:
+        self.events.append(("failure", record.task_key))
+
+    def withdraw_pending_approval(self, record) -> None:
+        self.events.append(("withdraw", record.task_key))
+
+    async def send_resolved_card(self, record, outcome: str, detail: str = "") -> bool:
+        self.events.append(("resolved", record.task_key, outcome))
+        return True
+
+
+def _external_awaiting_record(*, pr_number: int = 178) -> MergeRecord:
+    return MergeRecord(
+        repo="owner/repo",
+        pr_number=pr_number,
+        head_sha="deadbeef1234567890",
+        state=MergeState.AWAITING_APPROVAL.value,
+        card_message_id="om_old",
+    )
+
+
+@pytest.mark.asyncio
+async def test_t7_external_merge_never_sends_approval_card(monkeypatch) -> None:
+    """T7：外部合并的待批记录本轮只撤登记 + 改卡，不调用发审批卡。"""
+    monkeypatch.setattr(settings, "digest_enabled", False)
+    record = _external_awaiting_record()
+    store = MergeStore()
+    store.save(record)
+    github = _ExternalWorkerGitHub(_MERGED_WORKER_PR)
+    notifier = _LifecycleNotifier()
+    worker = MergeWorker(
+        store=store,
+        github=github,
+        notifier=notifier,  # type: ignore[arg-type]
+        heartbeat=_noop_heartbeat,
+    )
+
+    await worker._run_once()  # noqa: SLF001 - 单测直接驱动一轮
+
+    assert notifier.events == [
+        ("withdraw", record.task_key),
+        ("resolved", record.task_key, "superseded"),
+    ]
+    assert github.ci_calls == 0
+    updated = store.get(record.identity)
+    assert updated is not None
+    assert updated.state == MergeState.SUPERSEDED.value
+    assert store.list_open() == []
+
+
+class _OrderedLifecycleSessionStore(_WorkerSessionStore):
+    def __init__(self, events: list[str]) -> None:
+        super().__init__()
+        self._events = events
+
+    def remove_hitl(self, hitl_id: str) -> None:
+        self._events.append("withdraw")
+        super().remove_hitl(hitl_id)
+
+
+class _OrderedLifecycleCardSender:
+    def __init__(
+        self,
+        events: list[str],
+        *,
+        update_result: bool = True,
+        update_raises: bool = False,
+    ) -> None:
+        self._events = events
+        self._update_result = update_result
+        self._update_raises = update_raises
+        self.updates: list[tuple[str, ApprovalCard]] = []
+
+    async def update_card(self, message_id: str, card: ApprovalCard) -> bool:
+        self._events.append("card")
+        if self._update_raises:
+            raise RuntimeError("feishu down")
+        self.updates.append((message_id, card))
+        return self._update_result
+
+    async def send_card_with_id(self, card: ApprovalCard) -> str:
+        self._events.append("new_card")
+        return "om_new"
+
+    async def send_card(self, card: ApprovalCard) -> bool:
+        self._events.append("new_card")
+        return True
+
+
+def _lifecycle_worker(
+    events: list[str],
+    *,
+    update_result: bool = True,
+    update_raises: bool = False,
+) -> tuple[MergeWorker, MergeStore, MergeRecord, _OrderedLifecycleSessionStore, _CountingHeartbeat]:
+    record = _external_awaiting_record()
+    store = MergeStore()
+    store.save(record)
+    session_store = _OrderedLifecycleSessionStore(events)
+    session_store.stored[record.task_key] = object()
+    sender = _OrderedLifecycleCardSender(
+        events, update_result=update_result, update_raises=update_raises
+    )
+    notifier = MergeNotifier(
+        card_sender=sender,  # type: ignore[arg-type]
+        default_target="chat_123",
+        session_store=session_store,
+    )
+    heartbeat = _CountingHeartbeat(events)
+    worker = MergeWorker(
+        store=store,
+        github=_ExternalWorkerGitHub(_MERGED_WORKER_PR),
+        notifier=notifier,
+        heartbeat=heartbeat,
+        session_store=session_store,
+    )
+    return worker, store, record, session_store, heartbeat
+
+
+@pytest.mark.asyncio
+async def test_t8_withdraw_happens_before_in_place_card_update(
+    monkeypatch,
+) -> None:
+    """T8：先撤 HITL 登记再改旧卡；不发新卡，轮询跑完写心跳。"""
+    monkeypatch.setattr(settings, "digest_enabled", False)
+    events: list[str] = []
+    worker, store, record, session_store, heartbeat = _lifecycle_worker(events)
+
+    await worker._run_once()  # noqa: SLF001 - 单测直接驱动一轮
+
+    assert events == ["withdraw", "card", "heartbeat"]
+    assert heartbeat.calls == 1
+    assert record.task_key not in session_store.stored
+    assert store.get(record.identity).state == MergeState.SUPERSEDED.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("update_result", "update_raises"),
+    [(False, False), (True, True)],
+)
+async def test_t8_resolved_card_failure_only_warns_and_polling_continues(
+    monkeypatch, caplog, update_result: bool, update_raises: bool
+) -> None:
+    """T8：改卡返回 False / 抛异常都只告警，轮询与心跳继续。"""
+    monkeypatch.setattr(settings, "digest_enabled", False)
+    events: list[str] = []
+    worker, store, record, _session_store, heartbeat = _lifecycle_worker(
+        events, update_result=update_result, update_raises=update_raises
+    )
+
+    with caplog.at_level("WARNING", logger="moa.merge_notifier"):
+        await worker._run_once()  # noqa: SLF001 - 单测直接驱动一轮
+
+    assert "resolved card" in caplog.text
+    assert events[-1] == "heartbeat"
+    assert heartbeat.calls == 1
+    assert store.get(record.identity).state == MergeState.SUPERSEDED.value
+
+
+@pytest.mark.asyncio
+async def test_t8_withdraw_exception_does_not_block_card_update(
+    monkeypatch, caplog
+) -> None:
+    """T8：撤登记抛异常只告警，改卡与轮询照常。"""
+    monkeypatch.setattr(settings, "digest_enabled", False)
+    record = _external_awaiting_record()
+    store = MergeStore()
+    store.save(record)
+    notifier = _LifecycleNotifier()
+
+    def boom(_record) -> None:
+        raise RuntimeError("redis down")
+
+    notifier.withdraw_pending_approval = boom  # type: ignore[method-assign]
+    heartbeat = _CountingHeartbeat()
+    worker = MergeWorker(
+        store=store,
+        github=_ExternalWorkerGitHub(_MERGED_WORKER_PR),
+        notifier=notifier,  # type: ignore[arg-type]
+        heartbeat=heartbeat,
+    )
+
+    with caplog.at_level("WARNING", logger="moa.merge_worker"):
+        await worker._run_once()  # noqa: SLF001 - 单测直接驱动一轮
+
+    assert "failed to withdraw pending approval" in caplog.text
+    assert ("resolved", record.task_key, "superseded") in notifier.events
+    assert heartbeat.calls == 1
+    assert store.get(record.identity).state == MergeState.SUPERSEDED.value
+
+
+@pytest.mark.asyncio
+async def test_t10_issue_178_replay_terminal_card_and_no_new_card(
+    monkeypatch,
+) -> None:
+    """T10：#178 回放——待批期间外部 squash 合并，终态正确且无新卡。"""
+    monkeypatch.setattr(settings, "digest_enabled", False)
+    record = MergeRecord(
+        repo="owner/repo",
+        pr_number=178,
+        head_sha="178headsha000000",
+        state=MergeState.AWAITING_APPROVAL.value,
+        card_message_id="om_178",
+    )
+    store = MergeStore()
+    store.save(record)
+    session_store = _WorkerSessionStore()
+    session_store.stored[record.task_key] = object()
+    sender = _ExpiryCardSender(new_message_id="om_should_not_send")
+    notifier = MergeNotifier(
+        card_sender=sender,  # type: ignore[arg-type]
+        default_target="chat_123",
+        session_store=session_store,
+    )
+    worker = MergeWorker(
+        store=store,
+        github=_ExternalWorkerGitHub(_MERGED_WORKER_PR),
+        notifier=notifier,
+        heartbeat=_noop_heartbeat,
+        session_store=session_store,
+    )
+
+    await worker._run_once()  # noqa: SLF001 - 单测直接驱动一轮
+
+    updated = store.get(record.identity)
+    assert updated is not None
+    assert updated.state == MergeState.SUPERSEDED.value
+    assert _EXTERNAL_WORKER_SHA in updated.failure_reason
+    assert store.list_open() == []
+    assert sender.sent == []
+    assert [message_id for message_id, _card in sender.updates] == ["om_178"]
+    card = sender.updates[0][1]
+    assert card.hitl_kind == "merge_resolved_superseded"
+    assert "未经本通道审批" in card.agent_output
+    assert [
+        el for el in card.to_card_payload()["elements"] if el.get("tag") == "action"
+    ] == []
+    assert record.task_key not in session_store.stored
+    assert any(
+        entry.get("from") == MergeState.AWAITING_APPROVAL.value
+        and entry.get("action") == "supersede"
+        and entry.get("to") == MergeState.SUPERSEDED.value
+        for entry in updated.transitions
+    )
