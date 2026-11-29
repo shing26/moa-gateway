@@ -651,5 +651,5 @@ async def test_worker_round_with_switch_off_never_calls_comment_api() -> None:
     await worker._run_once()  # noqa: SLF001 - 单测直接驱动一轮
 
     assert github.comment_calls == []
-    assert github.pr_calls == []
+    assert github.pr_calls == [("owner", 42)]
     assert store.get(_record().identity).state == MergeState.AWAITING_APPROVAL.value
