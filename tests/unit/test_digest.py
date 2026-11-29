@@ -190,7 +190,9 @@ def test_d1_a4_five_sections_line_cap_and_links(tmp_path) -> None:
             f"dlv-stuck-{index}",
             state=state,
             updated_at=now - timedelta(hours=index + 1),
-            failure_code="budget_exhausted" if index == 1 else None,
+            failure_code=(
+                "budget_exhausted" if index in (1, 3) else None
+            ),
         )
     records = [
         MergeRecord(
@@ -222,6 +224,13 @@ def test_d1_a4_five_sections_line_cap_and_links(tmp_path) -> None:
     assert any(line.startswith("近 24h: 新开 4") for line in lines)
     assert len(lines) <= 10
     assert any("卡住了: 4（另有 2 条）" in line for line in lines)
+    assert any("boom" in line for line in lines if line.startswith("  · "))
+    assert report.stuck["items"]
+    assert all(
+        "delivery retry --run-id" in item["next_step"]
+        and "delivery abandon --run-id" in item["next_step"]
+        for item in report.stuck["items"]
+    )
     for line in lines:
         if line.startswith("  · "):
             assert "https://" in line or "（无链接）" in line
@@ -272,7 +281,27 @@ def test_d1_a6_missing_and_empty_run_dir(tmp_path) -> None:
     )
     assert "卡住了: 0" in empty.text
     assert "进行中: 0（delivery 0 / merge 0）" in empty.text
-    assert "近 24h: 新开 0 · 合并 0 · 失败 0" in empty.text
+    assert (
+        "近 24h: 新开 0 · 经审批合并 0 · 放弃 0 · 失败 0"
+        in empty.text
+    )
+
+
+def test_last_24h_includes_abandoned_and_matches_stats(tmp_path) -> None:
+    """C4：摘要必须显示放弃数，且与 collect_stats 同名字段一致。"""
+    now = datetime(2026, 11, 26, 9, 0, tzinfo=UTC)
+    runs = tmp_path / "runs"
+    _write_run(runs, "dlv-merged", state="merged", updated_at=now)
+    _write_run(runs, "dlv-abandoned", state="abandoned", updated_at=now)
+    _write_run(runs, "dlv-failed", state="failed", updated_at=now)
+
+    report = digest.build_digest_report(
+        now, merge_records=[], run_dir=runs
+    )
+
+    assert report.last_24h["abandoned"] == 1
+    assert "经审批合并 1" in report.text
+    assert "放弃 1" in report.text
 
 
 def test_in_progress_counts_ci_failed_and_merging(tmp_path) -> None:
@@ -396,6 +425,14 @@ def test_d1_a10_real_data_stuck_items_and_pending_title() -> None:
     assert report.stuck["items"]
     assert "可处理" in report.text
     assert "超 7 天" in report.text
+    assert any(
+        "delivery retry --run-id" in item["next_step"]
+        for item in report.stuck["items"]
+    )
+    assert any(
+        "delivery abandon --run-id" in item["next_step"]
+        for item in report.stuck["items"]
+    )
 
 
 def test_d1_a7_atomic_write_and_corrupt_state(tmp_path, monkeypatch) -> None:

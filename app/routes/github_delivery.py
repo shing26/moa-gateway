@@ -190,7 +190,7 @@ async def _on_closed(
             await _notify_resolved(
                 notifier,
                 updated,
-                "merged",
+                "external_merged",
                 detail=str(pr.get("merge_commit_sha") or ""),
             )
         else:

@@ -30,6 +30,7 @@ logger = logging.getLogger("moa.merge_notifier")
 
 _RESOLVED_KINDS = {
     "merged": "merge_resolved_merged",
+    "external_merged": "merge_resolved_external_merged",
     "superseded": "merge_resolved_superseded",
     "failed": "merge_resolved_failed",
     # 审批卡过期不是合并失败，但卡片形态一致：无按钮、标题族相同。
@@ -154,7 +155,8 @@ class MergeNotifier:
             logger.warning("feishu card sender not initialized; skip resolved card")
             return False
 
-        card = self._build_resolved_card(record, outcome, detail)
+        effective_outcome = self._effective_outcome(record, outcome)
+        card = self._build_resolved_card(record, effective_outcome, detail)
         card.target = self._default_target or ""
         try:
             ok = await card_sender.update_card(message_id, card)
@@ -164,10 +166,16 @@ class MergeNotifier:
             )
             return False
         if ok:
-            logger.info("resolved card updated for %s (%s)", record.task_key, outcome)
+            logger.info(
+                "resolved card updated for %s (%s)",
+                record.task_key,
+                effective_outcome,
+            )
         else:
             logger.warning(
-                "resolved card not updated for %s (%s)", record.task_key, outcome
+                "resolved card not updated for %s (%s)",
+                record.task_key,
+                effective_outcome,
             )
         return ok
 
@@ -272,6 +280,8 @@ class MergeNotifier:
             hitl_kind="notification",
             applicant="",
             reason="每日治理摘要",
+            show_meta=False,
+            show_trace=False,
         )
         return await card_sender.send_card_with_id(card)
 
@@ -304,7 +314,14 @@ class MergeNotifier:
             lines.append(f"标题: {title}")
         if url:
             lines.append(f"链接: {url}")
-        lines.append("CI 观察中，出结论后本会话会收到审批或失败卡片")
+        entered_at = ""
+        if record.transitions:
+            entered_at = str(record.transitions[-1].get("at") or "")
+        if entered_at:
+            lines.append(f"进入时间: {entered_at}")
+        lines.append(
+            "事件通知（本卡不会更新）；CI 结论另发审批或失败卡"
+        )
         card = ApprovalCard(
             session_id=record.task_key,
             trace_id=record.task_key,
@@ -316,6 +333,8 @@ class MergeNotifier:
             hitl_kind="notification",
             applicant="",
             reason="PR 进入合并通道",
+            show_meta=False,
+            show_trace=False,
         )
         card.target = self._default_target or ""
         ok = await card_sender.send_card(card)
@@ -343,6 +362,7 @@ class MergeNotifier:
     def _build_resolved_card(
         self, record: MergeRecord, outcome: str, detail: str
     ) -> ApprovalCard:
+        outcome = self._effective_outcome(record, outcome)
         kind = _RESOLVED_KINDS.get(outcome, "merge_resolved_failed")
         return ApprovalCard(
             session_id=record.task_key,
@@ -355,28 +375,113 @@ class MergeNotifier:
             hitl_kind=kind,
             applicant="",
             reason="",
+            show_meta=False,
+            show_trace=False,
         )
 
     @staticmethod
-    def _resolved_output(record: MergeRecord, outcome: str, detail: str) -> str:
+    def _approved(record: MergeRecord) -> bool:
+        """绿色成功卡的唯一判据：有 approve 转移，且审批人非空。"""
+        if not record.approver.strip():
+            return False
+        return any(
+            str(item.get("action") or "") == "approve"
+            for item in record.transitions
+            if isinstance(item, dict)
+        )
+
+    @classmethod
+    def _effective_outcome(cls, record: MergeRecord, outcome: str) -> str:
+        if outcome in {"merged", "external_merged"}:
+            return "merged" if cls._approved(record) else "external_merged"
+        return outcome
+
+    @staticmethod
+    def _last_transition_at(record: MergeRecord) -> str:
+        if not record.transitions:
+            return ""
+        last = record.transitions[-1]
+        if not isinstance(last, dict):
+            return ""
+        return str(last.get("at") or "")
+
+    @classmethod
+    def _terminal_lines(
+        cls,
+        record: MergeRecord,
+        *,
+        headline: str,
+        status: str,
+        approver: str,
+    ) -> str:
+        lines = [
+            headline,
+            f"PR: {record.repo}#{record.pr_number}",
+            f"状态: {status}",
+            f"审批人: {approver}",
+        ]
+        at = cls._last_transition_at(record)
+        if at:
+            lines.append(f"时间: {at}")
+        return "\n".join(lines)
+
+    @classmethod
+    def _resolved_output(
+        cls, record: MergeRecord, outcome: str, detail: str
+    ) -> str:
         if outcome == "merged":
             sha = (detail or record.merged_sha or record.head_sha)[:12]
-            return f"✅ 已合并 {sha}（审批人 {record.approver or '未知'}）"
+            return cls._terminal_lines(
+                record,
+                headline=f"✅ 已合并 {sha}（审批人 {record.approver}）",
+                status="已合并（本通道审批通过）",
+                approver=record.approver,
+            )
+        if outcome == "external_merged":
+            sha = (detail or record.merged_sha or record.head_sha)[:12]
+            return cls._terminal_lines(
+                record,
+                headline=f"⚠️ 已合并 {sha}，但未经本通道审批",
+                status="已合并（通道外）",
+                approver="无（通道外合并）",
+            )
         if outcome == "rejected":
             approver = record.approver or detail or "未知"
-            return f"🚫 已拒绝（审批人 {approver}）"
+            return cls._terminal_lines(
+                record,
+                headline=f"🚫 已拒绝（审批人 {approver}）",
+                status="已拒绝",
+                approver=approver,
+            )
         if outcome == "superseded":
             if detail.strip():
-                return f"⚠️ 本卡已作废：{detail.strip()}"
-            return (
-                f"⚠️ 本卡已作废：PR head 变了（{record.head_sha[:12]}）；"
-                "新记录已重建"
+                headline = f"⚠️ 本卡已作废：{detail.strip()}"
+            else:
+                headline = (
+                    f"⚠️ 本卡已作废：PR head 变了（{record.head_sha[:12]}）；"
+                    "新记录已重建"
+                )
+            return cls._terminal_lines(
+                record,
+                headline=headline,
+                status="已作废",
+                approver=record.approver or "无",
             )
         if outcome == "expired":
-            return "⏳ 审批已过期，已重发新卡"
+            return cls._terminal_lines(
+                record,
+                headline="⏳ 审批已过期，已重发新卡",
+                status="审批已过期",
+                approver=record.approver or "无",
+            )
         reason = (detail or record.failure_reason or "未知原因").strip()
         summary = reason.splitlines()[0][:200] if reason else "未知原因"
-        return f"❌ 合并失败：{summary}"
+        return cls._terminal_lines(
+            record,
+            headline=f"❌ 合并失败：{summary}",
+            status="合并失败",
+            approver=record.approver or "无",
+        )
 
     @staticmethod
     def _approval_output(

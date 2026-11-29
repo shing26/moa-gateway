@@ -130,10 +130,16 @@ def test_card_omits_blank_applicant_and_reason() -> None:
 
 
 @pytest.mark.parametrize(
-    "hitl_kind",
-    ["merge_approval", "notification", "merge_resolved_merged"],
+    ("hitl_kind", "expect_fence"),
+    [
+        ("merge_approval", True),
+        ("notification", False),
+        ("merge_resolved_merged", False),
+    ],
 )
-def test_d2_a13_card_body_has_no_bare_backtick_lines(hitl_kind: str) -> None:
+def test_d2_a13_card_body_has_no_bare_backtick_lines(
+    hitl_kind: str, expect_fence: bool
+) -> None:
     card = ApprovalCard(
         session_id="s", trace_id="t", agent_name="merge_gate",
         intent="merge_approval", agent_output="line one\nline two",
@@ -148,7 +154,7 @@ def test_d2_a13_card_body_has_no_bare_backtick_lines(hitl_kind: str) -> None:
 
     assert payload["header"]["title"]["content"]
     assert "line one" in body
-    assert "```" in body
+    assert ("```" in body) is expect_fence
     assert not [
         line
         for line in body.splitlines()
@@ -208,13 +214,13 @@ def test_d2_a15_plain_body_payload_matches_v13() -> None:
             "template": "orange",
         },
         "elements": [
-            {"tag": "markdown", "content": "**Agent**: merge_gate"},
-            {"tag": "markdown", "content": "**Intent**: merge_approval"},
-            {"tag": "markdown", "content": "**Trace**: t"},
+            {"tag": "markdown", "content": "**代理**: merge_gate"},
+            {"tag": "markdown", "content": "**意图**: merge_approval"},
+            {"tag": "markdown", "content": "**追踪**: t"},
             {"tag": "hr"},
             {
                 "tag": "markdown",
-                "content": f"**Agent Output**:\n```\n{output}\n```",
+                "content": f"**详情**:\n```\n{output}\n```",
             },
             {"tag": "hr"},
             {
@@ -248,6 +254,25 @@ def test_d2_a15_plain_body_payload_matches_v13() -> None:
     assert json.dumps(
         card.to_card_payload(), ensure_ascii=False
     ) == json.dumps(expected, ensure_ascii=False)
+
+
+def test_external_merged_card_is_a_warning_without_buttons() -> None:
+    """C1：外部合并卡是橙色警示，不是绿色成功。"""
+    card = ApprovalCard(
+        session_id="s",
+        trace_id="t",
+        agent_name="merge_gate",
+        intent="merge_approval",
+        agent_output="⚠️ 已合并，但未经本通道审批",
+        channel="feishu",
+        target="chat",
+        hitl_kind="merge_resolved_external_merged",
+    )
+
+    payload = card.to_card_payload()
+    assert payload["header"]["title"]["content"] == "Agent Gateway - 未经审批合并"
+    assert payload["header"]["template"] == "orange"
+    assert [e for e in payload["elements"] if e.get("tag") == "action"] == []
 
 
 @pytest.mark.parametrize(

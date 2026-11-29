@@ -220,7 +220,7 @@ def test_closed_terminates_open_records_with_honest_reason(
 def test_closed_merged_retires_existing_card(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T3：PR 在通道外被合并 → 有 message id 的审批卡改成「已合并」终态。"""
+    """T3：PR 在通道外被合并 → 审批卡改成「未经审批合并」终态。"""
     store = MergeStore()
     notifier = RecordingNotifier()
     _wire(monkeypatch, store, notifier)
@@ -245,7 +245,7 @@ def test_closed_merged_retires_existing_card(
     assert notifier.resolved == [
         {
             "task_key": "shing26/moa-gateway#26@bee00000face",
-            "outcome": "merged",
+            "outcome": "external_merged",
             "detail": "0123456789abcdef",
             "card_message_id": "om_merge_1",
         }

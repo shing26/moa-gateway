@@ -196,4 +196,13 @@ V4  （人工，签收后）$env:PYTHONPATH='.'; python -m app.cli delivery aban
 
 ## 6. 签收记录
 
-（待所有者书面签收）
+**所有者签收**：2026-11-29，用户消息「签收，第二身份暂时搁置」。
+
+**签收对象**：已合并实现（PR #164 → `main`，merge commit
+`f2555633316143fa0de25f62aa2ece8c405eb850`，2026-11-27 21:37 +08）。
+
+**验收证据**：main 基线 `3268131` 复跑 V1 `160 passed`；
+V2 `2564 passed, 6 skipped`；V3 `All checks passed!`。
+
+**V4 实跑**：`dlv-5c400b831c8047d6a6af7cdc3b228c84` 已为 `abandoned`
+（failure code `abandoned`）；全库 `abandoned=76, in_flight=0`。

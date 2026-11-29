@@ -37,6 +37,7 @@ def _make_record(
     approver: str = "",
     merged_sha: str = "",
     failure_reason: str = "",
+    transitions: tuple[dict[str, Any], ...] = (),
 ) -> MergeRecord:
     return MergeRecord(
         repo=repo,
@@ -49,6 +50,7 @@ def _make_record(
         approver=approver,
         merged_sha=merged_sha,
         failure_reason=failure_reason,
+        transitions=transitions,
     )
 
 
@@ -714,6 +716,16 @@ async def test_resolved_card_updates_in_place_without_buttons(
         card_message_id="om_old",
         approver="alice",
         head_sha="abc123",
+        transitions=(
+            {
+                "from": MergeState.AWAITING_APPROVAL.value,
+                "to": MergeState.MERGING.value,
+                "action": "approve",
+                "at": "2026-11-29T00:00:00+00:00",
+            },
+        )
+        if outcome == "merged"
+        else (),
     )
     sender = _ResolvedCardSender()
     notifier = MergeNotifier(card_sender=sender, default_target="chat_123")
@@ -729,6 +741,40 @@ async def test_resolved_card_updates_in_place_without_buttons(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "detail", "status"),
+    [
+        ("rejected", "ou_alice", "已拒绝"),
+        ("superseded", "", "已作废"),
+        ("expired", "", "审批已过期"),
+        ("failed", "boom", "合并失败"),
+    ],
+)
+async def test_terminal_card_always_has_pr_approver_and_time(
+    outcome: str, detail: str, status: str
+) -> None:
+    """R5：失败/作废/拒绝/过期终态卡也要有 PR、状态、审批人和时间。"""
+    record = _make_record(
+        state=MergeState.FAILED.value,
+        card_message_id="om_old",
+        approver="alice",
+        transitions=({"at": "2026-11-29T00:00:00+00:00"},),
+    )
+    sender = _ResolvedCardSender()
+    notifier = MergeNotifier(card_sender=sender, default_target="chat_123")
+
+    ok = await notifier.send_resolved_card(record, outcome, detail)
+
+    assert ok
+    _message_id, card = sender.updates[0]
+    text = _card_text(card)
+    assert "PR: owner/repo#42" in text
+    assert f"状态: {status}" in text
+    assert "审批人: alice" in text
+    assert "时间: 2026-11-29T00:00:00+00:00" in text
+
+
+@pytest.mark.asyncio
 async def test_resolved_card_without_message_id_sends_nothing() -> None:
     """T3：没有卡片消息 id 时不发新消息。"""
     sender = _ResolvedCardSender()
@@ -740,6 +786,125 @@ async def test_resolved_card_without_message_id_sends_nothing() -> None:
 
     assert not ok
     assert sender.updates == []
+
+
+@pytest.mark.asyncio
+async def test_external_merged_card_is_orange_and_never_green() -> None:
+    """C1：通道外合并必须用橙色「未经审批合并」，不得出现成功符号。"""
+    record = _make_record(
+        state=MergeState.FAILED.value,
+        card_message_id="om_old",
+        approver="",
+        failure_reason="PR 已在 GitHub 侧合并，未经本通道审批",
+        transitions=(
+            {
+                "from": MergeState.AWAITING_APPROVAL.value,
+                "to": MergeState.FAILED.value,
+                "action": "fail",
+                "at": "2026-11-29T00:00:00+00:00",
+            },
+        ),
+    )
+    sender = _ResolvedCardSender()
+    notifier = MergeNotifier(card_sender=sender, default_target="chat_123")
+
+    ok = await notifier.send_resolved_card(
+        record, "merged", "0123456789abcdef"
+    )
+
+    assert ok
+    _message_id, card = sender.updates[0]
+    text = _card_text(card)
+    assert card.hitl_kind == "merge_resolved_external_merged"
+    assert card.to_card_payload()["header"]["template"] == "orange"
+    assert "未经本通道审批" in text
+    assert "审批人: 无（通道外合并）" in text
+    assert "✅" not in text
+    assert not _has_action_buttons(card)
+
+
+@pytest.mark.asyncio
+async def test_merged_outcome_without_approve_transition_degrades() -> None:
+    """C3：approver 有值但缺 approve 转移，也不得渲染成绿色成功。"""
+    record = _make_record(
+        state=MergeState.MERGED.value,
+        card_message_id="om_old",
+        approver="alice",
+        transitions=(),
+    )
+    sender = _ResolvedCardSender()
+    notifier = MergeNotifier(card_sender=sender, default_target="chat_123")
+
+    ok = await notifier.send_resolved_card(record, "merged", "abc123")
+
+    assert ok
+    _message_id, card = sender.updates[0]
+    assert card.hitl_kind == "merge_resolved_external_merged"
+    assert "✅" not in _card_text(card)
+
+
+@pytest.mark.asyncio
+async def test_approve_transition_without_approver_degrades() -> None:
+    """C3：有 approve 转移但审批人为空，同样不得渲染成绿色成功。"""
+    record = _make_record(
+        state=MergeState.MERGED.value,
+        card_message_id="om_old",
+        approver="",
+        transitions=(
+            {
+                "from": MergeState.AWAITING_APPROVAL.value,
+                "to": MergeState.MERGING.value,
+                "action": "approve",
+                "at": "2026-11-29T00:00:00+00:00",
+            },
+        ),
+    )
+    sender = _ResolvedCardSender()
+    notifier = MergeNotifier(card_sender=sender, default_target="chat_123")
+
+    ok = await notifier.send_resolved_card(record, "merged", "abc123")
+
+    assert ok
+    _message_id, card = sender.updates[0]
+    assert card.hitl_kind == "merge_resolved_external_merged"
+    assert "✅" not in _card_text(card)
+
+
+@pytest.mark.asyncio
+async def test_pr_opened_card_is_an_immutable_event_notice() -> None:
+    """C6：没有 message id 的事件卡必须明说不会更新，且不暴露内部元数据。"""
+    sender = _FakeCardSender()
+    notifier = MergeNotifier(card_sender=sender, default_target="chat_123")
+    record = _make_record(transitions=({"at": "2026-11-29T00:00:00+00:00"},))
+
+    ok = await notifier.send_pr_opened_card(
+        record, title="fix: card truth", url="https://github.com/o/r/pull/42"
+    )
+
+    assert ok
+    card = sender.sent_cards[0]
+    text = _card_text(card)
+    assert "本卡不会更新" in text
+    assert "CI 观察中" not in text
+    assert "代理" not in text
+    assert "追踪" not in text
+    assert not _has_action_buttons(card)
+
+
+@pytest.mark.asyncio
+async def test_digest_card_is_plain_text_without_internal_meta() -> None:
+    """C7：摘要卡用普通 Markdown，不显示代理/意图/追踪。"""
+    sender = _FakeCardSender()
+    notifier = MergeNotifier(card_sender=sender, default_target="chat_digest")
+
+    await notifier.send_digest_card("近 24h: 新开 1")
+
+    card = sender.sent_cards[0]
+    text = _card_text(card)
+    assert "近 24h" in text
+    assert "```" not in text
+    assert "代理" not in text
+    assert "追踪" not in text
 
 
 @pytest.mark.asyncio
@@ -798,14 +963,46 @@ async def test_expired_resolved_card_text_and_no_buttons() -> None:
 @pytest.mark.parametrize(
     ("outcome", "detail", "expected"),
     [
-        ("merged", "0123456789abcdef", "✅ 已合并 0123456789ab（审批人 alice）"),
-        ("rejected", "ou_alice", "🚫 已拒绝（审批人 alice）"),
+        (
+            "merged",
+            "0123456789abcdef",
+            (
+                "✅ 已合并 0123456789ab（审批人 alice）\n"
+                "PR: owner/repo#42\n"
+                "状态: 已合并（本通道审批通过）\n"
+                "审批人: alice"
+            ),
+        ),
+            (
+                "rejected",
+                "ou_alice",
+                (
+                    "🚫 已拒绝（审批人 alice）\n"
+                    "PR: owner/repo#42\n"
+                    "状态: 已拒绝\n"
+                    "审批人: alice"
+                ),
+            ),
         (
             "superseded",
             "",
-            "⚠️ 本卡已作废：PR head 变了（abc123）；新记录已重建",
+                (
+                    "⚠️ 本卡已作废：PR head 变了（abc123）；新记录已重建\n"
+                    "PR: owner/repo#42\n"
+                    "状态: 已作废\n"
+                    "审批人: alice"
+                ),
+            ),
+            (
+                "failed",
+                "merge conflict on main",
+                (
+                    "❌ 合并失败：merge conflict on main\n"
+                    "PR: owner/repo#42\n"
+                    "状态: 合并失败\n"
+                    "审批人: alice"
+                ),
         ),
-        ("failed", "merge conflict on main", "❌ 合并失败：merge conflict on main"),
     ],
 )
 def test_expired_outcome_does_not_change_existing_texts(
@@ -947,7 +1144,12 @@ async def test_t5_no_job_names_degrades_to_plain_ci_failed() -> None:
     assert sender.sent == []
     assert len(sender.updates) == 1
     _message_id, card = sender.updates[0]
-    assert card.agent_output == "❌ 合并失败：CI 未通过"
+    assert card.agent_output == (
+        "❌ 合并失败：CI 未通过\n"
+        "PR: owner/repo#42\n"
+        "状态: 合并失败\n"
+        "审批人: 无"
+    )
 
 
 def test_withdraw_pending_approval_removes_hitl_entry() -> None:
