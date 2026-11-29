@@ -587,7 +587,22 @@ async def test_t6_stale_callback_on_merged_returns_409_and_resolves_merged(
         head_sha="abc123",
         state=MergeState.MERGED.value,
         card_message_id="om_card_1",
+        approver="alice",
         merged_sha="deadbeefcafe",
+        transitions=(
+            {
+                "from": MergeState.AWAITING_APPROVAL.value,
+                "to": MergeState.MERGING.value,
+                "action": "approve",
+                "at": "2026-11-29T00:00:00+00:00",
+            },
+            {
+                "from": MergeState.MERGING.value,
+                "to": MergeState.MERGED.value,
+                "action": "complete",
+                "at": "2026-11-29T00:01:00+00:00",
+            },
+        ),
     )
     error = InvalidMergeTransition(MergeState.MERGED, MergeAction.APPROVE)
 

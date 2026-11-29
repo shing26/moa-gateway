@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from app.redact import redact
 from apps.code_review_pipeline.delivery.stats import collect_stats
 
 logger = logging.getLogger("moa.delivery.digest")
@@ -46,9 +47,16 @@ class DigestItem:
     text: str
     url: str = ""
     age_seconds: float | None = None
+    failure: str = ""
+    next_step: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {"text": self.text, "url": self.url}
+        return {
+            "text": self.text,
+            "url": self.url,
+            "failure": self.failure,
+            "next_step": self.next_step,
+        }
 
 
 @dataclass(frozen=True)
@@ -244,6 +252,20 @@ def _run_url(payload: dict[str, Any]) -> str:
     return url if isinstance(url, str) else ""
 
 
+def _failure_summary(payload: dict[str, Any]) -> str:
+    failure = payload.get("failure")
+    if not isinstance(failure, dict):
+        return ""
+    message = failure.get("message")
+    if not isinstance(message, str) or not message.strip():
+        return ""
+    first_line = redact(message).strip().splitlines()[0]
+    summary = " ".join(first_line.split())
+    if len(summary) <= 120:
+        return summary
+    return summary[:120] + "…"
+
+
 def _run_item(
     payload: dict[str, Any],
     *,
@@ -388,11 +410,25 @@ def build_digest_report(
                 if isinstance(raw_code, str) and raw_code.strip():
                     code = raw_code.strip()
             run_id = str(payload.get("run_id") or "unknown")
-            text = (
-                f"{run_id} · {code} · {_format_age(seconds)} · （无链接）"
+            failure_text = _failure_summary(payload)
+            url = _run_url(payload)
+            next_step = (
+                f"delivery retry --run-id {run_id} / "
+                f"delivery abandon --run-id {run_id} --reason ..."
             )
+            parts = [run_id, code, _format_age(seconds)]
+            if failure_text:
+                parts.append(failure_text)
+            parts.append(url or "（无链接）")
+            parts.append(f"下一步: {next_step}")
             stuck.append(
-                DigestItem(text=text, url="", age_seconds=seconds)
+                DigestItem(
+                    text=" · ".join(parts),
+                    url=url,
+                    age_seconds=seconds,
+                    failure=failure_text,
+                    next_step=next_step,
+                )
             )
     stuck.sort(
         key=lambda item: (
@@ -424,13 +460,14 @@ def build_digest_report(
     if not run_available:
         last_24h = {"unavailable": run_error}
     elif not payloads:
-        last_24h = {"runs": 0, "delivered": 0, "failed": 0}
+        last_24h = {"runs": 0, "delivered": 0, "abandoned": 0, "failed": 0}
     else:
         since = now.date() - timedelta(days=1)
         stats = collect_stats(run_dir, since=since)
         last_24h = {
             "runs": int(stats["runs"]),
             "delivered": int(stats["delivered"]),
+            "abandoned": int(stats["abandoned"]),
             "failed": int(stats["failed"]),
         }
 
@@ -464,9 +501,8 @@ def build_digest_report(
         lines.append(f"近 24h: 不可用（{run_error}）")
     else:
         lines.append(
-            "近 24h: 新开 {runs} · 合并 {delivered} · 失败 {failed}".format(
-                **last_24h
-            )
+            "近 24h: 新开 {runs} · 经审批合并 {delivered} · "
+            "放弃 {abandoned} · 失败 {failed}".format(**last_24h)
         )
 
     pending_lines = [f"  · {item.text}" for item in pending_shown]

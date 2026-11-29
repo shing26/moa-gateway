@@ -116,4 +116,10 @@ V3  $env:PYTHONPATH='.'; python -m ruff check .
 
 ## 6. 签收记录
 
-（待所有者书面签收）
+**所有者签收**：2026-11-29，用户消息「签收，第二身份暂时搁置」。
+
+**签收对象**：已合并实现（PR #168 → `main`，merge commit
+`61bb8f20b851c235dd3d123777f15cf8a27c02d1`，2026-11-27 21:32 +08）。
+
+**验收证据**：main 基线 `3268131` 复跑 V1 `64 passed`；
+V2 `2564 passed, 6 skipped`；V3 `All checks passed!`。

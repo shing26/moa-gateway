@@ -173,4 +173,11 @@ V4  （人工，签收后）用 FEISHU_PUSH_APPROVAL_TIMEOUT_S=60 发一张卡�
 
 ## 6. 签收记录
 
-（待所有者书面签收）
+**所有者签收**：2026-11-29，用户消息「签收，第二身份暂时搁置」。
+
+**签收对象**：已合并实现（PR #165 → `main`，merge commit
+`41c6746fe4f71dac9e0ce865e6cd12711f5b1875`，2026-11-27 21:27 +08）。
+
+**验收证据**：main 基线 `3268131` 复跑 V1 `110 passed`；
+V2 `2564 passed, 6 skipped`；V3 `All checks passed!`。
+V4 需发真实卡并强杀 CLI，本轮未重跑。

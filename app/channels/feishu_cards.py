@@ -20,6 +20,7 @@ _HITL_TITLES = {
     "merge_approval": "Agent Gateway - PR 合并审批",
     "merge_ci_failure": "Agent Gateway - CI 未通过",
     "merge_resolved_merged": "Agent Gateway - PR 已合并",
+    "merge_resolved_external_merged": "Agent Gateway - 未经审批合并",
     "merge_resolved_superseded": "Agent Gateway - 审批卡已作废",
     "merge_resolved_failed": "Agent Gateway - 合并失败",
     "push_resolved_expired": "Agent Gateway - 推送审批已失效",
@@ -31,6 +32,7 @@ _HITL_TEMPLATES = {
     "notification": "blue",
     "merge_ci_failure": "red",
     "merge_resolved_merged": "green",
+    "merge_resolved_external_merged": "orange",
     "merge_resolved_superseded": "orange",
     "merge_resolved_failed": "red",
     "push_resolved_expired": "orange",
@@ -42,6 +44,7 @@ _HITL_OUTPUT_LABELS = {
     "notification": "详情",
     "merge_ci_failure": "失败详情",
     "merge_resolved_merged": "结果",
+    "merge_resolved_external_merged": "状态",
     "merge_resolved_superseded": "状态",
     "merge_resolved_failed": "状态",
     "push_resolved_expired": "状态",
@@ -57,6 +60,22 @@ _NO_ACTION_KINDS = frozenset(
         "notification",
         "merge_ci_failure",
         "merge_resolved_merged",
+        "merge_resolved_external_merged",
+        "merge_resolved_superseded",
+        "merge_resolved_failed",
+        "push_resolved_expired",
+        "push_resolved_approved",
+        "push_resolved_rejected",
+    }
+)
+
+# 通知、摘要和合并终态是给人读的短文本，代码围栏会造成横向滚动；
+# 审批卡与 CI 失败详情仍保留围栏，因为那里可能是日志或多行原文。
+_TEXT_BODY_KINDS = frozenset(
+    {
+        "notification",
+        "merge_resolved_merged",
+        "merge_resolved_external_merged",
         "merge_resolved_superseded",
         "merge_resolved_failed",
         "push_resolved_expired",
@@ -82,31 +101,35 @@ class ApprovalCard:
     # 为空时不渲染对应行，既有卡片外观不变。
     applicant: str = ""
     reason: str = ""
+    # 摘要、PR 事件卡不需要内部代理/意图/追踪；审批与失败升级仍保留，供审计定位。
+    show_meta: bool = True
+    show_trace: bool = True
 
     def to_card_payload(self) -> dict[str, Any]:
         output = self.agent_output[:2000]
         output = re.sub(r"`{3,}", lambda match: "\u200b".join(match.group()), output)
-        elements: list[dict[str, Any]] = [
-            {"tag": "markdown", "content": f"**Agent**: {self.agent_name}"},
-            {"tag": "markdown", "content": f"**Intent**: {self.intent}"},
-            {"tag": "markdown", "content": f"**Trace**: {self.trace_id}"},
-        ]
+        elements: list[dict[str, Any]] = []
+        if self.show_meta:
+            elements += [
+                {"tag": "markdown", "content": f"**代理**: {self.agent_name}"},
+                {"tag": "markdown", "content": f"**意图**: {self.intent}"},
+            ]
+        if self.show_meta and self.show_trace:
+            elements.append(
+                {"tag": "markdown", "content": f"**追踪**: {self.trace_id}"}
+            )
         if self.applicant:
             elements.append(
                 {"tag": "markdown", "content": f"**申请人**: {self.applicant}"}
             )
         if self.reason:
             elements.append({"tag": "markdown", "content": f"**事由**: {self.reason}"})
-        elements += [
-            {"tag": "hr"},
-            {
-                "tag": "markdown",
-                "content": (
-                    f"**{_HITL_OUTPUT_LABELS.get(self.hitl_kind, 'Agent Output')}**:\n"
-                    f"```\n{output}\n```"
-                ),
-            },
-        ]
+        label = _HITL_OUTPUT_LABELS.get(self.hitl_kind, "详情")
+        if self.hitl_kind in _TEXT_BODY_KINDS:
+            body = f"**{label}**:\n{output}"
+        else:
+            body = f"**{label}**:\n```\n{output}\n```"
+        elements += [{"tag": "hr"}, {"tag": "markdown", "content": body}]
         if self.hitl_kind not in _NO_ACTION_KINDS:
             elements += [
                 {"tag": "hr"},
