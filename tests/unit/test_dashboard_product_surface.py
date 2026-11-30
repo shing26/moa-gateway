@@ -1,0 +1,422 @@
+"""产品界面（审批队列 / DeliveryRun / 证据链 / PR-CI）只读端点回归。
+
+钉住四件事：
+1. 空数据态显示 "暂无/未记录/未采集"，不编造记录；
+2. 审批队列字段来自 Run Record 与门禁配置，门禁状态如实标注；
+3. 每条记录带字段来源，PR/CI 缺失字段写 "未记录"；
+4. 新端点全部 GET 只读，沿用 dashboard 鉴权（客户端已带凭据）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from app.audit.wal import _canonical_payload, _chain_hash
+from app.config import settings
+from app.main import app
+from apps.code_review_pipeline.change.bundle import ChangeBundle, FileChange
+from apps.code_review_pipeline.change.refs import PullRequestRef
+from apps.code_review_pipeline.delivery.models import (
+    SCHEMA_VERSION,
+    DeliveryRequest,
+    DeliveryRun,
+    DeliveryRunState,
+    DeliveryUsage,
+    PushOutcome,
+    VerificationEvidence,
+)
+from apps.code_review_pipeline.delivery.run_store import DeliveryRunStore
+from apps.code_review_pipeline.merge_store import MergeRecord
+from tests.support import app_client
+
+
+@pytest.fixture
+def run_dir(tmp_path, monkeypatch):
+    directory = tmp_path / "delivery-runs"
+    directory.mkdir()
+    monkeypatch.setattr(settings, "delivery_run_record_dir", str(directory))
+    return directory
+
+
+@pytest.fixture
+def log_dir(tmp_path, monkeypatch):
+    directory = tmp_path / "audit-logs"
+    directory.mkdir()
+    monkeypatch.setattr(settings, "log_dir", str(directory))
+    return directory
+
+
+def _bundle() -> ChangeBundle:
+    return ChangeBundle(
+        base_sha="a" * 40,
+        branch="moa/fix",
+        title="fix title",
+        body="",
+        files=(FileChange(path="app/x.py", kind="modified", before_hash="b" * 8, after_hash="c" * 8),),
+        patch="diff --git a/app/x.py b/app/x.py",
+        patch_hash="p" * 64,
+        verify_command=("pytest", "-q", "tests/unit/test_x.py"),
+        verify_exit_code=0,
+        verify_output="ok",
+        model="test-model",
+        trace_id="trace-1",
+        verify_output_hash="o" * 64,
+    )
+
+
+def _run(
+    run_id: str,
+    state: DeliveryRunState,
+    *,
+    push: PushOutcome | None = None,
+    merge: MergeRecord | None = None,
+    verification: VerificationEvidence | None = None,
+    bundle: ChangeBundle | None = None,
+) -> DeliveryRun:
+    request = DeliveryRequest(
+        trace_id="trace-1",
+        repo="owner/name",
+        base_sha="a" * 40,
+        base_branch="main",
+        branch="moa/fix",
+        goal="fix the bug",
+        title="fix title",
+        body="",
+    )
+    moment = datetime(2026, 11, 30, 10, 0, tzinfo=UTC)
+    return DeliveryRun(
+        schema_version=SCHEMA_VERSION,
+        run_id=run_id,
+        trace_id="trace-1",
+        request=request,
+        topology="single",
+        state=state,
+        attempts=(),
+        verification=verification,
+        verifier_verdicts=(),
+        bundle=bundle,
+        push=push,
+        merge=merge,
+        usage=DeliveryUsage(),
+        failure=None,
+        started_at=moment,
+        updated_at=moment,
+    )
+
+
+def _push() -> PushOutcome:
+    return PushOutcome(
+        branch="moa/fix",
+        commit_sha="d" * 40,
+        pull_request=PullRequestRef(
+            number=42,
+            url="https://github.com/owner/name/pull/42",
+            head_sha="d" * 40,
+        ),
+    )
+
+
+def _save(directory: Path, run: DeliveryRun) -> None:
+    asyncio.run(DeliveryRunStore(directory).save(run))
+
+
+def _write_chain(path: Path, rows: list[dict[str, str]]) -> None:
+    previous = ""
+    lines: list[str] = []
+    for row in rows:
+        record = {**row, "prev_hash": previous}
+        entry_hash = _chain_hash(previous, _canonical_payload(record))
+        record["entry_hash"] = entry_hash
+        lines.append(json.dumps(record, ensure_ascii=False))
+        previous = entry_hash
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ── 空数据态 ─────────────────────────────────────────────────────────
+
+
+def test_product_pages_render_empty_states(run_dir, log_dir):
+    with app_client(app) as client:
+        approvals = client.get("/dashboard/product/approvals")
+        assert approvals.status_code == 200
+        assert "Agent Gateway" in approvals.text
+        assert "暂无待审批运行" in approvals.text
+
+        runs = client.get("/dashboard/product/runs")
+        assert runs.status_code == 200
+        assert "暂无 Run Record（未采集）" in runs.text
+
+        evidence = client.get("/dashboard/product/evidence")
+        assert evidence.status_code == 200
+        assert "未采集审计文件" in evidence.text
+        assert "暂无审计事件（未采集）" in evidence.text
+        assert "scripts/verify_audit_chain.py" in evidence.text
+
+        pr_ci = client.get("/dashboard/product/pr-ci")
+        assert pr_ci.status_code == 200
+        assert "暂无 PR/CI 记录（未采集）" in pr_ci.text
+
+
+def test_product_apis_return_empty_shapes(run_dir, log_dir):
+    with app_client(app) as client:
+        queue = client.get("/dashboard/api/product/approvals").json()
+        assert queue["items"] == []
+        assert queue["count"] == 0
+        assert "未采集" in queue["source_note"]
+
+        runs = client.get("/dashboard/api/product/runs").json()
+        assert runs["runs"] == []
+        assert runs["count"] == 0
+
+        evidence = client.get("/dashboard/api/product/evidence").json()
+        assert evidence["files"] == []
+        assert evidence["events"] == []
+        assert evidence["verify_command"] == "python scripts/verify_audit_chain.py"
+
+        pr_ci = client.get("/dashboard/api/product/pr-ci").json()
+        assert pr_ci["items"] == []
+        assert pr_ci["count"] == 0
+
+
+# ── 导航 ─────────────────────────────────────────────────────────────
+
+
+def test_product_nav_is_first_and_maintainer_tools_folded(run_dir, log_dir):
+    with app_client(app) as client:
+        page = client.get("/dashboard/overview")
+        assert page.status_code == 200
+        text = page.text
+        assert 'href="/dashboard/product/approvals"' in text
+        assert 'href="/dashboard/product/runs"' in text
+        assert 'href="/dashboard/product/evidence"' in text
+        assert 'href="/dashboard/product/pr-ci"' in text
+        # 维护者入口折叠但仍可达
+        assert '<details class="nav-group"' in text
+        assert "维护者工具" in text
+        assert 'href="/dashboard/ops"' in text
+        # 产品任务排在维护者分组之前
+        assert text.index("审批队列") < text.index("维护者工具")
+
+
+# ── 审批队列 ─────────────────────────────────────────────────────────
+
+
+def test_approval_queue_lists_real_pending_runs_with_gates(run_dir, monkeypatch):
+    monkeypatch.setattr(settings, "hitl_approver_ids", ("ou_approver",))
+    monkeypatch.setattr(settings, "gateway_allow_insecure", "")
+    monkeypatch.setattr(settings, "feishu_operator_open_id", "ou_operator")
+    _save(
+        run_dir,
+        _run(
+            "run-push",
+            DeliveryRunState.READY_FOR_PUSH_APPROVAL,
+            bundle=_bundle(),
+        ),
+    )
+    _save(
+        run_dir,
+        _run(
+            "run-merge",
+            DeliveryRunState.AWAITING_MERGE_APPROVAL,
+            push=_push(),
+            merge=MergeRecord(
+                repo="owner/name",
+                pr_number=42,
+                head_sha="d" * 40,
+                state="awaiting_approval",
+                ci_state="success",
+            ),
+        ),
+    )
+    _save(run_dir, _run("run-done", DeliveryRunState.MERGED, push=_push()))
+
+    with app_client(app) as client:
+        data = client.get("/dashboard/api/product/approvals").json()
+
+    assert data["count"] == 2
+    assert data["push_count"] == 1
+    assert data["merge_count"] == 1
+    by_id = {item["run_id"]: item for item in data["items"]}
+    assert set(by_id) == {"run-push", "run-merge"}
+
+    push_item = by_id["run-push"]
+    assert push_item["repo"] == "owner/name"
+    assert push_item["approval_type"] == "push"
+    assert push_item["state"] == "ready_for_push_approval"
+    assert push_item["bundle_hash"] == _bundle().bundle_hash
+    assert push_item["gate"]["expiry"]["status"] == "not_recorded"
+    assert "已配置" in push_item["gate"]["allowlist"]["label"]
+    assert "可校验" in push_item["gate"]["self_approval"]["label"]
+    for gate_name in ("expiry", "allowlist", "self_approval"):
+        assert push_item["gate"][gate_name]["source"]
+
+    merge_item = by_id["run-merge"]
+    assert merge_item["approval_type"] == "merge"
+    assert merge_item["gate"]["expiry"]["label"] == "未记录"
+
+
+def test_approval_page_shows_gate_labels(run_dir, monkeypatch):
+    monkeypatch.setattr(settings, "hitl_approver_ids", ())
+    monkeypatch.setattr(settings, "gateway_allow_insecure", "1")
+    monkeypatch.setattr(settings, "feishu_operator_open_id", "")
+    _save(
+        run_dir,
+        _run("run-push", DeliveryRunState.READY_FOR_PUSH_APPROVAL, bundle=_bundle()),
+    )
+    with app_client(app) as client:
+        page = client.get("/dashboard/product/approvals")
+    assert page.status_code == 200
+    assert "run-push" in page.text
+    assert "未配置 · insecure 放行" in page.text
+    assert "无法校验 · insecure 放行" in page.text
+
+
+# ── DeliveryRun 详情 ─────────────────────────────────────────────────
+
+
+def test_run_detail_uses_run_record_fields(run_dir):
+    verification = VerificationEvidence(
+        command=("pytest", "-q", "tests/unit/test_x.py"),
+        exit_code=0,
+        output_hash="o" * 64,
+        output_excerpt="3 passed",
+    )
+    _save(
+        run_dir,
+        _run(
+            "run-detail",
+            DeliveryRunState.READY_FOR_PUSH_APPROVAL,
+            bundle=_bundle(),
+            verification=verification,
+        ),
+    )
+    with app_client(app) as client:
+        data = client.get("/dashboard/api/product/runs/run-detail").json()
+        page = client.get("/dashboard/product/runs/run-detail")
+
+    assert data["run_id"] == "run-detail"
+    assert data["repo"] == "owner/name"
+    assert data["bundle_hash"] == _bundle().bundle_hash
+    assert data["verification"]["exit_code"] == 0
+    assert data["verification"]["command"] == ["pytest", "-q", "tests/unit/test_x.py"]
+    assert any(entry["label"] == "开始" for entry in data["timeline"])
+    assert "verification" in data["sources"]
+    assert page.status_code == 200
+    assert "验证命令与结果" in page.text
+    assert "字段来源" in page.text
+
+
+def test_run_detail_unknown_returns_not_found(run_dir):
+    with app_client(app) as client:
+        api = client.get("/dashboard/api/product/runs/missing-run")
+        page = client.get("/dashboard/product/runs/missing-run")
+    assert api.status_code == 404
+    assert page.status_code == 200
+    assert "未找到 Run Record" in page.text
+
+
+# ── 证据链 ───────────────────────────────────────────────────────────
+
+
+def test_evidence_chain_reports_valid_chain(log_dir, run_dir):
+    _write_chain(
+        log_dir / "audit-2026-11-30.jsonl",
+        [
+            {"timestamp": "2026-11-30T10:00:00+00:00", "agent_name": "a", "intent": "delivery"},
+            {"timestamp": "2026-11-30T10:00:05+00:00", "agent_name": "b", "intent": "merge"},
+        ],
+    )
+    _save(run_dir, _run("run-link", DeliveryRunState.MERGED))
+    with app_client(app) as client:
+        data = client.get("/dashboard/api/product/evidence").json()
+    assert data["file_count"] == 1
+    assert data["files"][0]["state"].startswith("完整")
+    assert data["files"][0]["broken_line"] is None
+    assert data["broken_files"] == 0
+    assert data["event_count"] == 2
+    assert data["run_count"] == 1
+    assert data["runs"][0]["run_id"] == "run-link"
+
+
+def test_evidence_chain_reports_broken_chain(log_dir, run_dir):
+    path = log_dir / "audit-2026-11-30.jsonl"
+    _write_chain(
+        path,
+        [{"timestamp": "2026-11-30T10:00:00+00:00", "agent_name": "a"}],
+    )
+    # 篡改第二行：追加一条 prev_hash 对不上的记录
+    lines = path.read_text(encoding="utf-8").splitlines()
+    tampered = json.loads(lines[0])
+    tampered["prev_hash"] = "d" * 64
+    tampered["entry_hash"] = "e" * 64
+    path.write_text(lines[0] + "\n" + json.dumps(tampered) + "\n", encoding="utf-8")
+    with app_client(app) as client:
+        data = client.get("/dashboard/api/product/evidence").json()
+    assert data["broken_files"] == 1
+    assert "第 2 行起无法证明连续" in data["files"][0]["state"]
+
+
+# ── PR / CI 状态 ─────────────────────────────────────────────────────
+
+
+def test_pr_ci_shows_existing_fields_and_missing_labels(run_dir):
+    _save(
+        run_dir,
+        _run(
+            "run-ci",
+            DeliveryRunState.AWAITING_MERGE_APPROVAL,
+            push=_push(),
+            merge=MergeRecord(
+                repo="owner/name",
+                pr_number=42,
+                head_sha="d" * 40,
+                state="awaiting_approval",
+                ci_state="success",
+                approver="alice",
+            ),
+        ),
+    )
+    _save(run_dir, _run("run-no-pr", DeliveryRunState.MERGED))
+    with app_client(app) as client:
+        data = client.get("/dashboard/api/product/pr-ci").json()
+    assert data["count"] == 1
+    item = data["items"][0]
+    assert item["run_id"] == "run-ci"
+    assert item["pr_number"] == 42
+    assert item["pr_url"] == "https://github.com/owner/name/pull/42"
+    assert item["ci_label"] == "通过"
+    assert item["mergeable_label"] == "未记录"
+    assert item["approver"] == "alice"
+    assert "未调用 GitHub" in item["source"]
+
+
+def test_pr_ci_marks_uncollected_checks_without_merge_record(run_dir):
+    _save(run_dir, _run("run-pushed", DeliveryRunState.WAITING_CI, push=_push()))
+    with app_client(app) as client:
+        data = client.get("/dashboard/api/product/pr-ci").json()
+    item = data["items"][0]
+    assert item["ci_state"] == ""
+    assert "未采集" in item["checks_label"]
+    assert item["mergeable_label"] == "未记录"
+
+
+# ── 只读约束 ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/dashboard/api/product/approvals",
+        "/dashboard/api/product/runs",
+        "/dashboard/api/product/evidence",
+        "/dashboard/api/product/pr-ci",
+    ],
+)
+def test_product_apis_are_get_only(path, run_dir, log_dir):
+    with app_client(app) as client:
+        assert client.get(path).status_code == 200
+        assert client.post(path, json={}).status_code == 405

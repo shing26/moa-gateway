@@ -747,6 +747,7 @@ textarea:disabled {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-height: 44px;
   margin-bottom: 14px;
   padding: 6px 10px;
   border-radius: var(--radius-md);
@@ -763,6 +764,9 @@ textarea:disabled {
 }
 
 .text-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
   color: var(--color-accent-strong);
   font-weight: 600;
 }
@@ -1256,4 +1260,127 @@ textarea:disabled {
   .chat-messages {
     min-height: 320px;
   }
+}
+
+/* ── 产品界面：分组导航与字段来源标注 ─────────────────────────── */
+.nav-section-label {
+  padding: 4px 12px 2px;
+  color: var(--color-ink-3);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.nav-item {
+  min-height: 44px;
+}
+.nav-group {
+  margin-top: 6px;
+  border-top: var(--rule-hair);
+  padding-top: 6px;
+}
+.nav-group > summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  color: var(--color-ink-2);
+  font-weight: 500;
+  font-size: 14px;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.nav-group > summary::-webkit-details-marker {
+  display: none;
+}
+.nav-group > summary::after {
+  content: "▸";
+  color: var(--color-ink-3);
+  font-size: 11px;
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+.nav-group[open] > summary::after {
+  transform: rotate(90deg);
+}
+.nav-group > summary:hover {
+  background: var(--color-surface-2);
+  color: var(--color-ink);
+}
+.nav-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+.source-tag {
+  display: block;
+  margin-top: 2px;
+  color: var(--color-ink-3);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.code-block {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  background: var(--color-surface-2);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mono-wrap {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 960px) {
+  .nav-section-label {
+    width: 100%;
+    padding: 2px 8px;
+  }
+  .nav-group {
+    border-top: 0;
+    padding-top: 0;
+  }
+  .nav-group-body {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 560px) {
+  .sidebar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .brand {
+    justify-content: flex-start;
+  }
+  .nav {
+    width: 100%;
+  }
+  .nav-item {
+    flex: 1 1 auto;
+  }
+  .nav-group {
+    width: 100%;
+  }
+  .nav-group-body {
+    flex-direction: column;
+  }
+  .nav-group-body .nav-item {
+    width: 100%;
+  }
+}
+
+/* 触屏目标：顶栏操作按钮在四个产品页同样可见，补齐到 44px，
+   仅调高度，不改字号/内边距结构。 */
+.top-actions .btn {
+  min-height: 44px;
+  height: auto;
 }

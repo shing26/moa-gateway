@@ -38,6 +38,15 @@ PAGES = [
     ("chat", "对话", "自主任务 Agent 对话界面"),
 ]
 
+# 产品任务入口：真实反映 README 主流程（审批 → 交付 → 证据 → PR/CI）。
+# 维护者工具（PAGES）在导航里折叠，但仍可展开直达。
+PRODUCT_PAGES = [
+    ("approvals", "审批队列", "待推送 / 待合并审批与门禁状态", "/dashboard/product/approvals"),
+    ("runs", "DeliveryRun", "运行详情、验证命令与审批时间线", "/dashboard/product/runs"),
+    ("evidence", "证据链", "审计链校验、关键事件与 Run Record", "/dashboard/product/evidence"),
+    ("pr-ci", "PR/CI 状态", "PR 链接、checks 与合并就绪度", "/dashboard/product/pr-ci"),
+]
+
 NAV_ICONS = {
     "overview": (
         '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" '
@@ -91,6 +100,31 @@ NAV_ICONS = {
         'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
         '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'
         '<path d="M9 9h6M9 12h4"/></svg>'
+    ),
+    "approvals": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" '
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M9 4h6a1 1 0 0 1 1 1v1H8V5a1 1 0 0 1 1-1z"/>'
+        '<path d="M8 6H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-2"/>'
+        '<path d="m9 14 2 2 4-4"/></svg>'
+    ),
+    "runs": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" '
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/>'
+        '<path d="M8.5 6H15a3 3 0 0 1 0 6H9a3 3 0 0 0 0 6h6.5"/></svg>'
+    ),
+    "evidence": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" '
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.5 1.5"/>'
+        '<path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.5-1.5"/></svg>'
+    ),
+    "pr-ci": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" '
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/>'
+        '<path d="M6 8.5v7"/><path d="M18 10.5c0 3-3 3.5-6 4"/></svg>'
     ),
 }
 
@@ -233,6 +267,14 @@ def policy_rows() -> str:
     return "\n".join(rows) or '<tr><td colspan="4" class="muted">暂无策略</td></tr>'
 
 
+def _nav_link(key: str, label: str, href: str, active_key: str | None) -> str:
+    active = " is-active" if key == active_key else ""
+    return (
+        f'<a class="nav-item{active}" href="{href}">'
+        f'<span class="nav-icon">{NAV_ICONS[key]}</span><span>{label}</span></a>'
+    )
+
+
 def render_shell(
     title: str,
     page_key: str,
@@ -240,13 +282,27 @@ def render_shell(
     content: str,
     active_key: str | None = None,
 ) -> HTMLResponse:
-    nav_items = []
-    for key, label, _ in PAGES:
-        active = " is-active" if key == (active_key or page_key) else ""
-        nav_items.append(
-            f'<a class="nav-item{active}" href="/dashboard/{key}">'
-            f'<span class="nav-icon">{NAV_ICONS[key]}</span><span>{label}</span></a>'
-        )
+    current = active_key or page_key
+    # 产品任务优先展示；维护者工具折叠在 <details> 内仍可直达。
+    product_items = [
+        _nav_link(key, label, href, current)
+        for key, label, _subtitle, href in PRODUCT_PAGES
+    ]
+    maintainer_items = [
+        _nav_link(key, label, f"/dashboard/{key}", current)
+        for key, label, _ in PAGES
+    ]
+    maintainer_keys = {key for key, _label, _ in PAGES}
+    maintainer_open = " open" if current in maintainer_keys else ""
+    nav = (
+        '<div class="nav-section-label">产品任务</div>'
+        + "\n".join(product_items)
+        + f'<details class="nav-group"{maintainer_open}>'
+        '<summary class="nav-group-summary"><span>维护者工具</span></summary>'
+        '<div class="nav-group-body">'
+        + "\n".join(maintainer_items)
+        + "</div></details>"
+    )
     # 请求期读取（而非 import 期固化）：test_dashboard_routes 在运行时切换
     # 鉴权 env 并断言侧栏文案随真实配置变化。
     auth_enabled = bool(
@@ -263,7 +319,7 @@ def render_shell(
         .replace("{{title}}", title)
         .replace("{{page_key}}", page_key)
         .replace("{{subtitle}}", subtitle)
-        .replace("{{nav}}", "\n".join(nav_items))
+        .replace("{{nav}}", nav)
         .replace("{{auth_foot}}", auth_foot)
         .replace("{{content}}", content)
     )
@@ -607,6 +663,7 @@ __all__ = [
     "HTML_SHELL",
     "NAV_ICONS",
     "PAGES",
+    "PRODUCT_PAGES",
     "bar_row",
     "chat_page",
     "esc",
