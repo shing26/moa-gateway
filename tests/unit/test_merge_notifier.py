@@ -1217,3 +1217,130 @@ async def test_pr_opened_card_renders_source_only_when_given() -> None:
         source="对账补发（webhook 可能漏投）",
     )
     assert "来源: 对账补发（webhook 可能漏投）" in _card_text(sender.sent_cards[-1])
+
+
+# ── P0-B：issue 事件卡（B4）──────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_issue_event_card_fields_and_order_are_frozen() -> None:
+    """B4：字段名与顺序逐字按 §4；issue 首行用 Issue:。"""
+    sender = _FakeCardSender()
+    notifier = MergeNotifier(card_sender=sender, default_target="chat_123")
+
+    ok = await notifier.send_issue_event_card(
+        repo="owner/repo",
+        number=7,
+        action="opened",
+        title="Bug",
+        url="https://github.com/owner/repo/issues/7",
+        actor="alice",
+        content="body text",
+        at="2026-11-30T00:00:00+00:00",
+    )
+
+    assert ok is True
+    assert len(sender.sent_cards) == 1
+    card = sender.sent_cards[0]
+    assert card.hitl_kind == "issue_event"
+    assert card.show_meta is False
+    assert card.show_trace is False
+    assert card.reason == "Issue 新建"
+    assert card.agent_output.split("\n") == [
+        "Issue: owner/repo#7",
+        "标题: Bug",
+        "链接: https://github.com/owner/repo/issues/7",
+        "动作: opened",
+        "发起人: alice",
+        "内容: body text",
+        "时间: 2026-11-30T00:00:00+00:00",
+        "来源: webhook",
+        "事件通知（本卡不会更新）",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_issue_event_comment_first_line_and_truncation() -> None:
+    """B4：issue_comment 首行用「评论」；正文 >500 字符截断并以 … 结尾。"""
+    sender = _FakeCardSender()
+    notifier = MergeNotifier(card_sender=sender, default_target="chat_123")
+
+    ok = await notifier.send_issue_event_card(
+        repo="owner/repo",
+        number=7,
+        action="commented",
+        title="Bug",
+        url="https://github.com/owner/repo/issues/7#issuecomment-1",
+        actor="alice",
+        content="x" * 600,
+        at="2026-11-30T00:00:00+00:00",
+        is_comment=True,
+    )
+
+    assert ok is True
+    card = sender.sent_cards[0]
+    assert card.reason == "Issue 新评论"
+    lines = card.agent_output.split("\n")
+    assert lines[0] == "评论: owner/repo#7"
+    content_line = next(line for line in lines if line.startswith("内容: "))
+    truncated = content_line[len("内容: ") :]
+    assert truncated.endswith("…")
+    assert len(truncated) == 501  # 500 字符 + 省略号
+
+
+@pytest.mark.asyncio
+async def test_issue_event_card_has_no_internal_metadata_or_fences() -> None:
+    """B4：卡片正文不含 代理 / 意图 / 追踪 / 代码围栏。"""
+    sender = _FakeCardSender()
+    notifier = MergeNotifier(card_sender=sender, default_target="chat_123")
+
+    await notifier.send_issue_event_card(
+        repo="owner/repo",
+        number=7,
+        action="opened",
+        title="T",
+        url="u",
+        actor="a",
+        content="hello ``` world",
+        at="t",
+    )
+
+    body = _card_text(sender.sent_cards[0])
+    for forbidden in ("代理", "意图", "追踪", "```"):
+        assert forbidden not in body
+    assert not _has_action_buttons(sender.sent_cards[0])
+
+
+@pytest.mark.asyncio
+async def test_issue_event_card_skipped_without_target(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """B4：没有 CODE_REVIEW_MERGE_CHANNEL 时 info + False，不发卡。"""
+    sender = _FakeCardSender()
+    notifier = MergeNotifier(card_sender=sender, default_target="")
+
+    with caplog.at_level("INFO", logger="moa.merge_notifier"):
+        ok = await notifier.send_issue_event_card(
+            repo="owner/repo", number=1, action="opened"
+        )
+
+    assert ok is False
+    assert sender.sent_cards == []
+    assert "no merge channel configured" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_issue_event_card_skipped_without_sender(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """B4：sender 未初始化时 warning + False，不抛异常。"""
+    monkeypatch.setattr(deps, "_card_sender", None)
+    notifier = MergeNotifier(default_target="chat_123")
+
+    with caplog.at_level("WARNING", logger="moa.merge_notifier"):
+        ok = await notifier.send_issue_event_card(
+            repo="owner/repo", number=1, action="opened"
+        )
+
+    assert ok is False
+    assert "card sender not initialized" in caplog.text

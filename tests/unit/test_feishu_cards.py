@@ -535,3 +535,43 @@ def test_existing_merge_resolved_rendering_is_unchanged() -> None:
     assert payload["header"]["title"]["content"] == "Agent Gateway - 合并失败"
     assert payload["header"]["template"] == "red"
     assert [e for e in payload["elements"] if e.get("tag") == "action"] == []
+
+
+def test_issue_event_kind_is_registered_in_all_five_maps() -> None:
+    """B3：issue_event 出现在五处映射中，标题/模板/标签逐字冻结。"""
+    from app.channels import feishu_cards as cards
+
+    assert cards._HITL_TITLES["issue_event"] == "Agent Gateway - Issue 动态"
+    assert cards._HITL_TEMPLATES["issue_event"] == "blue"
+    assert cards._HITL_OUTPUT_LABELS["issue_event"] == "详情"
+    assert "issue_event" in cards._NO_ACTION_KINDS
+    assert "issue_event" in cards._TEXT_BODY_KINDS
+
+
+def test_issue_event_card_has_no_action_and_no_fence() -> None:
+    """B3：issue_event 卡片无按钮、正文无代码围栏。"""
+    card = ApprovalCard(
+        session_id="s",
+        trace_id="t",
+        agent_name="merge_gate",
+        intent="merge_approval",
+        agent_output="Issue: a/b#1\n动作: opened\n来源: webhook",
+        channel="feishu",
+        target="chat",
+        hitl_kind="issue_event",
+        applicant="",
+        reason="Issue 新建",
+        show_meta=False,
+        show_trace=False,
+    )
+
+    payload = card.to_card_payload()
+    assert payload["header"]["title"]["content"] == "Agent Gateway - Issue 动态"
+    assert payload["header"]["template"] == "blue"
+    assert [e for e in payload["elements"] if e.get("tag") == "action"] == []
+    body = "\n".join(
+        el.get("content", "")
+        for el in payload["elements"]
+        if el.get("tag") == "markdown"
+    )
+    assert "```" not in body

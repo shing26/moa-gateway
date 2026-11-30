@@ -734,3 +734,20 @@ async def test_f7_memory_claims_are_bounded() -> None:
         assert await state.claim(f"k{index}", 3600) is True
 
     assert len(governance._memory_claims) <= limit
+
+
+def test_issue_card_claim_key_uses_prefix_issue_and_event_id() -> None:
+    """§7：issue 幂等键格式为 ``<prefix>:issue:<repo>#<n>:<event_id>:<kind>``。"""
+    key = governance.issue_card_claim_key("owner/repo", 7, "delivery-123")
+
+    assert key == (
+        f"{governance.CARD_CLAIM_PREFIX}:issue:owner/repo#7:delivery-123:issue_event"
+    )
+
+
+def test_issue_card_claim_key_coerces_number_and_honours_kind() -> None:
+    key = governance.issue_card_claim_key(
+        "owner/repo", "7", "event-1", kind="custom_kind"
+    )
+
+    assert key.endswith(":owner/repo#7:event-1:custom_kind")

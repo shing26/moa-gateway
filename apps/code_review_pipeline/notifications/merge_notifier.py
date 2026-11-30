@@ -38,6 +38,14 @@ _RESOLVED_KINDS = {
     "rejected": "notification",
 }
 
+# P0-B：issue 事件卡的"事由"短语（§4 逐字冻结）。
+_ISSUE_REASON = {
+    "opened": "Issue 新建",
+    "reopened": "Issue 重新打开",
+    "closed": "Issue 已关闭",
+    "commented": "Issue 新评论",
+}
+
 _CI_CATEGORY_PRIORITY = (
     "test_failure",
     "syntax_or_build",
@@ -384,6 +392,79 @@ class MergeNotifier:
         ok = await card_sender.send_card(card)
         if ok:
             logger.info("PR opened card sent for %s", record.task_key)
+        return ok
+
+    async def send_issue_event_card(
+        self,
+        *,
+        repo: str,
+        number: int,
+        action: str,
+        title: str = "",
+        url: str = "",
+        actor: str = "",
+        content: str = "",
+        at: str = "",
+        is_comment: bool = False,
+    ) -> bool:
+        """P0-B：issue / issue_comment 事件的通知卡（无按钮、不可更新）。
+
+        正文行顺序与字段名由冻结契约 §4 逐字规定；``issue_comment`` 首行用
+        ``评论:``。空字段整行省略，绝不渲染 ``None`` 或内部键名。发卡走
+        ``send_card``（不是 ``send_card_with_id``），不回写 ``card_message_id``：
+        事件卡是快照，不就地更新。
+
+        没有收件目标时打 info 并返回 ``False``；sender 未初始化时 warning +
+        ``False``，都不抛异常、不阻塞 webhook（由调用方的后台任务兜底）。
+        """
+        if not self._default_target:
+            logger.info(
+                "no merge channel configured (CODE_REVIEW_MERGE_CHANNEL); "
+                "skipping issue event card for %s#%s",
+                repo,
+                number,
+            )
+            return False
+        card_sender = self._resolve_card_sender()
+        if card_sender is None:
+            logger.warning("feishu card sender not initialized; skip issue event card")
+            return False
+        lines: list[str] = [
+            f"{'评论' if is_comment else 'Issue'}: {repo}#{int(number)}"
+        ]
+        if title:
+            lines.append(f"标题: {title}")
+        if url:
+            lines.append(f"链接: {url}")
+        lines.append(f"动作: {action}")
+        if actor:
+            lines.append(f"发起人: {actor}")
+        if content:
+            truncated = content if len(content) <= 500 else content[:500] + "…"
+            lines.append(f"内容: {truncated}")
+        if at:
+            lines.append(f"时间: {at}")
+        lines.append("来源: webhook")
+        lines.append("事件通知（本卡不会更新）")
+        card = ApprovalCard(
+            session_id=f"{repo}#{int(number)}",
+            trace_id=f"{repo}#{int(number)}",
+            agent_name="merge_gate",
+            intent="merge_approval",
+            agent_output="\n".join(lines),
+            channel="feishu",
+            target=self._default_target or "",
+            hitl_kind="issue_event",
+            applicant="",
+            reason=_ISSUE_REASON.get(action, "Issue 动态"),
+            show_meta=False,
+            show_trace=False,
+        )
+        ok = await card_sender.send_card(card)
+        if ok:
+            logger.info(
+                "issue event card sent for %s#%s (%s)", repo, number, action
+            )
         return ok
 
     def _build_approval_card(
