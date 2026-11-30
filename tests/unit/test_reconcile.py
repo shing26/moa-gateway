@@ -450,16 +450,22 @@ async def test_f1_get_pr_failure_skips_record_and_round_continues() -> None:
 
 
 class _RacingStore(MergeStore):
-    """第一次 supersede 被别的写入者抢先（``InvalidMergeTransition``）。"""
+    """指定记录上的指定动作被别的写入者抢先（``InvalidMergeTransition``）。"""
 
-    def __init__(self, race_identity: tuple[str, int, str]) -> None:
+    def __init__(
+        self,
+        race_identity: tuple[str, int, str],
+        *,
+        race_action: MergeAction = MergeAction.SUPERSEDE,
+    ) -> None:
         super().__init__()
         self._race_identity = race_identity
+        self._race_action = race_action
 
     def transition(
         self, identity: tuple[str, int, str], action: MergeAction, *, at: str, **updates: Any
     ) -> MergeRecord:  # type: ignore[override]
-        if identity == self._race_identity and action is MergeAction.SUPERSEDE:
+        if identity == self._race_identity and action is self._race_action:
             raise InvalidMergeTransition(MergeState.WATCHING, action)
         return super().transition(identity, action, at=at, **updates)
 
@@ -485,13 +491,67 @@ async def test_f1_invalid_transition_on_one_record_does_not_abort_round() -> Non
         }
     )
 
-    await governance.reconcile_once(
+    result = await governance.reconcile_once(
         github, store, notifier, (REPO, other), state=FakeDeliveryState()
     )
 
     assert store.get((REPO, 184, "sha-old")).state == MergeState.WATCHING.value
     assert store.get((other, 7, "sha-7")).state == MergeState.SUPERSEDED.value
     assert store.get((other, 7, "sha-7b")) is not None
+    # 加强（修复轮 2）：竞态那条不计账，另一条成功作废照常计入。
+    assert result.superseded == 1
+    assert [
+        (action.repo, action.pr_number, action.head_sha)
+        for action in result.actions
+        if action.kind == "supersede"
+    ] == [(other, 7, "sha-7")]
+
+
+@pytest.mark.asyncio
+async def test_f5_supersede_race_does_not_report_untouched_record() -> None:
+    """修复轮 2：supersede 撞竞态时，不得报告"作废了 N 条"。"""
+    store = _RacingStore((REPO, 184, "sha-old"))
+    store.save(_watching(184, "sha-old"))
+    notifier = RecordingNotifier()
+    github = FakeGitHub(pulls={REPO: [_pull(184, "sha-new")]})
+
+    result = await governance.reconcile_once(
+        github, store, notifier, (REPO,), state=FakeDeliveryState()
+    )
+
+    assert store.get((REPO, 184, "sha-old")).state == MergeState.WATCHING.value
+    assert result.superseded == 0
+    assert [action.kind for action in result.actions].count("supersede") == 0
+    assert result.backfilled == 1
+    assert notifier.resolved == []
+
+
+@pytest.mark.asyncio
+async def test_f5_terminate_race_does_not_report_untouched_record() -> None:
+    """修复轮 2：terminate 竞态不计账，同一轮其它记录照常终结。"""
+    store = _RacingStore((REPO, 184, "sha-a"), race_action=MergeAction.FAIL)
+    store.save(_watching(184, "sha-a"))
+    store.save(_watching(185, "sha-b"))
+    notifier = RecordingNotifier()
+    github = FakeGitHub(
+        pulls={REPO: []},
+        prs={
+            (REPO, 184): {"merged": True, "state": "closed", "merge_commit_sha": "x"},
+            (REPO, 185): {"merged": True, "state": "closed", "merge_commit_sha": "y"},
+        },
+    )
+
+    result = await governance.reconcile_once(
+        github, store, notifier, (REPO,), state=FakeDeliveryState()
+    )
+
+    assert store.get((REPO, 184, "sha-a")).state == MergeState.WATCHING.value
+    assert store.get((REPO, 185, "sha-b")).state == MergeState.FAILED.value
+    assert result.terminated == 1
+    assert [
+        action.head_sha for action in result.actions if action.kind == "terminate"
+    ] == ["sha-b"]
+    assert [item["task_key"] for item in notifier.resolved] == [f"{REPO}#185@sha-b"]
 
 
 @pytest.mark.asyncio

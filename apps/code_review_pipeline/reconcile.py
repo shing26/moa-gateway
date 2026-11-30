@@ -403,17 +403,17 @@ async def reconcile_once(
                             current.value,
                         )
                         continue
-                    actions.append(
-                        ReconcileAction(
-                            kind="supersede",
-                            repo=repo_spec,
-                            pr_number=number,
-                            head_sha=old.head_sha,
-                            state=MergeState.SUPERSEDED.value,
-                        )
+                    action = ReconcileAction(
+                        kind="supersede",
+                        repo=repo_spec,
+                        pr_number=number,
+                        head_sha=old.head_sha,
+                        state=MergeState.SUPERSEDED.value,
                     )
-                    superseded += 1
                     if dry_run:
+                        # dry-run 无事务：清单即"将会做"的事实。
+                        actions.append(action)
+                        superseded += 1
                         continue
                     try:
                         updated = store.transition(
@@ -421,13 +421,16 @@ async def reconcile_once(
                         )
                     except InvalidMergeTransition:
                         # can() 判的是快照：别的写入者可能已抢先迁移该记录。
-                        # 单条记录失败不影响本轮其它记录（F1）。
+                        # 单条记录失败不影响本轮其它记录（F1）；那条记录一动
+                        # 没动，所以也不得进 actions、不得计数（F5）。
                         logger.warning(
                             "reconcile: supersede raced for %s; skip",
                             old.task_key,
                             exc_info=True,
                         )
                         continue
+                    actions.append(action)
+                    superseded += 1
                     await _safe_resolved(notifier, updated, "superseded")
 
                 record = MergeRecord(
@@ -522,30 +525,33 @@ async def reconcile_once(
                     current.value,
                 )
                 continue
-            actions.append(
-                ReconcileAction(
-                    kind="terminate",
-                    repo=repo_spec,
-                    pr_number=record.pr_number,
-                    head_sha=record.head_sha,
-                    state=MergeState.FAILED.value,
-                    detail=reason,
-                )
+            action = ReconcileAction(
+                kind="terminate",
+                repo=repo_spec,
+                pr_number=record.pr_number,
+                head_sha=record.head_sha,
+                state=MergeState.FAILED.value,
+                detail=reason,
             )
-            terminated += 1
             if dry_run:
+                # dry-run 无事务：清单即"将会做"的事实。
+                actions.append(action)
+                terminated += 1
                 continue
             try:
                 updated = store.transition(
                     record.identity, MergeAction.FAIL, at=at, failure_reason=reason
                 )
             except InvalidMergeTransition:
+                # 竞态时那条记录一动没动：不得进 actions、不得计数（F5）。
                 logger.warning(
                     "reconcile: terminate raced for %s; skip",
                     record.task_key,
                     exc_info=True,
                 )
                 continue
+            actions.append(action)
+            terminated += 1
             await _safe_resolved(notifier, updated, outcome, detail)
 
     return ReconcileResult(
