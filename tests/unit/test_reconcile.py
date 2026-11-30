@@ -18,6 +18,14 @@ from apps.code_review_pipeline.merge_store import MergeRecord, MergeStore
 REPO = "shing26/moa-gateway"
 
 
+@pytest.fixture(autouse=True)
+def _clear_governance_memory_claims():
+    """F7：进程内 claim 备忘是模块级的，用例间必须清空避免串味。"""
+    governance._reset_memory_claims()
+    yield
+    governance._reset_memory_claims()
+
+
 def _iso() -> str:
     from datetime import UTC, datetime
 
@@ -682,3 +690,47 @@ async def test_delivery_state_claim_fails_open_when_store_unavailable() -> None:
     state = governance.DeliveryState(store_factory=boom)
 
     assert await state.claim("k", 10) is True
+
+
+@pytest.mark.asyncio
+async def test_f7_memory_claim_blocks_repeats_when_redis_unavailable() -> None:
+    """F7：Redis 持续抛异常时，第一次 claim 仍 fail-open，第二次被内存闸挡住。"""
+
+    def boom():
+        raise ConnectionError("redis down")
+
+    state = governance.DeliveryState(store_factory=boom)
+
+    assert await state.claim("k", 10) is True
+    assert await state.claim("k", 10) is False
+
+
+@pytest.mark.asyncio
+async def test_f7_release_clears_memory_claim_and_allows_retry() -> None:
+    """F7：release 同时清内存表，发卡失败后下一轮可以重新 claim。"""
+
+    def boom():
+        raise ConnectionError("redis down")
+
+    state = governance.DeliveryState(store_factory=boom)
+
+    assert await state.claim("k", 10) is True
+    assert await state.claim("k", 10) is False
+    await state.release("k")
+    assert await state.claim("k", 10) is True
+
+
+@pytest.mark.asyncio
+async def test_f7_memory_claims_are_bounded() -> None:
+    """F7：内存 claim 表有界——超过上限个不同 key 后长度不超过上限。"""
+
+    def boom():
+        raise ConnectionError("redis down")
+
+    state = governance.DeliveryState(store_factory=boom)
+    limit = governance.MEMORY_CLAIM_LIMIT
+
+    for index in range(limit + 50):
+        assert await state.claim(f"k{index}", 3600) is True
+
+    assert len(governance._memory_claims) <= limit

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import json
 import logging
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -51,6 +53,35 @@ RECONCILE_LAG_MULTIPLIER = 3
 WEBHOOK_CARD_SOURCE = "webhook"
 RECONCILE_CARD_SOURCE = "对账补发（webhook 可能漏投）"
 
+# F7：Redis 不可用时 claim fail-open，同一键每轮都会放行 → 对账持续刷屏。
+# 进程中再加一道有界内存 claim 备忘（模块级：webhook 每次请求都新建
+# ``DeliveryState`` 实例，挂在实例上等于没有第二道闸）。Redis 故障时退化为
+# "每进程生命周期每键一张"，既不丢卡也不刷屏；不持久化、不写 Redis。
+MEMORY_CLAIM_LIMIT = 4096
+_memory_claims: OrderedDict[str, float] = OrderedDict()
+
+
+def _reset_memory_claims() -> None:
+    """测试钩子：清空进程内 claim 备忘，避免用例间串味。"""
+    _memory_claims.clear()
+
+
+def _memory_claim_active(key: str, now: float) -> bool:
+    expiry = _memory_claims.get(key)
+    if expiry is None:
+        return False
+    if expiry <= now:
+        _memory_claims.pop(key, None)
+        return False
+    return True
+
+
+def _remember_memory_claim(key: str, ttl_s: int, now: float) -> None:
+    _memory_claims[key] = now + max(int(ttl_s), 0)
+    _memory_claims.move_to_end(key)
+    while len(_memory_claims) > MEMORY_CLAIM_LIMIT:
+        _memory_claims.popitem(last=False)
+
 
 def card_claim_key(repo: str, pr_number: int, head_sha: str) -> str:
     """D4 的幂等键：``repo + number + head_sha + kind``（kind = pr_opened）。"""
@@ -73,7 +104,18 @@ class DeliveryState:
         self._store_factory = store_factory or _redis_state_store
 
     async def claim(self, key: str, ttl_s: int) -> bool:
-        """``SET NX`` 抢占；Redis 不可用时 fail-open（宁重一张卡，不漏一张）。"""
+        """``SET NX`` 抢占；Redis 不可用时 fail-open（宁重一张卡，不漏一张）。
+
+        先过进程内内存闸：未过期且已存在 → 直接 ``False``；否则先记入内存表再
+        走 Redis。Redis 抛异常仍返回 ``True``（fail-open），但同进程的重复已被
+        内存表挡住（F7）。Redis 返回 ``False`` 时内存表那条会误记，同 key 后续
+        仍由 Redis 拦住，可以容忍。
+        """
+        now = time.monotonic()
+        if _memory_claim_active(key, now):
+            logger.info("card claim already held in memory for %s; skip", key)
+            return False
+        _remember_memory_claim(key, ttl_s, now)
         try:
             store = self._store_factory()
             client = await store.connect()
@@ -95,6 +137,7 @@ class DeliveryState:
             return True
 
     async def release(self, key: str) -> None:
+        _memory_claims.pop(key, None)
         try:
             store = self._store_factory()
             client = await store.connect()
