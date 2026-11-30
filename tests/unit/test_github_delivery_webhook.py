@@ -13,6 +13,7 @@ import pytest
 
 from app.config import settings
 from app.main import app
+from apps.code_review_pipeline import reconcile as governance
 from apps.code_review_pipeline.merge_store import MergeStore
 from apps.code_review_pipeline.routing.github_signature import sign_payload
 from tests.support import app_client
@@ -26,6 +27,8 @@ class RecordingNotifier:
     def __init__(self) -> None:
         self.opened: list[dict[str, Any]] = []
         self.resolved: list[dict[str, Any]] = []
+        self.issue_events: list[dict[str, Any]] = []
+        self.fail_issue = False
 
     async def send_pr_opened_card(
         self, record: Any, *, title: str, url: str, source: str = ""
@@ -48,6 +51,34 @@ class RecordingNotifier:
             }
         )
         return True
+
+    async def send_issue_event_card(
+        self,
+        *,
+        repo: str,
+        number: int,
+        action: str,
+        title: str = "",
+        url: str = "",
+        actor: str = "",
+        content: str = "",
+        at: str = "",
+        is_comment: bool = False,
+    ) -> bool:
+        self.issue_events.append(
+            {
+                "repo": repo,
+                "number": number,
+                "action": action,
+                "title": title,
+                "url": url,
+                "actor": actor,
+                "content": content,
+                "at": at,
+                "is_comment": is_comment,
+            }
+        )
+        return not self.fail_issue
 
 
 @pytest.fixture(autouse=True)
@@ -524,11 +555,20 @@ def test_storage_failure_returns_503_and_logs_delivery_id(
     assert "delivery-c2-123" in caplog.text
 
 
-@pytest.mark.parametrize("event", ["issues", "check_suite", "pull_request_review"])
+@pytest.mark.parametrize(
+    ("event", "action"),
+    [
+        # P0-B 起 ``issues/opened`` 是 handled 事件；``issues`` 改用被忽略的
+        # ``labeled`` 继续验证同一 C3 护栏，其余两类事件保持原 action。
+        ("issues", "labeled"),
+        ("check_suite", "opened"),
+        ("pull_request_review", "opened"),
+    ],
+)
 def test_non_pull_request_event_is_ignored_without_store_write(
-    monkeypatch: pytest.MonkeyPatch, event: str
+    monkeypatch: pytest.MonkeyPatch, event: str, action: str
 ) -> None:
-    """C3：X-GitHub-Event 存在且非 pull_request → 200 ignored，store 不写入。"""
+    """C3：未分流事件 → 200 ignored，store 不写入（P0-B 后 issues 仅忽略其未处理 action）。"""
     store = MergeStore()
     notifier = RecordingNotifier()
     _wire(monkeypatch, store, notifier)
@@ -536,7 +576,7 @@ def test_non_pull_request_event_is_ignored_without_store_write(
 
     response = _post(
         client,
-        _pr_payload("opened", 26, "bee00000face"),
+        _pr_payload(action, 26, "bee00000face"),
         event=event,
     )
 
@@ -684,3 +724,567 @@ def test_f3_synchronize_claims_entry_card_so_reconcile_keeps_quiet(
     assert result.backfilled == 0
     assert notifier.opened == []
     assert state.claimed == {key}
+
+
+# ── P0-B：issues / issue_comment 事件分流与 issue 卡片（B1/B2/B5/B6/B7/B8）──
+
+_ISSUE = {
+    "id": 9001,
+    "title": "feat: issue event card",
+    "html_url": "https://github.com/shing26/moa-gateway/issues/42",
+    "body": "请处理这个问题",
+    "created_at": "2026-11-30T01:02:03+00:00",
+    "updated_at": "2026-11-30T04:05:06+00:00",
+}
+_SENDER = {"login": "shing26", "type": "User"}
+_COMMENT = {
+    "id": 7001,
+    "html_url": "https://github.com/shing26/moa-gateway/issues/42#issuecomment-7001",
+    "body": "我来跟进",
+    "created_at": "2026-11-30T02:03:04+00:00",
+    "updated_at": "2026-11-30T02:03:04+00:00",
+    "user": {"login": "shing26", "type": "User"},
+}
+
+
+class _RecordingDeliveryState:
+    """记录 claim / write 的投递状态替身（B2/B5/B8）。"""
+
+    def __init__(self) -> None:
+        self.claimed: set[str] = set()
+        self.released: list[str] = []
+        self.writes: list[tuple[str, dict[str, Any]]] = []
+
+    async def claim(self, key: str, ttl_s: int) -> bool:
+        if key in self.claimed:
+            return False
+        self.claimed.add(key)
+        return True
+
+    async def release(self, key: str) -> None:
+        self.released.append(key)
+        self.claimed.discard(key)
+
+    async def write(
+        self, key: str, payload: dict[str, Any], *, ttl_s: int | None = None
+    ) -> None:
+        self.writes.append((key, payload))
+
+    async def read(self, key: str) -> dict[str, Any] | None:
+        for written_key, payload in reversed(self.writes):
+            if written_key == key:
+                return payload
+        return None
+
+
+def _wire_delivery_state(monkeypatch: pytest.MonkeyPatch, state: Any) -> None:
+    from app.routes import github_delivery as route
+
+    monkeypatch.setattr(settings, "governance_repos", ("shing26/moa-gateway",))
+    monkeypatch.setattr(route, "_delivery_state", lambda: state)
+
+
+def _issue_payload(
+    action: str,
+    number: int = 42,
+    *,
+    issue: dict[str, Any] | None = None,
+    sender: dict[str, Any] | None = None,
+    repo: str = "shing26/moa-gateway",
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "action": action,
+        "number": number,
+        "repository": {"full_name": repo},
+    }
+    if issue is not None:
+        payload["issue"] = issue
+    if sender is not None:
+        payload["sender"] = sender
+    return payload
+
+
+def _comment_payload(
+    *,
+    number: int = 42,
+    comment: dict[str, Any] | None = None,
+    sender: dict[str, Any] | None = None,
+    issue: dict[str, Any] | None = None,
+    repo: str = "shing26/moa-gateway",
+    action: str = "created",
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "action": action,
+        "number": number,
+        "repository": {"full_name": repo},
+    }
+    if comment is not None:
+        payload["comment"] = comment
+    if sender is not None:
+        payload["sender"] = sender
+    if issue is not None:
+        payload["issue"] = issue
+    return payload
+
+
+@pytest.mark.parametrize("action", ["opened", "reopened", "closed"])
+def test_b1_issues_handled_actions_queue_card(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """B1：issues 的 opened/reopened/closed → 202 card queued + 一张 issue 卡。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    response = _post(
+        client,
+        _issue_payload(action, issue=_ISSUE, sender=_SENDER),
+        event="issues",
+        delivery_id=f"delivery-issue-{action}",
+    )
+
+    assert response.status_code == 202
+    assert response.json() == {"card": "queued"}
+    assert len(notifier.issue_events) == 1
+    event = notifier.issue_events[0]
+    assert event["repo"] == "shing26/moa-gateway"
+    assert event["number"] == 42
+    assert event["action"] == action
+    assert event["title"] == _ISSUE["title"]
+    assert event["url"] == _ISSUE["html_url"]
+    assert event["actor"] == "shing26"
+    assert event["content"] == _ISSUE["body"]
+    assert event["at"] == _ISSUE["created_at"]
+    assert event["is_comment"] is False
+    # 状态机隔离：issue 事件不产生 MergeRecord
+    assert store.list_open() == []
+    assert notifier.opened == []
+    assert notifier.resolved == []
+
+
+@pytest.mark.parametrize("action", ["edited", "labeled", "assigned", "transferred"])
+def test_b1_issues_unhandled_actions_are_ignored(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """B1：issues 的其他 action → 200 ignored，不 claim、不发卡。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    response = _post(
+        client,
+        _issue_payload(action, issue=_ISSUE, sender=_SENDER),
+        event="issues",
+        delivery_id="delivery-issue-ignored",
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
+    assert notifier.issue_events == []
+    assert state.claimed == set()
+
+
+def test_b1_issue_comment_created_queues_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B1：issue_comment.created → 202 card queued，卡片首行用「评论」。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    response = _post(
+        client,
+        _comment_payload(comment=_COMMENT, sender=_SENDER, issue=_ISSUE),
+        event="issue_comment",
+        delivery_id="delivery-comment-1",
+    )
+
+    assert response.status_code == 202
+    assert response.json() == {"card": "queued"}
+    assert len(notifier.issue_events) == 1
+    event = notifier.issue_events[0]
+    assert event["action"] == "commented"
+    assert event["is_comment"] is True
+    assert event["title"] == _ISSUE["title"]
+    assert event["url"] == _COMMENT["html_url"]
+    assert event["actor"] == "shing26"
+    assert event["content"] == _COMMENT["body"]
+    assert event["at"] == _COMMENT["created_at"]
+    assert store.list_open() == []
+
+
+@pytest.mark.parametrize("action", ["edited", "deleted"])
+def test_b1_issue_comment_unhandled_actions_are_ignored(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """B1：issue_comment 的非 created → 200 ignored，不 claim、不发卡。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    response = _post(
+        client,
+        _comment_payload(
+            comment=_COMMENT, sender=_SENDER, issue=_ISSUE, action=action
+        ),
+        event="issue_comment",
+        delivery_id="delivery-comment-ignored",
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
+    assert notifier.issue_events == []
+    assert state.claimed == set()
+
+
+@pytest.mark.parametrize("event", ["check_suite", "workflow_run", "totally_unknown"])
+def test_b1_other_events_stay_ignored(
+    monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    """B1：check_suite / 未知事件仍 200 ignored。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    response = _post(
+        client,
+        _issue_payload("opened", issue=_ISSUE, sender=_SENDER),
+        event=event,
+        delivery_id="delivery-other",
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
+    assert notifier.issue_events == []
+
+
+@pytest.mark.parametrize(
+    ("event", "payload"),
+    [
+        ("issues", {"action": "opened", "number": 42}),
+        ("issues", {"action": "opened", "repository": {"full_name": "r/x"}}),
+        (
+            "issues",
+            {"action": "opened", "number": "abc", "repository": {"full_name": "r/x"}},
+        ),
+        ("issue_comment", {"action": "created", "number": 42}),
+        ("issue_comment", {"action": "created", "repository": {"full_name": "r/x"}}),
+    ],
+)
+def test_b2_handled_events_missing_identity_return_400(
+    monkeypatch: pytest.MonkeyPatch, event: str, payload: dict[str, Any]
+) -> None:
+    """B2：handled 事件缺 repo/number（含不可转整数）→ 400 + last_error，无卡无 claim。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    response = _post(client, payload, event=event, delivery_id="delivery-b2")
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "error": "invalid_payload",
+        "message": "repo/number required",
+    }
+    assert notifier.issue_events == []
+    assert state.claimed == set()
+    error_writes = [
+        p for k, p in state.writes if k == governance.DELIVERY_LAST_ERROR_KEY
+    ]
+    assert error_writes
+    assert error_writes[-1]["status"] == 400
+
+
+@pytest.mark.parametrize("event", ["check_suite", "workflow_run", "unknown_event"])
+def test_b2_event_type_alone_never_returns_400(
+    monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    """B2：仅事件类型不同绝不产生 400——空载荷也是 200 ignored。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    response = _post(client, {}, event=event, delivery_id="delivery-b2-type")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
+
+
+def test_b2_issues_ignored_action_without_identity_never_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B2：issues 的未处理 action 在缺身份字段时仍 200 ignored（先判 action）。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    response = _post(
+        client, {"action": "labeled"}, event="issues", delivery_id="delivery-b2-ign"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
+
+
+def test_b5_same_delivery_sends_one_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B5：同一 X-GitHub-Delivery 投递两次 → 恰好 1 张卡，第二次 200 idempotent。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+    payload = _issue_payload("opened", issue=_ISSUE, sender=_SENDER)
+
+    first = _post(client, payload, event="issues", delivery_id="delivery-dup")
+    second = _post(client, payload, event="issues", delivery_id="delivery-dup")
+
+    assert first.status_code == 202
+    assert second.status_code == 200
+    assert second.json() == {"status": "idempotent"}
+    assert len(notifier.issue_events) == 1
+
+
+def test_b5_different_delivery_sends_two_cards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B5：不同 delivery id → 2 张卡。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+    payload = _issue_payload("opened", issue=_ISSUE, sender=_SENDER)
+
+    first = _post(client, payload, event="issues", delivery_id="delivery-a")
+    second = _post(client, payload, event="issues", delivery_id="delivery-b")
+
+    assert first.status_code == 202
+    assert second.status_code == 202
+    assert len(notifier.issue_events) == 2
+
+
+def test_b5_send_failure_releases_claim_for_redelivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B5：发卡失败 → release；同 delivery 重投可补发。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    notifier.fail_issue = True
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+    payload = _issue_payload("opened", issue=_ISSUE, sender=_SENDER)
+
+    first = _post(client, payload, event="issues", delivery_id="delivery-retry")
+
+    assert first.status_code == 202
+    assert len(notifier.issue_events) == 1  # 一次失败尝试
+    assert state.claimed == set()  # claim 已释放
+    assert state.released
+
+    notifier.fail_issue = False
+    second = _post(client, payload, event="issues", delivery_id="delivery-retry")
+
+    assert second.status_code == 202
+    assert len(notifier.issue_events) == 2  # 第二次补发成功
+    assert state.claimed  # 成功后保留 claim
+
+
+def test_b5_redis_failure_fails_open_but_memory_gate_blocks_repeat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B5：Redis 异常时 fail-open 仍发卡；同进程重复被 F7 内存闸挡住。"""
+    from app.routes import github_delivery as route
+
+    governance._reset_memory_claims()
+
+    def boom():
+        raise ConnectionError("redis down")
+
+    state = governance.DeliveryState(store_factory=boom)
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    _wire(monkeypatch, store, notifier)
+    monkeypatch.setattr(settings, "governance_repos", ("shing26/moa-gateway",))
+    monkeypatch.setattr(route, "_delivery_state", lambda: state)
+    client = app_client(app)
+    payload = _issue_payload("opened", issue=_ISSUE, sender=_SENDER)
+
+    try:
+        first = _post(client, payload, event="issues", delivery_id="delivery-redis")
+        second = _post(client, payload, event="issues", delivery_id="delivery-redis")
+    finally:
+        governance._reset_memory_claims()
+
+    assert first.status_code == 202
+    assert second.status_code == 200
+    assert second.json() == {"status": "idempotent"}
+    assert len(notifier.issue_events) == 1
+
+
+@pytest.mark.parametrize(
+    ("sender", "user", "sender_login"),
+    [
+        # 条件一：sender.type == "Bot"
+        ({"login": "moa-bot", "type": "Bot"}, {"login": "alice", "type": "User"}, None),
+        # 条件二：comment.user.type == "Bot"
+        ({"login": "alice", "type": "User"}, {"login": "moa-bot", "type": "Bot"}, None),
+        # 条件三：sender.login == comment.user.login 且是 GitHub App bot（[bot]）
+        (
+            {"login": "moa-gateway[bot]", "type": "User"},
+            {"login": "moa-gateway[bot]", "type": "User"},
+            "moa-gateway[bot]",
+        ),
+    ],
+)
+def test_b6_bot_comments_are_ignored_without_claim(
+    monkeypatch: pytest.MonkeyPatch,
+    sender: dict[str, Any],
+    user: dict[str, Any],
+    sender_login: str | None,
+) -> None:
+    """B6：三种 bot 判定 → 200 ignored，不 claim、不发卡。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+    comment = dict(_COMMENT)
+    comment["user"] = user
+    sender_obj = dict(sender)
+    if sender_login is not None:
+        sender_obj["login"] = sender_login
+
+    response = _post(
+        client,
+        _comment_payload(comment=comment, sender=sender_obj, issue=_ISSUE),
+        event="issue_comment",
+        delivery_id="delivery-bot",
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
+    assert notifier.issue_events == []
+    assert state.claimed == set()
+
+
+class _MergeStoreForbidden:
+    """任何属性访问即视为 issue 路径误触 merge_store。"""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"issue path touched merge_store.{name}")
+
+
+class _MergeActionForbidden:
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"issue path touched MergeAction.{name}")
+
+
+@pytest.mark.parametrize(
+    ("event", "payload"),
+    [
+        ("issues", _issue_payload("opened", issue=_ISSUE, sender=_SENDER)),
+        (
+            "issue_comment",
+            _comment_payload(comment=_COMMENT, sender=_SENDER, issue=_ISSUE),
+        ),
+    ],
+)
+def test_b7_issue_path_does_not_touch_merge_state(
+    monkeypatch: pytest.MonkeyPatch, event: str, payload: dict[str, Any]
+) -> None:
+    """B7：issue 事件路径零调用 merge_store / MergeAction / transition。"""
+    from app.routes import github_delivery as route
+
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, MergeStore(), notifier)
+    _wire_delivery_state(monkeypatch, state)
+    monkeypatch.setattr(route, "merge_store", _MergeStoreForbidden())
+    monkeypatch.setattr(route, "MergeAction", _MergeActionForbidden())
+    client = app_client(app)
+
+    response = _post(client, payload, event=event, delivery_id="delivery-b7")
+
+    assert response.status_code == 202
+    assert response.json() == {"card": "queued"}
+
+
+@pytest.mark.parametrize(
+    ("event", "payload", "delivery_id"),
+    [
+        (
+            "issues",
+            _issue_payload("opened", issue=_ISSUE, sender=_SENDER),
+            "delivery-b8-handled",
+        ),
+        (
+            "issues",
+            _issue_payload("labeled", issue=_ISSUE, sender=_SENDER),
+            "delivery-b8-ignored",
+        ),
+        (
+            "check_suite",
+            {
+                "action": "completed",
+                "number": 7,
+                "repository": {"full_name": "shing26/moa-gateway"},
+            },
+            "delivery-b8-check",
+        ),
+    ],
+)
+def test_b8_observation_written_for_ignored_and_handled(
+    monkeypatch: pytest.MonkeyPatch,
+    event: str,
+    payload: dict[str, Any],
+    delivery_id: str,
+) -> None:
+    """B8：ignored 与 handled 都写 DELIVERY_LAST_RECEIVED_KEY，字段与 §5 一致。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    _post(client, payload, event=event, delivery_id=delivery_id)
+
+    received = [
+        p for k, p in state.writes if k == governance.DELIVERY_LAST_RECEIVED_KEY
+    ]
+    assert received
+    last = received[-1]
+    assert last["event"] == event
+    assert last["action"] == payload.get("action", "")
+    assert last["repo"] == "shing26/moa-gateway"
+    assert last["number"] == payload.get("number", 0)
+    assert last["delivery_id"] == delivery_id

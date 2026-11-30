@@ -49,6 +49,9 @@ router = APIRouter()
 # 只翻译这四个 action，其余（labeled / edited / assigned …）显式忽略。
 _HANDLED_ACTIONS = frozenset({"opened", "reopened", "synchronize", "closed"})
 
+# P0-B：issues 事件只处理这三个 action（§2 事件矩阵）。
+_ISSUE_HANDLED_ACTIONS = frozenset({"opened", "reopened", "closed"})
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -93,6 +96,10 @@ async def _record_received(
         else ""
     )
     x_github_event = str(event or "")
+    try:
+        number = int(body.get("number") or 0)
+    except (TypeError, ValueError):
+        number = 0
     await state.write(
         governance.DELIVERY_LAST_RECEIVED_KEY,
         {
@@ -101,7 +108,7 @@ async def _record_received(
             "event": x_github_event,
             "action": str(action or ""),
             "repo": repo,
-            "number": int(body.get("number") or 0),
+            "number": number,
         },
         ttl_s=governance.DELIVERY_STATE_TTL_S,
     )
@@ -156,10 +163,29 @@ async def github_delivery_webhook(
         event=event, delivery_id=delivery_id, action=action, body=body
     )
 
-    # C3 最小护栏（P0-A）：存在且不是 pull_request 的事件一律 200 ignored。
-    # 头缺失时保持改动前的行为（仍按 pull_request 处理），所以既有 14 条
-    # 不带该头的 webhook 用例零改动通过。完整事件分流与 issue 卡片留 P0-B。
-    if event and event.strip().lower() != "pull_request":
+    # 事件分流（P0-B §2）：X-GitHub-Event 是唯一判据，body.action 为二级判据。
+    # 头缺失/空时保持改动前的行为（仍按 pull_request 处理），所以既有 14 条
+    # 不带该头的 webhook 用例零改动通过。
+    event_name = event.strip().lower() if event else "pull_request"
+
+    if event_name == "issues":
+        if action not in _ISSUE_HANDLED_ACTIONS:
+            logger.info("delivery webhook: issues action %r is ignored", action)
+            return JSONResponse({"status": "ignored"}, status_code=200)
+        return await _handle_issue_event(
+            body, action, delivery_id, background_tasks
+        )
+
+    if event_name == "issue_comment":
+        if action != "created":
+            logger.info(
+                "delivery webhook: issue_comment action %r is ignored", action
+            )
+            return JSONResponse({"status": "ignored"}, status_code=200)
+        return await _handle_issue_comment(body, delivery_id, background_tasks)
+
+    # C3 护栏保持不变：check_suite / 未知事件一律 200 ignored。
+    if event_name != "pull_request":
         logger.info(
             "delivery webhook: event %r is not pull_request; ignored", event
         )
@@ -197,6 +223,251 @@ async def github_delivery_webhook(
         )
         await _record_error(503, "storage_unavailable")
         return JSONResponse({"error": "storage_unavailable"}, status_code=503)
+
+
+def _issue_identity(body: dict[str, Any]) -> tuple[str, int]:
+    """issue / issue_comment 的必需身份：``repository.full_name`` + 正整数 ``number``。"""
+    repository = body.get("repository")
+    repo = (
+        str(repository.get("full_name") or "").strip()
+        if isinstance(repository, dict)
+        else ""
+    )
+    try:
+        number = int(body.get("number") or 0)
+    except (TypeError, ValueError):
+        number = 0
+    return repo, max(0, number)
+
+
+def _issue_event_id(
+    delivery_id: str, obj: dict[str, Any], fallback_action: str, created_at: str
+) -> str:
+    """幂等 id：优先投递头，其次对象 id，最后 ``action:created_at``（§7）。"""
+    if delivery_id:
+        return delivery_id
+    obj_id = obj.get("id")
+    if obj_id is not None and str(obj_id):
+        return str(obj_id)
+    return f"{fallback_action}:{created_at}"
+
+
+def _issue_timestamp(obj: dict[str, Any]) -> str:
+    """对应对象的 ISO 时间原样输出；缺字段返回空串（整行省略）。"""
+    return str(obj.get("created_at") or obj.get("updated_at") or "")
+
+
+def _is_bot_comment(body: dict[str, Any]) -> bool:
+    """§6：任一条件成立即视为 bot 自身评论。
+
+    第三条在无 bot login 配置时退化为 GitHub App 的 ``[bot]`` 登录名约定
+    （``sender.login == comment.user.login`` 且以 ``[bot]`` 结尾），不新增
+    配置或依赖；普通用户登录名不会以 ``[bot]`` 结尾，不会误伤真人评论。
+    """
+    sender = body.get("sender")
+    sender = sender if isinstance(sender, dict) else {}
+    comment = body.get("comment")
+    comment = comment if isinstance(comment, dict) else {}
+    user = comment.get("user")
+    user = user if isinstance(user, dict) else {}
+    if str(sender.get("type") or "") == "Bot":
+        return True
+    if str(user.get("type") or "") == "Bot":
+        return True
+    sender_login = str(sender.get("login") or "")
+    user_login = str(user.get("login") or "")
+    return (
+        bool(sender_login)
+        and sender_login == user_login
+        and sender_login.endswith("[bot]")
+    )
+
+
+async def _send_issue_card(
+    notifier: MergeNotifier,
+    state: governance.DeliveryState | None,
+    claim_key: str,
+    *,
+    repo: str,
+    number: int,
+    action: str,
+    title: str,
+    url: str,
+    actor: str,
+    content: str,
+    at: str,
+    is_comment: bool,
+) -> None:
+    """后台发 issue 卡；失败释放 claim，让后续重投有机会补发（§7）。"""
+    sent = False
+    try:
+        sent = await notifier.send_issue_event_card(
+            repo=repo,
+            number=number,
+            action=action,
+            title=title,
+            url=url,
+            actor=actor,
+            content=content,
+            at=at,
+            is_comment=is_comment,
+        )
+    except Exception:  # noqa: BLE001 - 发卡是展示层：异常只告警，失败释放 claim 供重投
+        logger.warning(
+            "failed to send issue event card for %s#%s", repo, number, exc_info=True
+        )
+        sent = False
+    if not sent and state is not None:
+        await state.release(claim_key)
+        logger.info(
+            "released issue card claim for %s#%s (%s); redelivery may retry",
+            repo,
+            number,
+            action,
+        )
+
+
+async def _handle_issue_event(
+    body: dict[str, Any],
+    action: str,
+    delivery_id: str,
+    background_tasks: BackgroundTasks,
+) -> JSONResponse:
+    """``issues`` 的 opened/reopened/closed：claim → 排后台发卡 → 202。
+
+    **不碰** merge_store / MergeAction / 状态机：issue 事件没有 PR 身份，
+    也不该产生 MergeRecord。
+    """
+    repo, number = _issue_identity(body)
+    if not repo or not number:
+        logger.warning(
+            "delivery webhook: issues payload missing repo/number (action=%s)",
+            action,
+        )
+        await _record_error(400, "invalid_payload: repo/number required")
+        return JSONResponse(
+            {"error": "invalid_payload", "message": "repo/number required"},
+            status_code=400,
+        )
+    try:
+        issue = body.get("issue")
+        issue = issue if isinstance(issue, dict) else {}
+        sender = body.get("sender")
+        sender = sender if isinstance(sender, dict) else {}
+        event_id = _issue_event_id(
+            delivery_id, issue, action, str(issue.get("created_at") or "")
+        )
+        claim_key = governance.issue_card_claim_key(repo, number, event_id)
+        state = _delivery_state()
+        if state is not None:
+            claimed = await state.claim(
+                claim_key, int(settings.governance_card_claim_ttl_s)
+            )
+            if not claimed:
+                logger.info(
+                    "delivery webhook: issue card already claimed for %s#%s; idempotent",
+                    repo,
+                    number,
+                )
+                return JSONResponse({"status": "idempotent"}, status_code=200)
+        background_tasks.add_task(
+            _send_issue_card,
+            _notifier(),
+            state,
+            claim_key,
+            repo=repo,
+            number=number,
+            action=action,
+            title=str(issue.get("title") or ""),
+            url=str(issue.get("html_url") or ""),
+            actor=str(sender.get("login") or ""),
+            content=str(issue.get("body") or ""),
+            at=_issue_timestamp(issue),
+            is_comment=False,
+        )
+        logger.info(
+            "delivery webhook: issue %s#%s action=%s (card=queued)",
+            repo,
+            number,
+            action,
+        )
+        return JSONResponse({"card": "queued"}, status_code=202)
+    except Exception:  # noqa: BLE001 - 硬约束：issue 事件处理异常不得变 5xx
+        logger.warning(
+            "delivery webhook: issue event handling failed; ignored", exc_info=True
+        )
+        return JSONResponse({"status": "ignored"}, status_code=200)
+
+
+async def _handle_issue_comment(
+    body: dict[str, Any],
+    delivery_id: str,
+    background_tasks: BackgroundTasks,
+) -> JSONResponse:
+    """``issue_comment.created``：bot 自评跳过；否则 claim → 排后台发卡 → 202。"""
+    repo, number = _issue_identity(body)
+    if not repo or not number:
+        logger.warning("delivery webhook: issue_comment payload missing repo/number")
+        await _record_error(400, "invalid_payload: repo/number required")
+        return JSONResponse(
+            {"error": "invalid_payload", "message": "repo/number required"},
+            status_code=400,
+        )
+    if _is_bot_comment(body):
+        logger.info(
+            "delivery webhook: skip bot issue_comment repo=%s number=%s delivery=%s",
+            repo,
+            number,
+            delivery_id,
+        )
+        return JSONResponse({"status": "ignored"}, status_code=200)
+    try:
+        comment = body.get("comment")
+        comment = comment if isinstance(comment, dict) else {}
+        issue = body.get("issue")
+        issue = issue if isinstance(issue, dict) else {}
+        sender = body.get("sender")
+        sender = sender if isinstance(sender, dict) else {}
+        event_id = _issue_event_id(
+            delivery_id, comment, "created", str(comment.get("created_at") or "")
+        )
+        claim_key = governance.issue_card_claim_key(repo, number, event_id)
+        state = _delivery_state()
+        if state is not None:
+            claimed = await state.claim(
+                claim_key, int(settings.governance_card_claim_ttl_s)
+            )
+            if not claimed:
+                logger.info(
+                    "delivery webhook: issue comment card already claimed for %s#%s; idempotent",
+                    repo,
+                    number,
+                )
+                return JSONResponse({"status": "idempotent"}, status_code=200)
+        background_tasks.add_task(
+            _send_issue_card,
+            _notifier(),
+            state,
+            claim_key,
+            repo=repo,
+            number=number,
+            action="commented",
+            title=str(issue.get("title") or ""),
+            url=str(comment.get("html_url") or ""),
+            actor=str(sender.get("login") or ""),
+            content=str(comment.get("body") or ""),
+            at=_issue_timestamp(comment),
+            is_comment=True,
+        )
+        logger.info(
+            "delivery webhook: issue_comment %s#%s (card=queued)", repo, number
+        )
+        return JSONResponse({"card": "queued"}, status_code=202)
+    except Exception:  # noqa: BLE001 - 硬约束：issue 事件处理异常不得变 5xx
+        logger.warning(
+            "delivery webhook: issue_comment handling failed; ignored", exc_info=True
+        )
+        return JSONResponse({"status": "ignored"}, status_code=200)
 
 
 def _on_opened(

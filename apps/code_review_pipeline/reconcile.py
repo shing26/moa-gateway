@@ -88,6 +88,18 @@ def card_claim_key(repo: str, pr_number: int, head_sha: str) -> str:
     return f"{CARD_CLAIM_PREFIX}:{repo}#{int(pr_number)}@{head_sha}"
 
 
+def issue_card_claim_key(
+    repo: str, number: int, event_id: str, kind: str = "issue_event"
+) -> str:
+    """P0-B 的 issue 发卡幂等键：``repo + number + event_id + kind``。
+
+    与 PR 的 :func:`card_claim_key`（``repo#number@sha``）刻意分开：issue 事件
+    没有 head sha，用 ``X-GitHub-Delivery`` 等投递级 id 去重。沿用同一
+    ``CARD_CLAIM_PREFIX``，但不复用 PR 键，避免两类事件互相误判。
+    """
+    return f"{CARD_CLAIM_PREFIX}:issue:{repo}#{int(number)}:{event_id}:{kind}"
+
+
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
