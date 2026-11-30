@@ -26,6 +26,7 @@ from app.routes.health import router as health_router
 from app.routes.webhook import webhook_router
 from app.routes.github_delivery import router as github_delivery_router
 from app.routes.knowledge import router as knowledge_router
+from app.routes.product_surface import router as product_surface_router
 from apps.code_review_pipeline.merge_preflight import (
     merge_channel_readiness,
     read_worker_heartbeat_age_s,
@@ -89,6 +90,7 @@ app = FastAPI(title="Agent Gateway", version="0.1.0", lifespan=lifespan)
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 app.mount("/dashboard/static", StaticFiles(directory=STATIC_DIR), name="dashboard-static")
 app.include_router(dashboard_router)
+app.include_router(product_surface_router)
 app.include_router(experiments_router)
 app.include_router(chat_router)
 app.include_router(collab_router)

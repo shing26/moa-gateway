@@ -1,0 +1,580 @@
+"""产品界面的只读聚合层：审批队列 / DeliveryRun / 证据链 / PR-CI。
+
+本模块只读取既有落盘数据，不写任何状态、不调用 GitHub、不碰审批状态机：
+
+* DeliveryRun 快照：``settings.delivery_run_record_dir`` 下 ``<run_id>.json``，
+  与 ``DeliveryRunStore`` 写出的文件同源；
+* 推送审批侧车：``<dir>/.push-approvals/<hitl_id>.json``（``push_approval_registry``）；
+* 审计链：``settings.log_dir`` 下的 ``audit-*.jsonl``，校验复用
+  ``app.audit.wal.verify_audit_dir``；
+* 门禁状态：只读 ``settings`` 上的既有配置，不在本模块读环境变量。
+
+缺字段一律如实返回 ``未记录`` / ``未采集``，绝不补默认值或编造指标。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from app.audit.wal import verify_audit_dir
+from app.config import settings
+from app.middleware.auth import insecure_mode_enabled
+from app.services.audit_stats import load_audit_entries
+from apps.code_review_pipeline.delivery.push_approval_registry import list_pending
+
+MISSING = "未记录"
+UNCOLLECTED = "未采集"
+
+PENDING_STATES: dict[str, str] = {
+    "ready_for_push_approval": "push",
+    "awaiting_merge_approval": "merge",
+}
+
+STATE_LABELS: dict[str, str] = {
+    "preparing": "准备中",
+    "implementing": "实现中",
+    "checking": "验证中",
+    "verifier_review": "验证方复核",
+    "revising": "修订中",
+    "ready_for_push_approval": "待推送审批",
+    "pushing": "推送中",
+    "waiting_ci": "等待 CI",
+    "awaiting_merge_approval": "待合并审批",
+    "merging": "合并中",
+    "merged": "已合并",
+    "rejected": "已拒绝",
+    "needs_human": "需人工处理",
+    "budget_exhausted": "预算耗尽",
+    "failed": "失败",
+    "abandoned": "已放弃",
+}
+
+MERGE_STATE_LABELS: dict[str, str] = {
+    "watching": "等待 CI",
+    "ci_failed": "CI 失败",
+    "awaiting_approval": "待合并审批",
+    "merging": "合并中",
+    "merged": "已合并",
+    "rejected": "已拒绝",
+    "failed": "合并失败",
+    "superseded": "已被取代",
+}
+
+CI_LABELS: dict[str, str] = {
+    "success": "通过",
+    "failure": "失败",
+    "pending": "进行中",
+    "none": "无检查项",
+}
+
+_APPROVAL_TYPE_LABELS = {"push": "推送审批", "merge": "合并审批"}
+
+
+def _state_label(state: str) -> str:
+    return STATE_LABELS.get(state, state or "未知")
+
+
+def _record_dir() -> Path:
+    return Path(settings.delivery_run_record_dir)
+
+
+def _load_payloads() -> tuple[list[dict[str, Any]], str]:
+    """读取 run 快照；目录缺失/为空时返回 ``未采集`` 说明而不是抛错。"""
+    root = _record_dir()
+    if not root.is_dir():
+        return [], f"{UNCOLLECTED}：Run 记录目录不存在（{root}）"
+    payloads: list[dict[str, Any]] = []
+    try:
+        paths = sorted(root.glob("*.json"))
+    except OSError as exc:  # 读取失败按未采集处理，不让页面 500
+        return [], f"{UNCOLLECTED}：读取 Run 记录目录失败（{exc}）"
+    for path in paths:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and str(payload.get("state") or "").strip():
+            payloads.append(payload)
+    if not payloads:
+        return [], f"{UNCOLLECTED}：{root} 下没有可解析的 Run 记录"
+    return payloads, ""
+
+
+def _repo(payload: dict[str, Any]) -> str:
+    request = payload.get("request")
+    if isinstance(request, dict):
+        return str(request.get("repo") or "")
+    return ""
+
+
+def _bundle_hash(payload: dict[str, Any]) -> str:
+    bundle = payload.get("bundle")
+    if isinstance(bundle, dict):
+        value = bundle.get("bundle_hash") or bundle.get("patch_hash")
+        if value:
+            return str(value)
+    merge = payload.get("merge")
+    if isinstance(merge, dict) and merge.get("bundle_hash"):
+        return str(merge["bundle_hash"])
+    return ""
+
+
+def _patch_hash(payload: dict[str, Any]) -> str:
+    bundle = payload.get("bundle")
+    if isinstance(bundle, dict) and bundle.get("patch_hash"):
+        return str(bundle["patch_hash"])
+    return ""
+
+
+def _pull_request(payload: dict[str, Any]) -> dict[str, Any]:
+    push = payload.get("push")
+    if isinstance(push, dict):
+        pull_request = push.get("pull_request")
+        if isinstance(pull_request, dict):
+            return pull_request
+    return {}
+
+
+def _pr_url(payload: dict[str, Any]) -> str:
+    return str(_pull_request(payload).get("url") or "")
+
+
+def _updated_at(payload: dict[str, Any]) -> str:
+    return str(payload.get("updated_at") or "")
+
+
+def _sorted_payloads() -> tuple[list[dict[str, Any]], str]:
+    payloads, note = _load_payloads()
+    payloads.sort(key=lambda p: _updated_at(p), reverse=True)
+    return payloads, note
+
+
+def _push_sidecars() -> dict[str, dict[str, Any]]:
+    """按 run_id 索引推送审批侧车；读不到就是空表（页面按未记录处理）。"""
+    try:
+        records = list_pending(settings.delivery_run_record_dir)
+    except OSError:  # 侧车目录读不动就按未记录处理，不让页面 500
+        return {}
+    indexed: dict[str, dict[str, Any]] = {}
+    for record in records:
+        run_id = str(record.get("run_id") or "")
+        if run_id:
+            indexed[run_id] = record
+    return indexed
+
+
+def _fmt_epoch(value: Any) -> str:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return ""
+    try:
+        return datetime.fromtimestamp(seconds, tz=UTC).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _allowlist_gate() -> dict[str, str]:
+    insecure = insecure_mode_enabled(settings.gateway_allow_insecure)
+    if settings.hitl_approver_ids:
+        return {
+            "status": "configured",
+            "label": f"已配置（{len(settings.hitl_approver_ids)} 人）",
+            "source": "settings.hitl_approver_ids（HITL_APPROVER_IDS）",
+        }
+    if insecure:
+        return {
+            "status": "insecure",
+            "label": "未配置 · insecure 放行",
+            "source": "settings.hitl_approver_ids 为空且 GATEWAY_ALLOW_INSECURE 开启",
+        }
+    return {
+        "status": "fail_closed",
+        "label": "未配置 · 默认拒绝",
+        "source": "settings.hitl_approver_ids 为空且非 insecure",
+    }
+
+
+def _self_approval_gate() -> dict[str, str]:
+    insecure = insecure_mode_enabled(settings.gateway_allow_insecure)
+    if settings.feishu_operator_open_id:
+        return {
+            "status": "verifiable",
+            "label": "可校验（approver ≠ operator）",
+            "source": "settings.feishu_operator_open_id（FEISHU_OPERATOR_OPEN_ID）",
+        }
+    if insecure:
+        return {
+            "status": "insecure",
+            "label": "无法校验 · insecure 放行",
+            "source": "FEISHU_OPERATOR_OPEN_ID 未配置且 GATEWAY_ALLOW_INSECURE 开启",
+        }
+    return {
+        "status": "fail_closed",
+        "label": "无法校验 · 默认拒绝",
+        "source": "FEISHU_OPERATOR_OPEN_ID 未配置且非 insecure",
+    }
+
+
+def _expiry_gate(
+    approval_type: str,
+    sidecar: dict[str, Any] | None,
+    *,
+    now: float,
+) -> dict[str, str]:
+    source = "delivery_run_store（无有效期字段）"
+    if approval_type == "push" and sidecar:
+        expires_at = _fmt_epoch(sidecar.get("expires_at"))
+        if expires_at:
+            try:
+                expired = now >= float(sidecar.get("expires_at"))
+            except (TypeError, ValueError):
+                expired = False
+            return {
+                "status": "expired" if expired else "valid",
+                "label": ("已过期 · " if expired else "有效至 ") + expires_at,
+                "source": ".push-approvals 侧车 expires_at",
+            }
+        return {
+            "status": "not_recorded",
+            "label": f"{MISSING}（侧车缺少时间戳）",
+            "source": ".push-approvals 侧车",
+        }
+    if approval_type == "merge":
+        source = "delivery_run_store（合并审批无有效期字段）"
+    return {"status": "not_recorded", "label": MISSING, "source": source}
+
+
+def build_approval_queue(*, now: float | None = None) -> dict[str, Any]:
+    """待推送 / 待合并审批队列，全部字段来自 run 快照与门禁配置。"""
+    moment = time.time() if now is None else float(now)
+    payloads, note = _sorted_payloads()
+    sidecars = _push_sidecars()
+    allowlist = _allowlist_gate()
+    self_approval = _self_approval_gate()
+    items: list[dict[str, Any]] = []
+    for payload in payloads:
+        state = str(payload.get("state") or "")
+        approval_type = PENDING_STATES.get(state)
+        if approval_type is None:
+            continue
+        run_id = str(payload.get("run_id") or "")
+        items.append(
+            {
+                "run_id": run_id,
+                "repo": _repo(payload),
+                "state": state,
+                "state_label": _state_label(state),
+                "approval_type": approval_type,
+                "approval_type_label": _APPROVAL_TYPE_LABELS[approval_type],
+                "bundle_hash": _bundle_hash(payload) or MISSING,
+                "pr_url": _pr_url(payload),
+                "updated_at": _updated_at(payload),
+                "gate": {
+                    "expiry": _expiry_gate(
+                        approval_type, sidecars.get(run_id), now=moment
+                    ),
+                    "allowlist": dict(allowlist),
+                    "self_approval": dict(self_approval),
+                },
+            }
+        )
+    return {
+        "items": items,
+        "count": len(items),
+        "push_count": sum(1 for item in items if item["approval_type"] == "push"),
+        "merge_count": sum(1 for item in items if item["approval_type"] == "merge"),
+        "source_note": note,
+    }
+
+
+def build_run_list() -> dict[str, Any]:
+    payloads, note = _sorted_payloads()
+    runs = [
+        {
+            "run_id": str(payload.get("run_id") or ""),
+            "repo": _repo(payload),
+            "title": _title(payload),
+            "state": str(payload.get("state") or ""),
+            "state_label": _state_label(str(payload.get("state") or "")),
+            "bundle_hash": _bundle_hash(payload) or MISSING,
+            "pr_url": _pr_url(payload),
+            "updated_at": _updated_at(payload),
+        }
+        for payload in payloads
+    ]
+    return {"runs": runs, "count": len(runs), "source_note": note}
+
+
+def _title(payload: dict[str, Any]) -> str:
+    request = payload.get("request")
+    if isinstance(request, dict):
+        return str(request.get("title") or "")
+    return ""
+
+
+def _timeline(
+    payload: dict[str, Any],
+    sidecar: dict[str, Any] | None,
+    state: str,
+) -> list[dict[str, str]]:
+    """按已知时间点重建审批时间线；缺时间的条目如实标注来源。"""
+    timeline: list[dict[str, str]] = []
+    started = str(payload.get("started_at") or "")
+    timeline.append(
+        {
+            "at": started,
+            "at_source": "run.started_at" if started else "时间未记录",
+            "label": "开始",
+            "detail": f"{_repo(payload)} · {_branch(payload)}",
+        }
+    )
+    verification = payload.get("verification")
+    if isinstance(verification, dict):
+        exit_code = verification.get("exit_code")
+        command = verification.get("command") or []
+        command_text = " ".join(str(item) for item in command) if isinstance(command, list) else str(command)
+        timeline.append(
+            {
+                "at": "",
+                "at_source": "时间未记录（Run Record 无逐条验证时间）",
+                "label": f"验证完成 · exit {exit_code}",
+                "detail": command_text,
+            }
+        )
+    merge = payload.get("merge")
+    if isinstance(merge, dict):
+        for transition in merge.get("transitions") or []:
+            if not isinstance(transition, dict):
+                continue
+            at = str(transition.get("at") or "")
+            timeline.append(
+                {
+                    "at": at,
+                    "at_source": "merge.transitions[].at" if at else "时间未记录",
+                    "label": f"合并通道 {transition.get('from', '')} → {transition.get('to', '')}",
+                    "detail": str(transition.get("action") or ""),
+                }
+            )
+    if sidecar:
+        created = _fmt_epoch(sidecar.get("created_at"))
+        expires = _fmt_epoch(sidecar.get("expires_at"))
+        if created:
+            timeline.append(
+                {
+                    "at": created,
+                    "at_source": ".push-approvals created_at",
+                    "label": "推送审批卡已发出",
+                    "detail": str(sidecar.get("target") or ""),
+                }
+            )
+        if expires:
+            timeline.append(
+                {
+                    "at": expires,
+                    "at_source": ".push-approvals expires_at",
+                    "label": "推送审批有效期截止",
+                    "detail": "",
+                }
+            )
+    updated = str(payload.get("updated_at") or "")
+    failure = payload.get("failure")
+    failure_text = ""
+    if isinstance(failure, dict):
+        failure_text = str(failure.get("message") or "")
+    timeline.append(
+        {
+            "at": updated,
+            "at_source": "run.updated_at" if updated else "时间未记录",
+            "label": f"当前状态 · {_state_label(state)}",
+            "detail": failure_text,
+        }
+    )
+    return timeline
+
+
+def _branch(payload: dict[str, Any]) -> str:
+    request = payload.get("request")
+    if isinstance(request, dict):
+        return str(request.get("branch") or "")
+    return ""
+
+
+def _sources() -> dict[str, str]:
+    return {
+        "run_id/state/goal/title": "delivery_run_store 快照（settings.delivery_run_record_dir）",
+        "bundle_hash": "ChangeBundle.bundle_hash（Run Record）",
+        "patch_hash": "ChangeBundle.patch_hash（Run Record）",
+        "verification": "Run Record 的 verification 字段（命令、退出码、输出哈希）",
+        "push": "Run Record 的 push 字段（commit_sha、pull_request）",
+        "merge": "MergeRecord（ci_state、approver、merged_sha、transitions）",
+        "timeline": "run.started_at / run.updated_at / merge.transitions / .push-approvals 侧车",
+        "usage/failure": "Run Record 的 usage / failure 字段",
+    }
+
+
+def build_run_detail(run_id: str) -> dict[str, Any] | None:
+    payloads, _note = _load_payloads()
+    payload = next(
+        (p for p in payloads if str(p.get("run_id") or "") == run_id), None
+    )
+    if payload is None:
+        return None
+    state = str(payload.get("state") or "")
+    request = payload.get("request") if isinstance(payload.get("request"), dict) else {}
+    sidecar = _push_sidecars().get(run_id)
+    return {
+        "run_id": run_id,
+        "trace_id": str(payload.get("trace_id") or ""),
+        "repo": _repo(payload),
+        "base_branch": str(request.get("base_branch") or ""),
+        "branch": str(request.get("branch") or ""),
+        "goal": str(request.get("goal") or ""),
+        "title": _title(payload),
+        "state": state,
+        "state_label": _state_label(state),
+        "topology": str(payload.get("topology") or ""),
+        "started_at": str(payload.get("started_at") or ""),
+        "updated_at": _updated_at(payload),
+        "bundle_hash": _bundle_hash(payload) or MISSING,
+        "patch_hash": _patch_hash(payload) or MISSING,
+        "verification": payload.get("verification") if isinstance(payload.get("verification"), dict) else None,
+        "push": payload.get("push") if isinstance(payload.get("push"), dict) else None,
+        "merge": payload.get("merge") if isinstance(payload.get("merge"), dict) else None,
+        "failure": payload.get("failure") if isinstance(payload.get("failure"), dict) else None,
+        "usage": payload.get("usage") if isinstance(payload.get("usage"), dict) else {},
+        "attempts": [item for item in payload.get("attempts") or [] if isinstance(item, dict)],
+        "verifier_verdicts": [
+            item for item in payload.get("verifier_verdicts") or [] if isinstance(item, dict)
+        ],
+        "timeline": _timeline(payload, sidecar, state),
+        "sources": _sources(),
+        "source_note": "",
+    }
+
+
+def _describe_chain(broken_line: int | None, chained: int) -> str:
+    if chained == 0:
+        return "无链可校验（历史前缀，未带哈希字段）"
+    if broken_line is None:
+        return f"完整（{chained} 行带链）"
+    return f"第 {broken_line} 行起无法证明连续"
+
+
+def build_evidence_chain() -> dict[str, Any]:
+    """审计链校验结果 + 最近审计事件 + Run Record 链接。"""
+    log_dir = Path(settings.log_dir)
+    try:
+        report = verify_audit_dir(log_dir, limit=5)
+    except OSError as exc:  # 校验失败按未采集处理
+        report = {}
+        note = f"{UNCOLLECTED}：审计链校验失败（{exc}）"
+    else:
+        note = "" if report else f"{UNCOLLECTED}：{log_dir} 下没有审计文件"
+    files = [
+        {
+            "file": name,
+            "state": _describe_chain(broken_line, chained),
+            "broken_line": broken_line,
+            "chained": chained,
+            "source": "app.audit.wal.verify_audit_dir",
+        }
+        for name, (broken_line, chained) in report.items()
+    ]
+    broken_files = sum(1 for item in files if item["broken_line"] is not None)
+    events = [
+        {
+            "timestamp": str(entry.get("timestamp") or ""),
+            "agent_name": str(entry.get("agent_name") or ""),
+            "intent": str(entry.get("intent") or ""),
+            "guard_action": str(entry.get("guard_action") or ""),
+            "hitl_decision": str(entry.get("hitl_decision") or ""),
+        }
+        for entry in load_audit_entries(7)[:20]
+    ]
+    payloads, _run_note = _sorted_payloads()
+    runs = [
+        {
+            "run_id": str(payload.get("run_id") or ""),
+            "repo": _repo(payload),
+            "state_label": _state_label(str(payload.get("state") or "")),
+        }
+        for payload in payloads[:20]
+    ]
+    return {
+        "files": files,
+        "file_count": len(files),
+        "broken_files": broken_files,
+        "events": events,
+        "event_count": len(events),
+        "runs": runs,
+        "run_count": len(runs),
+        "verify_command": "python scripts/verify_audit_chain.py",
+        "script": "scripts/verify_audit_chain.py",
+        "log_dir": str(log_dir),
+        "source_note": note,
+    }
+
+
+def build_pr_ci() -> dict[str, Any]:
+    """只展示 run 快照里已有的 PR / CI 字段；不发起任何 GitHub 实时调用。"""
+    payloads, note = _sorted_payloads()
+    items: list[dict[str, Any]] = []
+    for payload in payloads:
+        pull_request = _pull_request(payload)
+        if not pull_request:
+            continue
+        merge = payload.get("merge") if isinstance(payload.get("merge"), dict) else None
+        ci_state = str((merge or {}).get("ci_state") or "")
+        ci_label = CI_LABELS.get(ci_state, ci_state) if ci_state else f"{UNCOLLECTED}（无 CI 字段）"
+        failing: list[str] = []
+        if merge:
+            for check in merge.get("ci_failing") or []:
+                if isinstance(check, dict):
+                    name = str(check.get("name") or "")
+                    if name:
+                        failing.append(name)
+        checks_label = ci_label
+        if failing:
+            checks_label = f"{ci_label} · 失败 {len(failing)} 项"
+        merge_state = str((merge or {}).get("state") or "")
+        items.append(
+            {
+                "run_id": str(payload.get("run_id") or ""),
+                "repo": _repo(payload),
+                "pr_number": pull_request.get("number"),
+                "pr_url": str(pull_request.get("url") or ""),
+                "head_sha": str(pull_request.get("head_sha") or ""),
+                "ci_state": ci_state,
+                "ci_label": ci_label,
+                "failing_checks": failing,
+                "checks_label": checks_label,
+                "merge_state": merge_state,
+                "merge_state_label": MERGE_STATE_LABELS.get(merge_state, merge_state or MISSING),
+                "approver": str((merge or {}).get("approver") or "") or MISSING,
+                "merged_sha": str((merge or {}).get("merged_sha") or "") or MISSING,
+                "mergeable_label": MISSING,
+                "state_label": _state_label(str(payload.get("state") or "")),
+                "source": "Run Record push/merge 字段（未调用 GitHub）",
+            }
+        )
+    return {"items": items, "count": len(items), "source_note": note}
+
+
+__all__ = [
+    "CI_LABELS",
+    "MERGE_STATE_LABELS",
+    "MISSING",
+    "PENDING_STATES",
+    "STATE_LABELS",
+    "UNCOLLECTED",
+    "build_approval_queue",
+    "build_evidence_chain",
+    "build_pr_ci",
+    "build_run_detail",
+    "build_run_list",
+]
