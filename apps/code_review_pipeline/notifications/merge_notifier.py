@@ -138,18 +138,21 @@ class MergeNotifier:
         outcome: str,
         detail: str = "",
     ) -> bool:
-        """把已发出的审批卡就地改成无按钮终态卡。
+        """把已发出的审批卡就地改成无按钮终态卡；没有卡 id 时改发一张新卡。
 
-        没有 ``card_message_id`` 时不发任何新消息——终态通知的价值不足以再打扰
-        人一次。改卡失败只告警，不抛异常、不阻塞 webhook。
+        F6（2026-11-30 所有者裁决）：进入卡是 ``notification`` 类型、message id
+        从不落库，对账补发的记录更没有；旧行为"没有 id 就静默丢弃"让 C5 的
+        "补发终态卡"在真实环境不成立。现在：
+
+        * 没有 ``card_message_id`` → 发一张独立的无按钮终态通知卡（内容仍由
+          ``_build_resolved_card`` 生成，kind 天然无按钮）；
+        * 有 ``card_message_id`` → 保持就地改卡；改卡失败（返回 False 或抛异常）
+          再退回发一张新卡（与 ``send_ci_failure_card`` 的既有降级姿态一致）。
+
+        全流程只告警、不抛异常、不阻塞 webhook。有 id 路径的返回值仍表示"就地
+        改卡是否成功"，以保持调用方与既有断言的语义；无 id 路径返回独立卡的发卡
+        结果。
         """
-        message_id = record.card_message_id
-        if not message_id:
-            logger.warning(
-                "no card message id for %s; skip resolved card", record.task_key
-            )
-            return False
-
         card_sender = self._resolve_card_sender()
         if card_sender is None:
             logger.warning("feishu card sender not initialized; skip resolved card")
@@ -158,26 +161,61 @@ class MergeNotifier:
         effective_outcome = self._effective_outcome(record, outcome)
         card = self._build_resolved_card(record, effective_outcome, detail)
         card.target = self._default_target or ""
-        try:
-            ok = await card_sender.update_card(message_id, card)
-        except Exception:  # noqa: BLE001 - 改卡是展示层：异常只告警，不阻塞 webhook
+
+        message_id = record.card_message_id
+        if message_id:
+            try:
+                updated = bool(await card_sender.update_card(message_id, card))
+            except Exception:  # noqa: BLE001 - 改卡是展示层：异常降级发新卡，不阻塞 webhook
+                logger.warning(
+                    "resolved card update failed for %s", record.task_key, exc_info=True
+                )
+                updated = False
+            if updated:
+                logger.info(
+                    "resolved card updated for %s (%s)",
+                    record.task_key,
+                    effective_outcome,
+                )
+                return True
             logger.warning(
-                "resolved card update failed for %s", record.task_key, exc_info=True
+                "resolved card not updated for %s (%s); sending a new card",
+                record.task_key,
+                effective_outcome,
+            )
+        elif not self._default_target:
+            logger.info(
+                "no merge channel configured; skip standalone resolved card for %s",
+                record.task_key,
             )
             return False
-        if ok:
+        else:
+            logger.warning(
+                "no card message id for %s; sending a standalone resolved card",
+                record.task_key,
+            )
+
+        try:
+            sent = bool(await card_sender.send_card(card))
+        except Exception:  # noqa: BLE001 - 发卡是展示层：异常只告警，不阻塞 webhook
+            logger.warning(
+                "resolved card send failed for %s", record.task_key, exc_info=True
+            )
+            return False
+        if sent:
             logger.info(
-                "resolved card updated for %s (%s)",
+                "resolved card sent as a new card for %s (%s)",
                 record.task_key,
                 effective_outcome,
             )
         else:
             logger.warning(
-                "resolved card not updated for %s (%s)",
+                "resolved card could not be delivered for %s (%s)",
                 record.task_key,
                 effective_outcome,
             )
-        return ok
+        # 有 id 路径保持历史返回值（就地改卡是否成功）；降级发卡是补充投递。
+        return False if message_id else sent
 
     async def send_ci_failure_card(
         self,
@@ -286,7 +324,7 @@ class MergeNotifier:
         return await card_sender.send_card_with_id(card)
 
     async def send_pr_opened_card(
-        self, record: MergeRecord, *, title: str, url: str
+        self, record: MergeRecord, *, title: str, url: str, source: str = ""
     ) -> bool:
         """PR 进入合并通道时的通知卡（issue #26）。
 
@@ -294,6 +332,10 @@ class MergeNotifier:
         渲染批准/拒绝等于承诺一个点了必然无效的动作（见 feishu_cards.py 的
         ``_NO_ACTION_KINDS`` 注释）。CI 绿后的审批卡由 poller 触发
         ``send_approval_card``，那条路才带按钮和 HITL 登记。
+
+        ``source`` 是**诚实性要求**（P0-A §5）：对账补发的卡必须写明来源，
+        否则一张补发的卡与实时卡长得一样，等于把一次通道故障藏起来。空值
+        保持既有调用点的文案零变化。
         """
         if not self._default_target:
             logger.info(
@@ -319,6 +361,8 @@ class MergeNotifier:
             entered_at = str(record.transitions[-1].get("at") or "")
         if entered_at:
             lines.append(f"进入时间: {entered_at}")
+        if source:
+            lines.append(f"来源: {source}")
         lines.append(
             "事件通知（本卡不会更新）；CI 结论另发审批或失败卡"
         )

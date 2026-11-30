@@ -19,6 +19,10 @@ from apps.code_review_pipeline.notifications.merge_notifier import (
     ApprovalCardDelivery,
     MergeNotifier,
 )
+from apps.code_review_pipeline.reconcile import (
+    RECONCILE_STATE_KEY,
+    ReconcileResult,
+)
 from apps.code_review_pipeline.routing.github_client import (
     CI_FAILURE,
     CI_PENDING,
@@ -1276,3 +1280,78 @@ async def test_t10_issue_178_replay_terminal_card_and_no_new_card(
         and entry.get("to") == MergeState.SUPERSEDED.value
         for entry in updated.transitions
     )
+
+
+class _ReconcileStateRecorder:
+    def __init__(self) -> None:
+        self.writes: list[tuple[str, dict[str, Any]]] = []
+
+    async def write(
+        self, key: str, payload: dict[str, Any], *, ttl_s: int | None = None
+    ) -> None:
+        self.writes.append((key, payload))
+
+
+@pytest.mark.asyncio
+async def test_c8_reconcile_failure_records_state_and_round_still_finishes(
+    monkeypatch, caplog
+) -> None:
+    """C8：GitHub 抛异常 → moa:reconcile:state(ok=false)，心跳照写，轮次不中断。"""
+    monkeypatch.setattr(settings, "digest_enabled", False)
+    events: list[str] = []
+    state = _ReconcileStateRecorder()
+    heartbeat = _CountingHeartbeat(events)
+
+    async def boom(*_args: Any, **_kwargs: Any) -> Any:
+        events.append("reconcile")
+        raise RuntimeError("github down")
+
+    monkeypatch.setattr("app.merge_worker.reconcile_once", boom)
+    worker = MergeWorker(
+        store=MergeStore(),
+        github=_OrderedGitHub(events),
+        notifier=_OrderedNotifier(events),  # type: ignore[arg-type]
+        heartbeat=heartbeat,
+        reconcile_repos=("owner/repo",),
+        reconcile_interval_s=180,
+        delivery_state=state,
+    )
+
+    with caplog.at_level("WARNING", logger="moa.merge_worker"):
+        await worker._run_once()  # noqa: SLF001 - 单测直接驱动一轮
+
+    assert "reconcile" in events
+    assert heartbeat.calls == 1
+    assert events[-1] == "heartbeat"
+    key, payload = state.writes[-1]
+    assert key == RECONCILE_STATE_KEY
+    assert payload["ok"] is False
+    assert "RuntimeError" in payload["error"]
+    assert "governance reconcile failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_reconcile_respects_interval_between_rounds(monkeypatch) -> None:
+    """D1：对账周期独立于 CI 轮询；未到期的那一轮不再拉 GitHub。"""
+    monkeypatch.setattr(settings, "digest_enabled", False)
+    calls: list[int] = []
+
+    async def fake_reconcile(*_args: Any, **_kwargs: Any) -> ReconcileResult:
+        calls.append(1)
+        return ReconcileResult(repos=("owner/repo",))
+
+    monkeypatch.setattr("app.merge_worker.reconcile_once", fake_reconcile)
+    worker = MergeWorker(
+        store=MergeStore(),
+        github=_OrderedGitHub([]),
+        notifier=_OrderedNotifier([]),  # type: ignore[arg-type]
+        heartbeat=_noop_heartbeat,
+        reconcile_repos=("owner/repo",),
+        reconcile_interval_s=3600,
+        delivery_state=_ReconcileStateRecorder(),
+    )
+
+    await worker._run_once()  # noqa: SLF001
+    await worker._run_once()  # noqa: SLF001
+
+    assert len(calls) == 1
