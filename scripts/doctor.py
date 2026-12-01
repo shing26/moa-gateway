@@ -159,7 +159,7 @@ def check_port(env: Mapping[str, str]) -> CheckResult:
             return CheckResult(
                 "port",
                 "pass",
-                f"Agent Gateway is already running on 127.0.0.1:{port}",
+                f"moa-gateway is already running on 127.0.0.1:{port}",
             )
         return CheckResult(
             "port",

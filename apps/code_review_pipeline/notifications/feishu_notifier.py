@@ -97,7 +97,7 @@ class FindingReviewCard:
                 "header": {
                     "title": {
                         "tag": "plain_text",
-                        "content": "Agent Gateway - PR Review 写回审批",
+                        "content": "moa-gateway - PR Review 写回审批",
                     },
                     "template": "orange",
                 },
@@ -168,7 +168,7 @@ class FindingReviewCard:
             "header": {
                 "title": {
                     "tag": "plain_text",
-                    "content": "Agent Gateway - PR Review 逐条反馈",
+                    "content": "moa-gateway - PR Review 逐条反馈",
                 },
                 "template": "blue",
             },
