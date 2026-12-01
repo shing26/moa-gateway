@@ -57,6 +57,21 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _issue_number(body: dict[str, Any]) -> int:
+    """真实载荷里的 issue 编号：顶层 ``number`` 优先，缺失时回退 ``issue.number``。
+
+    GitHub 只在 ``pull_request`` 事件里给顶层 ``number``；``issues`` /
+    ``issue_comment`` 把编号放在 ``issue.number``。畸形值归零，由调用方按
+    「缺身份」返回 400。
+    """
+    issue = body.get("issue")
+    issue = issue if isinstance(issue, dict) else {}
+    try:
+        return max(0, int(body.get("number") or issue.get("number") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _notifier() -> MergeNotifier:
     """与 ``webhook._handle_merge_approval`` 同构：请求内构造，不复用全局单例。"""
     return MergeNotifier(default_target=settings.code_review_merge_channel or None)
@@ -96,10 +111,7 @@ async def _record_received(
         else ""
     )
     x_github_event = str(event or "")
-    try:
-        number = int(body.get("number") or 0)
-    except (TypeError, ValueError):
-        number = 0
+    number = _issue_number(body)
     await state.write(
         governance.DELIVERY_LAST_RECEIVED_KEY,
         {
@@ -233,11 +245,7 @@ def _issue_identity(body: dict[str, Any]) -> tuple[str, int]:
         if isinstance(repository, dict)
         else ""
     )
-    try:
-        number = int(body.get("number") or 0)
-    except (TypeError, ValueError):
-        number = 0
-    return repo, max(0, number)
+    return repo, _issue_number(body)
 
 
 def _issue_event_id(
