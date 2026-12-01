@@ -1345,3 +1345,218 @@ def test_b8_observation_written_for_ignored_and_handled(
     assert last["repo"] == "shing26/moa-gateway"
     assert last["number"] == payload.get("number", 0)
     assert last["delivery_id"] == delivery_id
+
+
+# ── 真实载荷形状（2026-12-01）：issues / issue_comment 无顶层 ``number`` ──
+#
+# GitHub 的 ``issues`` 与 ``issue_comment`` 事件把编号放在 ``issue.number``，
+# 顶层只有 action / issue / comment / repository / sender。旧单测用的是合成
+# 载荷 ``{"action": ..., "number": 42}``，所以真实投递 100% 400 而用例全绿。
+# 下面这些用例的载荷形状照抄真实事件，**不带**顶层 ``number``。
+
+
+def _real_issue_payload(
+    action: str,
+    number: int = 42,
+    *,
+    issue_extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    issue: dict[str, Any] = dict(_ISSUE)
+    issue["number"] = number
+    if issue_extra is not None:
+        issue.update(issue_extra)
+    return {
+        "action": action,
+        "issue": issue,
+        "repository": {"full_name": "shing26/moa-gateway"},
+        "sender": dict(_SENDER),
+    }
+
+
+def _real_comment_payload(
+    number: int = 42,
+    *,
+    issue_extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    issue: dict[str, Any] = dict(_ISSUE)
+    issue["number"] = number
+    if issue_extra is not None:
+        issue.update(issue_extra)
+    return {
+        "action": "created",
+        "issue": issue,
+        "comment": dict(_COMMENT),
+        "repository": {"full_name": "shing26/moa-gateway"},
+        "sender": dict(_SENDER),
+    }
+
+
+def test_a1_real_issues_opened_queues_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A1：真实形状 issues/opened（无顶层 number）→ 202 card queued，编号取自 issue.number。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    payload = _real_issue_payload("opened")
+    assert "number" not in payload
+
+    response = _post(
+        client, payload, event="issues", delivery_id="delivery-real-opened"
+    )
+
+    assert response.status_code == 202
+    assert response.json() == {"card": "queued"}
+    assert len(notifier.issue_events) == 1
+    assert notifier.issue_events[0]["number"] == 42
+
+
+def test_a2_real_issues_closed_queues_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A2：真实形状 issues/closed（无顶层 number）→ 202。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    response = _post(
+        client,
+        _real_issue_payload("closed"),
+        event="issues",
+        delivery_id="delivery-real-closed",
+    )
+
+    assert response.status_code == 202
+    assert response.json() == {"card": "queued"}
+    assert notifier.issue_events[0]["number"] == 42
+
+
+def test_a3_real_issue_comment_created_queues_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A3：真实形状 issue_comment.created（issue 上，无顶层 number）→ 202。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    payload = _real_comment_payload()
+    assert "number" not in payload
+
+    response = _post(
+        client, payload, event="issue_comment", delivery_id="delivery-real-comment"
+    )
+
+    assert response.status_code == 202
+    assert response.json() == {"card": "queued"}
+    assert len(notifier.issue_events) == 1
+    assert notifier.issue_events[0]["number"] == 42
+    assert notifier.issue_events[0]["is_comment"] is True
+
+
+def test_a4_real_issue_comment_on_pull_request_is_ignored(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A4：真实形状的 PR 评论（issue.pull_request 非空、无顶层 number）→ 200 ignored。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    payload = _real_comment_payload(
+        issue_extra={
+            "pull_request": {
+                "url": "https://api.github.com/repos/shing26/moa-gateway/pulls/42"
+            }
+        }
+    )
+    assert "number" not in payload
+
+    with caplog.at_level("INFO"):
+        response = _post(
+            client,
+            payload,
+            event="issue_comment",
+            delivery_id="delivery-real-pr-comment",
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
+    assert notifier.issue_events == []
+    assert state.claimed == set()
+    assert "skip issue_comment on pull request" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "issue_extra",
+    [{}, {"number": "abc"}],
+    ids=["missing-issue-number", "non-numeric-issue-number"],
+)
+def test_a5_real_shape_malformed_number_still_400(
+    monkeypatch: pytest.MonkeyPatch, issue_extra: dict[str, Any]
+) -> None:
+    """A5：无顶层 number 且 issue.number 缺失/畸形 → 仍 400，与改前一致。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    payload = {
+        "action": "opened",
+        "issue": dict(_ISSUE, **issue_extra),
+        "repository": {"full_name": "shing26/moa-gateway"},
+        "sender": dict(_SENDER),
+    }
+    assert "number" not in payload
+
+    response = _post(
+        client, payload, event="issues", delivery_id="delivery-real-malformed"
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "error": "invalid_payload",
+        "message": "repo/number required",
+    }
+    assert notifier.issue_events == []
+    assert state.claimed == set()
+
+
+def test_a6_record_received_uses_issue_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A6：真实形状下 DELIVERY_LAST_RECEIVED_KEY 记录 issue.number，不再是 0。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    payload = _real_issue_payload("opened", number=77)
+    assert "number" not in payload
+
+    response = _post(
+        client, payload, event="issues", delivery_id="delivery-real-received"
+    )
+
+    assert response.status_code == 202
+    received = [
+        p for k, p in state.writes if k == governance.DELIVERY_LAST_RECEIVED_KEY
+    ]
+    assert received
+    assert received[-1]["number"] == 77
+    assert received[-1]["event"] == "issues"
