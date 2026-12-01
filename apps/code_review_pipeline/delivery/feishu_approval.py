@@ -147,7 +147,7 @@ class PushApprovalCard:
             "header": {
                 "title": {
                     "tag": "plain_text",
-                    "content": "Agent Gateway - 推送审批",
+                    "content": "moa-gateway - 推送审批",
                 },
                 "template": "orange",
             },

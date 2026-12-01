@@ -15,18 +15,18 @@ logger = logging.getLogger("moa.channels.feishu_cards")
 # 卡片外观按审批来源切换。失败升级卡片里没有"待批准的输出"，只有失败详情；
 # 沿用审批卡片的标题与标签会让人误以为有内容要批，所以这里显式区分。
 _HITL_TITLES = {
-    "failure_escalation": "Agent Gateway - 失败升级待处理",
-    "notification": "Agent Gateway - 通知",
-    "merge_approval": "Agent Gateway - PR 合并审批",
-    "merge_ci_failure": "Agent Gateway - CI 未通过",
-    "merge_resolved_merged": "Agent Gateway - PR 已合并",
-    "merge_resolved_external_merged": "Agent Gateway - 未经审批合并",
-    "merge_resolved_superseded": "Agent Gateway - 审批卡已作废",
-    "merge_resolved_failed": "Agent Gateway - 合并失败",
-    "push_resolved_expired": "Agent Gateway - 推送审批已失效",
-    "push_resolved_approved": "Agent Gateway - 推送已批准",
-    "push_resolved_rejected": "Agent Gateway - 推送被拒绝",
-    "issue_event": "Agent Gateway - Issue 动态",
+    "failure_escalation": "moa-gateway - 失败升级待处理",
+    "notification": "moa-gateway - 通知",
+    "merge_approval": "moa-gateway - PR 合并审批",
+    "merge_ci_failure": "moa-gateway - CI 未通过",
+    "merge_resolved_merged": "moa-gateway - PR 已合并",
+    "merge_resolved_external_merged": "moa-gateway - 未经审批合并",
+    "merge_resolved_superseded": "moa-gateway - 审批卡已作废",
+    "merge_resolved_failed": "moa-gateway - 合并失败",
+    "push_resolved_expired": "moa-gateway - 推送审批已失效",
+    "push_resolved_approved": "moa-gateway - 推送已批准",
+    "push_resolved_rejected": "moa-gateway - 推送被拒绝",
+    "issue_event": "moa-gateway - Issue 动态",
 }
 _HITL_TEMPLATES = {
     "failure_escalation": "red",
@@ -162,7 +162,7 @@ class ApprovalCard:
                 "title": {
                     "tag": "plain_text",
                     "content": _HITL_TITLES.get(
-                        self.hitl_kind, "Agent Gateway - 人工审批请求"
+                        self.hitl_kind, "moa-gateway - 人工审批请求"
                     ),
                 },
                 "template": _HITL_TEMPLATES.get(self.hitl_kind, "orange"),

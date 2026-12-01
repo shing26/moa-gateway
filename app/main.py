@@ -86,7 +86,7 @@ async def lifespan(_: FastAPI):
     _flag_client.invalidate()
 
 
-app = FastAPI(title="Agent Gateway", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="moa-gateway", version="0.1.0", lifespan=lifespan)
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 app.mount("/dashboard/static", StaticFiles(directory=STATIC_DIR), name="dashboard-static")
 app.include_router(dashboard_router)

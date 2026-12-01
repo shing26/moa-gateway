@@ -19,7 +19,7 @@ def test_approval_card_includes_buttons():
     )
     payload = card.to_card_payload()
     assert payload["header"]["template"] == "orange"
-    assert "Agent Gateway" in payload["header"]["title"]["content"]
+    assert "moa-gateway" in payload["header"]["title"]["content"]
     elements = payload["elements"]
     actions = [e for e in elements if e.get("tag") == "action"]
     assert len(actions) == 1
@@ -210,7 +210,7 @@ def test_d2_a15_plain_body_payload_matches_v13() -> None:
     expected = {
         "config": {"wide_screen_mode": True},
         "header": {
-            "title": {"tag": "plain_text", "content": "Agent Gateway - 人工审批请求"},
+            "title": {"tag": "plain_text", "content": "moa-gateway - 人工审批请求"},
             "template": "orange",
         },
         "elements": [
@@ -270,7 +270,7 @@ def test_external_merged_card_is_a_warning_without_buttons() -> None:
     )
 
     payload = card.to_card_payload()
-    assert payload["header"]["title"]["content"] == "Agent Gateway - 未经审批合并"
+    assert payload["header"]["title"]["content"] == "moa-gateway - 未经审批合并"
     assert payload["header"]["template"] == "orange"
     assert [e for e in payload["elements"] if e.get("tag") == "action"] == []
 
@@ -482,17 +482,17 @@ async def test_send_card_with_id_returns_empty_on_business_error(monkeypatch) ->
     [
         (
             "push_resolved_expired",
-            "Agent Gateway - 推送审批已失效",
+            "moa-gateway - 推送审批已失效",
             "orange",
         ),
         (
             "push_resolved_approved",
-            "Agent Gateway - 推送已批准",
+            "moa-gateway - 推送已批准",
             "green",
         ),
         (
             "push_resolved_rejected",
-            "Agent Gateway - 推送被拒绝",
+            "moa-gateway - 推送被拒绝",
             "red",
         ),
     ],
@@ -532,7 +532,7 @@ def test_existing_merge_resolved_rendering_is_unchanged() -> None:
     )
 
     payload = card.to_card_payload()
-    assert payload["header"]["title"]["content"] == "Agent Gateway - 合并失败"
+    assert payload["header"]["title"]["content"] == "moa-gateway - 合并失败"
     assert payload["header"]["template"] == "red"
     assert [e for e in payload["elements"] if e.get("tag") == "action"] == []
 
@@ -541,7 +541,7 @@ def test_issue_event_kind_is_registered_in_all_five_maps() -> None:
     """B3：issue_event 出现在五处映射中，标题/模板/标签逐字冻结。"""
     from app.channels import feishu_cards as cards
 
-    assert cards._HITL_TITLES["issue_event"] == "Agent Gateway - Issue 动态"
+    assert cards._HITL_TITLES["issue_event"] == "moa-gateway - Issue 动态"
     assert cards._HITL_TEMPLATES["issue_event"] == "blue"
     assert cards._HITL_OUTPUT_LABELS["issue_event"] == "详情"
     assert "issue_event" in cards._NO_ACTION_KINDS
@@ -566,7 +566,7 @@ def test_issue_event_card_has_no_action_and_no_fence() -> None:
     )
 
     payload = card.to_card_payload()
-    assert payload["header"]["title"]["content"] == "Agent Gateway - Issue 动态"
+    assert payload["header"]["title"]["content"] == "moa-gateway - Issue 动态"
     assert payload["header"]["template"] == "blue"
     assert [e for e in payload["elements"] if e.get("tag") == "action"] == []
     body = "\n".join(
