@@ -17,7 +17,7 @@ def test_dashboard_pages_render():
                      "/dashboard/ops", "/dashboard/experiments"):
             res = client.get(path)
             assert res.status_code == 200
-            assert "Agent Gateway" in res.text
+            assert "moa-gateway" in res.text
 
 
 def test_dashboard_static_assets_served():

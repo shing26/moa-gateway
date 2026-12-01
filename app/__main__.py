@@ -44,7 +44,7 @@ def run_server(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the Agent Gateway on a psycopg-safe loop.")
+    parser = argparse.ArgumentParser(description="Run moa-gateway on a psycopg-safe loop.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)

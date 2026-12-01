@@ -1384,3 +1384,249 @@ textarea:disabled {
   min-height: 44px;
   height: auto;
 }
+
+/* ── 产品外壳与按需面板（只动展示层） ─────────────────────── */
+.brand-mark {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.hero {
+  margin-bottom: 18px;
+  padding: 26px 28px;
+  border: var(--rule-hair);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-sm);
+}
+.hero .eyebrow {
+  margin: 0 0 8px;
+  color: var(--color-accent-strong);
+  font-size: 12px;
+  font-weight: 700;
+}
+.hero h2 {
+  margin: 0;
+  font-size: 24px;
+  line-height: 1.35;
+}
+.hero-lede {
+  margin: 10px 0 0;
+  max-width: 68ch;
+  color: var(--color-ink-2);
+  font-size: 14px;
+}
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 18px;
+}
+.hero-note {
+  margin: 12px 0 0;
+  color: var(--color-ink-3);
+  font-size: 12px;
+}
+.start-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.start-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 96px;
+  padding: 14px 16px;
+  border: var(--rule-hair);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+.start-card:hover {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+}
+.start-card .step-num {
+  color: var(--color-accent-strong);
+  font: 700 12px var(--font-mono);
+}
+.start-card strong {
+  font-size: 14px;
+}
+.start-card > span:last-child {
+  color: var(--color-ink-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.demo-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.demo-steps li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 14px;
+  padding: 9px 0;
+  border-bottom: var(--rule-hair);
+  font-size: 13px;
+}
+.demo-steps li:last-child {
+  border-bottom: 0;
+}
+.demo-steps li > span {
+  color: var(--color-ink-2);
+}
+.demo-steps code {
+  display: inline-block;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-2);
+  font: 12px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.demo-note {
+  margin: 10px 0 0;
+  color: var(--color-ink-3);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.fold-panel {
+  margin: 0 0 16px;
+  padding: 0;
+  background: var(--color-surface);
+}
+.fold-panel > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 11px 14px;
+}
+.fold-panel > summary::before {
+  content: "▸";
+  color: var(--color-ink-3);
+  font-size: 11px;
+}
+.fold-panel[open] > summary::before {
+  content: "▾";
+}
+.fold-panel > *:not(summary) {
+  padding-left: 14px;
+  padding-right: 14px;
+}
+.fold-panel > *:not(summary):last-child {
+  padding-bottom: 14px;
+}
+.fold-panel.inset {
+  margin: 12px 0 0;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: 0;
+}
+.raw-fold,
+.id-fold,
+.chat-session-meta {
+  margin: 10px 0;
+}
+.raw-fold > summary,
+.id-fold > summary,
+.chat-session-meta > summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+}
+.id-fold p {
+  margin: 0 0 8px;
+}
+.chat-session-meta {
+  margin: 0;
+}
+.chat-session-meta > summary {
+  padding: 10px 12px;
+  font-size: 12px;
+}
+.chat-meta-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 12px 12px;
+}
+.chat-meta-body .btn {
+  align-self: flex-start;
+}
+.chat-help {
+  margin: 0;
+  color: var(--color-ink-3);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.chat-process {
+  margin-top: 8px;
+}
+.chat-process > summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  font-size: 12px;
+}
+.chat-process pre {
+  max-height: 320px;
+}
+
+@media (max-width: 640px) {
+  .start-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .hero {
+    padding: 20px 16px;
+  }
+  .hero h2 {
+    font-size: 20px;
+  }
+  .btn {
+    min-height: 44px;
+  }
+}
+@media (max-width: 480px) {
+  .sidebar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px 16px;
+  }
+  .nav {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    width: 100%;
+  }
+  .topbar {
+    gap: 8px;
+  }
+  .content {
+    padding-inline: 16px;
+  }
+  .hero-actions .btn {
+    flex: 1 1 auto;
+  }
+  .chat-sidebar {
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+  }
+  .chat-form {
+    flex-wrap: nowrap;
+  }
+  .chat-form .btn {
+    flex: 0 0 auto;
+  }
+}
