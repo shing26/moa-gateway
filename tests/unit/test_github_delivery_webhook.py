@@ -1196,6 +1196,63 @@ def test_b6_bot_comments_are_ignored_without_claim(
     assert state.claimed == set()
 
 
+def test_b9_issue_comment_on_pull_request_is_ignored_without_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR 对话区的评论（``issue.pull_request`` 非空）→ 200 ignored，不 claim、不发卡。
+
+    ``issue_comment`` 同时覆盖 issue 与 PR；扩订阅后 PR 评论不该再出现在
+    「Issue 动态」卡里。判据是 GitHub 在 PR 评论事件里给 ``issue`` 挂的
+    ``pull_request`` 字段。
+    """
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    pr_issue = dict(_ISSUE)
+    pr_issue["pull_request"] = {
+        "url": "https://api.github.com/repos/shing26/moa-gateway/pulls/42"
+    }
+
+    response = _post(
+        client,
+        _comment_payload(comment=_COMMENT, sender=_SENDER, issue=pr_issue),
+        event="issue_comment",
+        delivery_id="delivery-pr-comment",
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
+    assert notifier.issue_events == []
+    assert state.claimed == set()
+
+
+def test_b9_issue_comment_without_issue_object_still_queues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``issue`` 缺失/非 dict 不得抛异常：按原路径 202 发卡。"""
+    store = MergeStore()
+    notifier = RecordingNotifier()
+    state = _RecordingDeliveryState()
+    _wire(monkeypatch, store, notifier)
+    _wire_delivery_state(monkeypatch, state)
+    client = app_client(app)
+
+    response = _post(
+        client,
+        _comment_payload(comment=_COMMENT, sender=_SENDER),  # 无 issue
+        event="issue_comment",
+        delivery_id="delivery-no-issue",
+    )
+
+    assert response.status_code == 202
+    assert response.json() == {"card": "queued"}
+    assert len(notifier.issue_events) == 1
+
+
 class _MergeStoreForbidden:
     """任何属性访问即视为 issue 路径误触 merge_store。"""
 

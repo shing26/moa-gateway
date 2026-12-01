@@ -413,6 +413,19 @@ async def _handle_issue_comment(
             {"error": "invalid_payload", "message": "repo/number required"},
             status_code=400,
         )
+    # PR 对话区的评论也走 ``issue_comment`` 事件（``issue.pull_request`` 非空）。
+    # 那不是 issue 动态，本通道不认领、不发卡——先于 bot 判定，因为问题不在
+    # 「谁的评论」，而在「这条事件根本不归我们管」。
+    issue = body.get("issue")
+    issue = issue if isinstance(issue, dict) else {}
+    if issue.get("pull_request"):
+        logger.info(
+            "delivery webhook: skip issue_comment on pull request repo=%s number=%s delivery=%s",
+            repo,
+            number,
+            delivery_id,
+        )
+        return JSONResponse({"status": "ignored"}, status_code=200)
     if _is_bot_comment(body):
         logger.info(
             "delivery webhook: skip bot issue_comment repo=%s number=%s delivery=%s",
