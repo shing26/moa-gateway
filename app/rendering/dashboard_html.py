@@ -580,7 +580,7 @@ def security_page() -> str:
 </section>
 
 <details class="fold-panel">
-  <summary>高风险会话（展开查看会话 ID 与拦截次数）</summary>
+  <summary>高风险会话 Top10（展开查看会话 ID 与拦截次数）</summary>
   <div class="table-wrap">
     <table class="data-table">
       <thead><tr><th>会话 ID</th><th>拦截次数</th><th>最近一次违规</th></tr></thead>
