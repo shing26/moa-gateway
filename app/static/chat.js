@@ -1,4 +1,4 @@
-/* Agent Gateway · 自主任务 Agent Web 聊天界面 */
+/* moa-gateway · 任务对话界面（展示层） */
 (function () {
   'use strict';
 
@@ -43,16 +43,37 @@
     }
   }
 
+  // 处理过程属于按需信息：默认只给结论，点「查看处理过程」才展开原始步骤。
+  function renderAssistantHtml(text) {
+    var raw = String(text == null ? '' : text);
+    var plan = raw.indexOf('\n**执行计划**');
+    var steps = raw.indexOf('\n### 步骤');
+    var cut = -1;
+    [plan, steps].forEach(function (i) {
+      if (i >= 0 && (cut < 0 || i < cut)) cut = i;
+    });
+    if (cut < 1) return '<pre class="chat-text">' + esc(raw) + '</pre>';
+    var lead = raw.slice(0, cut).split('\n').map(function (line) {
+      return esc(line.replace(/^#{1,6}\s*/, '').replace(/\*\*/g, ''));
+    }).join('\n');
+    var process = raw.slice(cut + 1).trim();
+    return '<pre class="chat-text">' + lead + '</pre>' +
+      '<details class="chat-process"><summary>查看处理过程</summary>' +
+      '<pre class="chat-text">' + esc(process) + '</pre></details>';
+  }
+
   function addMessage(role, text, time) {
     var list = document.getElementById('chat-messages');
     if (!list) return;
+    var isUser = role === 'user';
     var bubble = document.createElement('div');
-    bubble.className = 'chat-row chat-' + role;
+    bubble.className = 'chat-row chat-' + (isUser ? 'user' : 'assistant');
     bubble.innerHTML =
-      '<div class="chat-avatar">' + (role === 'user' ? '我' : 'A') + '</div>' +
+      '<div class="chat-avatar">' + (isUser ? '我' : 'm') + '</div>' +
       '<div class="chat-bubble"><div class="chat-meta">' +
-      (role === 'user' ? '我' : 'Agent') + ' · ' + esc(time || fmtTime(Date.now())) +
-      '</div><pre class="chat-text">' + esc(text) + '</pre></div>';
+      (isUser ? '我' : 'moa-gateway') + ' · ' + esc(time || fmtTime(Date.now())) +
+      '</div>' + (isUser ? '<pre class="chat-text">' + esc(text) + '</pre>' : renderAssistantHtml(text)) +
+      '</div>';
     list.appendChild(bubble);
     list.scrollTop = list.scrollHeight;
     return bubble;
@@ -63,7 +84,7 @@
     if (!list) return;
     list.innerHTML = '';
     if (!history || !history.length) {
-      list.innerHTML = '<div class="empty-state">还没有对话，输入任务开始吧（例如：帮我算 3*7 并记下来）</div>';
+      list.innerHTML = '<div class="empty-state">描述任务开始吧（例如：检查当前仓库的测试失败原因，给出可复核的修复方案）<br>输入后按 Enter 发送，处理过程可按需展开</div>';
       return;
     }
     history.forEach(function (item) {

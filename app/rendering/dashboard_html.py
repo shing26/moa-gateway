@@ -133,7 +133,7 @@ HTML_SHELL = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>{{title}} · Agent Gateway</title>
+      <title>{{title}} · moa-gateway</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/dashboard/static/tokens.css">
 <link rel="stylesheet" href="/dashboard/static/dashboard.css">
@@ -142,8 +142,8 @@ HTML_SHELL = """<!DOCTYPE html>
 <div class="app-shell">
   <aside class="sidebar">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">M</span>
-      <div class="brand-text"><strong>Agent Gateway</strong><span>v0.1.0 · 管理后台</span></div>
+      <span class="brand-mark" aria-hidden="true">m</span>
+      <div class="brand-text"><strong>moa-gateway</strong><span>受治理的仓库交付 Agent</span></div>
     </div>
     <nav class="nav" aria-label="主导航">{{nav}}</nav>
     <div class="sidebar-foot">{{auth_foot}}</div>
@@ -310,9 +310,9 @@ def render_shell(
         or os.environ.get("WEBHOOK_AUTH_TOKEN", "")
     )
     auth_foot = (
-        "本地模式 · 鉴权已启用 · 数据仅本机可见"
+        "本机运行 · 鉴权已启用"
         if auth_enabled
-        else "本地模式 · 无鉴权 · 数据仅本机可见"
+        else "本机运行 · 数据仅本机可见"
     )
     return HTMLResponse(
         HTML_SHELL
@@ -331,43 +331,59 @@ def overview_page() -> str:
     base_url = str(_llm["base_url"]).strip() or "未设置"
     feishu = "已配置" if settings.feishu_app_id else "未配置"
     return f"""
-<section class="stat-band" aria-label="核心指标">
-  <div class="stat-card"><span class="stat-label">系统状态</span><strong class="stat-value" id="stat-health">—</strong></div>
-  <div class="stat-card"><span class="stat-label">Redis</span><strong class="stat-value" id="stat-redis">—</strong></div>
-  <div class="stat-card"><span class="stat-label">活跃会话</span><strong class="stat-value" id="stat-sessions">—</strong></div>
-  <div class="stat-card"><span class="stat-label">知识文档</span><strong class="stat-value" id="stat-docs">—</strong></div>
+<section class="hero" aria-labelledby="start-heading">
+  <p class="eyebrow">moa-gateway · 受治理的仓库交付 Agent</p>
+  <h2 id="start-heading">让 Agent 把仓库改动做完，<br>由人决定能不能推、能不能合。</h2>
+  <p class="hero-lede">面向维护真实仓库的开发者：任务在本机执行，验证用目标仓库自己的门禁；
+     真实交付还要经过推送审批、合并审批与证据留痕。</p>
+  <div class="hero-actions">
+    <a class="btn btn-primary" href="/dashboard/chat">开始一个任务</a>
+    <a class="btn btn-ghost" href="/dashboard/sessions">回看任务记录</a>
+  </div>
+  <p class="hero-note">Web 只展示任务执行与处理过程；推送与合并需在命令行完成人工审批。</p>
 </section>
 
-<section class="panel">
-  <div class="panel-head"><h2>依赖检查</h2></div>
+<section class="start-grid" aria-label="三步开始">
+  <a class="start-card" href="/dashboard/chat"><span class="step-num">01</span><strong>说清任务</strong><span>在对话里描述要交给 Agent 的事，按 Enter 发送。</span></a>
+  <a class="start-card" href="/dashboard/sessions"><span class="step-num">02</span><strong>回看记录</strong><span>打开会话记录，看任务留下了什么。</span></a>
+  <a class="start-card" href="/dashboard/knowledge"><span class="step-num">03</span><strong>准备资料</strong><span>上传文档，供任务检索使用。</span></a>
+</section>
+
+<section class="stat-band" aria-label="本机实时读数">
+  <div class="stat-card"><span class="stat-label">实时读数 · 系统状态</span><strong class="stat-value" id="stat-health">—</strong></div>
+  <div class="stat-card"><span class="stat-label">实时读数 · Redis</span><strong class="stat-value" id="stat-redis">—</strong></div>
+  <div class="stat-card"><span class="stat-label">实时读数 · 活跃会话</span><strong class="stat-value" id="stat-sessions">—</strong></div>
+  <div class="stat-card"><span class="stat-label">实时读数 · 知识文档</span><strong class="stat-value" id="stat-docs">—</strong></div>
+</section>
+
+<details class="fold-panel">
+  <summary>依赖检查（展开查看逐项状态）</summary>
   <div class="check-list" id="health-detail">加载中…</div>
-</section>
+</details>
 
-<section class="grid-2">
-  <div class="panel">
-    <div class="panel-head"><h2>运行配置</h2></div>
-    <dl class="config-list">
-      <div><dt>LLM 模型</dt><dd class="mono">{esc(model)}</dd></div>
-      <div><dt>API 地址</dt><dd class="mono">{esc(base_url)}</dd></div>
-      <div><dt>飞书卡片</dt><dd>{esc(feishu)}</dd></div>
-    </dl>
-  </div>
-  <div class="panel">
-    <div class="panel-head"><h2>快捷入口</h2></div>
-    <div class="quick-links">
-      <a class="quick-link" href="/dashboard/knowledge"><strong>知识库</strong><span>上传与管理文档</span></a>
-      <a class="quick-link" href="/dashboard/sessions"><strong>会话</strong><span>查看活跃对话与模式</span></a>
-      <a class="quick-link" href="/dashboard/test"><strong>测试台</strong><span>发送测试请求</span></a>
-      <a class="quick-link" href="/dashboard/logs"><strong>请求日志</strong><span>审计记录与详情</span></a>
-      <a class="quick-link" href="/dashboard/ops"><strong>运维</strong><span>Provider 与 Feature Flag</span></a>
-    </div>
-  </div>
-</section>
+<details class="fold-panel">
+  <summary>运行配置（展开查看模型与飞书卡片状态）</summary>
+  <dl class="config-list">
+    <div><dt>LLM 模型</dt><dd class="mono">{esc(model)}</dd></div>
+    <div><dt>API 地址</dt><dd class="mono">{esc(base_url)}</dd></div>
+    <div><dt>飞书卡片</dt><dd>{esc(feishu)}</dd></div>
+  </dl>
+</details>
 
-<section class="panel">
-  <div class="panel-head"><h2>最近请求</h2></div>
+<details class="fold-panel">
+  <summary>最近请求（展开查看本机实时记录）</summary>
   <div id="recent-logs">加载中…</div>
-</section>
+</details>
+
+<details class="fold-panel">
+  <summary>工程验证入口（维护者 · 展开查看自检脚本）</summary>
+  <ol class="demo-steps">
+    <li><span>环境自检（读本机真实状态）</span><code>uv run python scripts/doctor.py</code></li>
+    <li><span>变更包 dry-run（确定性脚本）</span><code>uv run python scripts/run_change_demo.py</code></li>
+    <li><span>失败路径自检（维护者）</span><code>uv run python scripts/run_change_demo.py --fail</code></li>
+  </ol>
+  <p class="demo-note">这些是维护者自检脚本，不代表真实交付；上方状态卡是当前运行环境读数。</p>
+</details>
 """
 
 
@@ -452,7 +468,7 @@ def test_page() -> str:
   </form>
   <div class="result-panel" id="wh-result" hidden>
     <div class="result-head"><span class="status-dot status-neutral"></span><strong id="wh-status">等待发送</strong></div>
-    <pre id="wh-body"></pre>
+    <details class="raw-fold"><summary>查看原始响应</summary><pre id="wh-body"></pre></details>
   </div>
 </section>
 """
@@ -487,6 +503,8 @@ def ops_page() -> str:
     return f"""
 <section class="panel">
   <div class="panel-head"><h2>Provider 配置</h2><span class="muted">运行时生效，重启后恢复环境变量</span></div>
+  <details class="fold-panel inset">
+  <summary>展开后可修改配置（含 API Key 输入）</summary>
   <form id="ops-config-form" class="form-stack">
     <div class="form-grid-2">
       <label>Provider
@@ -517,8 +535,11 @@ def ops_page() -> str:
     <input id="ops-test-message" class="input" value="ping" placeholder="测试消息内容">
     <button id="ops-test-btn" class="btn btn-ghost" type="button" data-loading-text="测试中…">发送测试消息</button>
   </div>
+  </details>
 </section>
-<section class="panel">
+<details class="fold-panel">
+  <summary>运行状态与开关（展开查看检查项与 Feature Flags）</summary>
+  <div class="panel">
   <div class="panel-head"><h2>运行状态</h2>
     <div class="toolbar">
       <span class="muted" id="ops-obsidian-status"></span>
@@ -526,8 +547,8 @@ def ops_page() -> str:
     </div>
   </div>
   <div class="check-list" id="ops-status">加载中…</div>
-</section>
-<section class="panel">
+  </div>
+  <div class="panel">
   <div class="panel-head"><h2>Feature Flags</h2><span class="muted">开关即时生效</span></div>
   <div class="table-wrap">
     <table class="data-table">
@@ -535,7 +556,8 @@ def ops_page() -> str:
       <tbody id="ops-flag-body"></tbody>
     </table>
   </div>
-</section>
+  </div>
+</details>
 """
 
 
@@ -557,8 +579,8 @@ def security_page() -> str:
   {trend_chart(trend)}
 </section>
 
-<section class="panel">
-  <div class="panel-head"><h2>高风险会话 Top10</h2><span class="muted">按 deny / review 拦截次数聚合</span></div>
+<details class="fold-panel">
+  <summary>高风险会话 Top10（展开查看会话 ID 与拦截次数）</summary>
   <div class="table-wrap">
     <table class="data-table">
       <thead><tr><th>会话 ID</th><th>拦截次数</th><th>最近一次违规</th></tr></thead>
@@ -566,7 +588,7 @@ def security_page() -> str:
     </table>
   </div>
   <p class="empty-state"{empty_attr}>暂无拦截记录</p>
-</section>
+</details>
 
 <section class="panel">
   <div class="panel-head"><h2>人工审批耗时分布</h2><span class="muted">hitl_approve / hitl_reject 决策耗时</span></div>
@@ -595,7 +617,8 @@ def session_detail(sid: str, current_mode: str | None) -> str:
 <a class="back-link" href="/dashboard/sessions">← 返回会话列表</a>
 <div id="session-detail-root" data-sid="{esc(sid)}"></div>
 <section class="panel">
-  <div class="panel-head"><h2>会话详情</h2><span class="muted mono">{esc(sid)}</span></div>
+  <div class="panel-head"><h2>会话详情</h2><span class="muted">会话 ID 按需展开</span></div>
+  <details class="id-fold"><summary>查看会话 ID</summary><p class="mono">{esc(sid)}</p></details>
   <div class="detail-actions">
     <label class="inline-field">当前模式
       <select id="session-mode-select">{options}</select>
@@ -615,7 +638,8 @@ def knowledge_detail(doc_id: str) -> str:
     return f"""
 <a class="back-link" href="/dashboard/knowledge">← 返回知识库</a>
 <section class="panel">
-  <div class="panel-head"><h2>文档详情</h2><span class="muted mono">{esc(doc_id)}</span></div>
+  <div class="panel-head"><h2>文档详情</h2><span class="muted">文档 ID 按需展开</span></div>
+  <details class="id-fold"><summary>查看文档 ID</summary><p class="mono">{esc(doc_id)}</p></details>
   <div id="doc-detail-root" class="doc-detail" data-doc-id="{esc(doc_id)}">加载中…</div>
 </section>
 """
@@ -625,18 +649,24 @@ def chat_page() -> str:
     return """
 <section class="chat-root">
   <div class="chat-sidebar">
-    <div class="chat-sid-label">会话 ID</div>
-    <div class="mono chat-sid-value" id="chat-sid">—</div>
-    <div class="chat-sid-label">用户 ID</div>
-    <input class="input input-sm" id="chat-uid" value="web-user" autocomplete="off" aria-label="用户 ID">
-    <button class="btn btn-ghost btn-sm" id="chat-reset-btn" type="button">重置会话</button>
+    <details class="chat-session-meta">
+      <summary>会话信息 · 展开查看 ID 与用户标识</summary>
+      <div class="chat-meta-body">
+        <div class="chat-sid-label">会话 ID（本机会话标识）</div>
+        <div class="mono chat-sid-value" id="chat-sid">—</div>
+        <div class="chat-sid-label">用户 ID</div>
+        <input class="input input-sm" id="chat-uid" value="web-user" autocomplete="off" aria-label="用户 ID">
+        <button class="btn btn-ghost btn-sm" id="chat-reset-btn" type="button">重置会话</button>
+      </div>
+    </details>
+    <p class="chat-help">任务在本机执行；推送与合并需要单独的人工审批。</p>
   </div>
   <div class="chat-main">
     <div class="chat-messages" id="chat-messages">
-      <div class="empty-state">还没有对话，输入任务开始吧<br>（例如：帮我算 3*7 并记下来）</div>
+      <div class="empty-state">描述你要完成的任务，例如：检查当前仓库的测试失败原因，给出可复核的修复方案<br>输入后按 Enter 发送，处理过程可按需展开</div>
     </div>
     <form class="chat-form" id="chat-form">
-      <input id="chat-input" class="input chat-input" placeholder="输入任务…" autocomplete="off" autofocus>
+      <input id="chat-input" class="input chat-input" placeholder="输入任务…" autocomplete="off" autofocus aria-label="任务内容">
       <button class="btn btn-primary" id="chat-send-btn" type="submit">发送</button>
     </form>
   </div>

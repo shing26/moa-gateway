@@ -331,7 +331,7 @@ async def dashboard_session_detail_page(session_id: str) -> HTMLResponse:
     return render_shell(
         "会话详情",
         "session-detail",
-        "完整对话记录与模式管理",
+        "查看任务留下的记录与处理方式",
         session_detail(session_id, command_mode.get(session_id)),
         active_key="sessions",
     )
@@ -350,8 +350,8 @@ async def dashboard_knowledge_detail_page(doc_id: str) -> HTMLResponse:
 @router.get("/dashboard/chat", response_class=HTMLResponse)
 async def dashboard_chat_page() -> HTMLResponse:
     return render_shell(
-        "对话",
+        "交付任务",
         "chat",
-        "自主任务 Agent 对话界面",
+        "描述任务，查看执行结果与处理过程",
         chat_page(),
     )

@@ -165,7 +165,7 @@ def cmd_demo_review(args: argparse.Namespace) -> int:
     secret = settings.github_webhook_secret
     if not secret:
         print(
-            "GITHUB_WEBHOOK_SECRET 未设置，网关会 fail-closed 拒掉这次投递。\n"
+            "GITHUB_WEBHOOK_SECRET 未设置，服务会 fail-closed 拒掉这次投递。\n"
             "  设置方法：在 .env 里加一行 GITHUB_WEBHOOK_SECRET=<任意串>，两侧用同一个值。",
             file=sys.stderr,
         )

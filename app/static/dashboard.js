@@ -397,7 +397,7 @@
             '<span class="msg-text">' + esc(h.content) + '</span></div>';
         }).join('') || '<div class="msg-row muted">无对话记录</div>';
         return '<tr>' +
-          '<td class="session-id"><span class="mono">' + esc(s.session_id) + '</span></td>' +
+          '<td class="session-id"><details class="id-fold"><summary>会话 ID</summary><span class="mono">' + esc(s.session_id) + '</span></details></td>' +
           '<td>' + badge(s.mode_label || s.mode || 'default', 'accent') + '</td>' +
           '<td class="preview-cell">' + preview + '</td>' +
           '<td class="col-actions">' +
@@ -623,7 +623,7 @@
         '<td class="mono log-preview" title="' + esc((entry.output_preview || '').slice(0, 200)) + '">' +
           esc((entry.output_preview || '').slice(0, 40)) + '</td>' +
         '<td class="col-actions"><button class="btn btn-ghost btn-xs" type="button" data-log="' +
-        esc(JSON.stringify(entry)) + '">详情</button></td>' +
+        esc(JSON.stringify(entry)) + '">查看原始记录</button></td>' +
         '</tr>';
     }).join('');
     $$('[data-log]', body).forEach(function (btn) {
@@ -831,7 +831,7 @@
       // 返回 403——裸的"请求失败: 403"没法告诉运维该动哪个开关，给出可读提示。
       var msg = String(err.message || '');
       if (msg.indexOf('403') !== -1 && msg.indexOf('ops_write_disabled') !== -1) {
-        toast('保存被拒绝：服务端未开启 DASHBOARD_OPS_WRITE 开关（在网关运行环境显式设为 1 后即可保存）', 'danger');
+        toast('保存被拒绝：服务端未开启 DASHBOARD_OPS_WRITE 开关（在服务运行环境显式设为 1 后即可保存）', 'danger');
       } else {
         toast(msg, 'danger');
       }

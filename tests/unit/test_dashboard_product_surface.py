@@ -144,7 +144,7 @@ def test_product_pages_render_empty_states(run_dir, log_dir):
     with app_client(app) as client:
         approvals = client.get("/dashboard/product/approvals")
         assert approvals.status_code == 200
-        assert "Agent Gateway" in approvals.text
+        assert "moa-gateway" in approvals.text
         assert "暂无待审批运行" in approvals.text
 
         runs = client.get("/dashboard/product/runs")
