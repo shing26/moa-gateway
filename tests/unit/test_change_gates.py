@@ -267,7 +267,11 @@ def test_prepare_bundle_gate_fails_on_vacuous_test_file(repo: Path) -> None:
     assert result.ok is False
     assert result.bundle is not None  # 证据仍然保留
     gates_audit = result.audit["gates"]
-    assert {item["name"] for item in gates_audit} == {"forced_lint", "test_strength"}
+    assert {item["name"] for item in gates_audit} == {
+        "forced_lint",
+        "test_strength",
+        "protected_paths",
+    }
     strength = next(item for item in gates_audit if item["name"] == "test_strength")
     assert strength["status"] == "failed"
     assert "tests/test_generated.py:test_generated" in result.message
@@ -287,13 +291,23 @@ def test_prepare_bundle_clean_change_passes_gates_and_audits(repo: Path) -> None
 
     assert result.status is ChangeStatus.VERIFIED
     gates_audit = result.audit["gates"]
-    assert {item["name"] for item in gates_audit} == {"forced_lint", "test_strength"}
+    assert {item["name"] for item in gates_audit} == {
+        "forced_lint",
+        "test_strength",
+        "protected_paths",
+    }
     lint = next(item for item in gates_audit if item["name"] == "forced_lint")
     strength = next(item for item in gates_audit if item["name"] == "test_strength")
+    protected = next(
+        item for item in gates_audit if item["name"] == "protected_paths"
+    )
     assert lint["status"] == "passed"
     # 只改了源码：测试强度门禁如实上报 skip，不冒充通过
     assert strength["status"] == "skipped"
     assert strength["skipped_reason"] == "no test files changed"
+    # 受保护路径门禁无条件计算，无命中时如实 passed（不是 skipped）
+    assert protected["status"] == "passed"
+    assert protected["violations"] == []
 
 
 def test_prepare_bundle_non_python_change_skips_both_gates(repo: Path) -> None:
@@ -310,11 +324,19 @@ def test_prepare_bundle_non_python_change_skips_both_gates(repo: Path) -> None:
 
     assert result.status is ChangeStatus.VERIFIED
     gates_audit = result.audit["gates"]
-    assert len(gates_audit) == 2
-    assert all(item["status"] == "skipped" for item in gates_audit)
+    assert len(gates_audit) == 3
+    python_gates = [item for item in gates_audit if item["name"] != "protected_paths"]
+    assert [item["name"] for item in python_gates] == ["forced_lint", "test_strength"]
+    assert all(item["status"] == "skipped" for item in python_gates)
     assert all(
-        item["skipped_reason"] == "no python files changed" for item in gates_audit
+        item["skipped_reason"] == "no python files changed" for item in python_gates
     )
+    # 受保护路径门禁不看是否改 Python：非 Python 改动也照常判定（此处无命中）
+    protected = next(
+        item for item in gates_audit if item["name"] == "protected_paths"
+    )
+    assert protected["status"] == "passed"
+    assert protected["violations"] == []
 
 
 def test_prepare_bundle_audits_ruff_missing_skip(

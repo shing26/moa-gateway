@@ -12,7 +12,7 @@ Agent 在隔离工作区里改代码、跑验证、产出可审批的 PR；推�
 
 [![CI](https://github.com/shing26/moa-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/shing26/moa-gateway/actions/workflows/ci.yml) [![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff) [![Security: Bandit](https://img.shields.io/badge/security-bandit-yellow.svg)](https://github.com/PyCQA/bandit)
 
-<sub><b>42</b> 份 ADR · <b>23</b> 条 gold set · <b>10</b> 节点拓扑 · <b>4</b> 条零网络演示 · <b>6</b> 维离线评测 · 自动化测试门禁</sub>
+<sub><b>43</b> 份 ADR · <b>23</b> 条 gold set · <b>10</b> 节点拓扑 · <b>4</b> 条零网络演示 · <b>6</b> 维离线评测 · 自动化测试门禁</sub>
 
 <p align="center">
   <a href="#-60-秒上手"><b>60 秒上手</b></a> •
