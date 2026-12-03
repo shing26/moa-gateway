@@ -559,6 +559,62 @@ async def test_publish_refuses_to_write_the_base_branch(repo: Path) -> None:
     assert calls == []
 
 
+@pytest.mark.asyncio
+async def test_publish_bundle_gate_blocks_protected_paths_before_approval(
+    repo: Path,
+) -> None:
+    """ADR-044：直接调用 publish_bundle 也要拦；审批记录器与 push 不得被调用。"""
+    ledger = repo / "docs" / "acceptance" / "dogfood-ledger.md"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text("| row | signed |\n", encoding="utf-8")
+    events: list[str] = []
+
+    class ExplodingGitHub:
+        def __getattr__(self, name: str) -> object:
+            events.append(f"github:{name}")
+            raise AssertionError(f"受保护路径不应调用 GitHub: {name}")
+
+    async def record_approval(**kwargs: object) -> None:
+        events.append("approval")
+
+    pipeline = ChangePipeline(
+        github=ExplodingGitHub(),
+        repo="owner/name",
+        workspace=repo,
+        verify_command=_passing(),
+        model_name="test-model",
+        push_enabled=True,
+        approval_recorder=record_approval,
+    )
+    bundle = build_change_bundle(
+        workspace=repo,
+        base_sha=_git(["rev-parse", "HEAD"], repo),
+        branch="moa/change-1-trace-1",
+        title="fix: correct add",
+        body="agent change",
+        verify_command=_passing(),
+        verify_exit_code=0,
+        verify_output="",
+        model="test-model",
+        trace_id="trace-1",
+    )
+
+    result = await pipeline.publish_bundle(
+        bundle,
+        ChangeApproval(
+            approver="alice",
+            trace_id="trace-1",
+            bundle_hash=bundle.bundle_hash,
+        ),
+    )
+
+    assert result.status is ChangeStatus.GATE_FAILED
+    assert "docs/acceptance/dogfood-ledger.md" in result.message
+    assert events == []
+    gates = {item["name"]: item for item in result.audit["gates"]}
+    assert gates["protected_paths"]["status"] == "failed"
+
+
 def test_push_records_approval_before_any_remote_write(repo: Path) -> None:
     (repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     request = _request()

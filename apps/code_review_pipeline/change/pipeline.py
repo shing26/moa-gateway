@@ -34,6 +34,7 @@ from apps.code_review_pipeline.change.bundle import (
 from apps.code_review_pipeline.change.gates import (
     GateReport,
     forced_lint_gate,
+    protected_paths_gate,
     test_strength_gate,
 )
 from apps.code_review_pipeline.change.refs import PullRequestRef
@@ -279,13 +280,20 @@ class ChangePipeline:
                 modified=py_modified,
                 workspace=self._workspace,
             )
+        # 受保护证据路径（ADR-044）：与是否改 Python 无关，无条件计算。
+        # 台账 / 评测用例 / 验收证据是「人签」产物，agent 改动不得出口。
+        protected_report = protected_paths_gate(bundle.files)
         audit = {
             **audit,
-            "gates": [lint_report.to_dict(), strength_report.to_dict()],
+            "gates": [
+                lint_report.to_dict(),
+                strength_report.to_dict(),
+                protected_report.to_dict(),
+            ],
         }
         gate_failures = [
             report
-            for report in (lint_report, strength_report)
+            for report in (lint_report, strength_report, protected_report)
             if report.status == "failed"
         ]
         if gate_failures:
@@ -399,6 +407,21 @@ class ChangePipeline:
                 status=ChangeStatus.VERIFY_FAILED,
                 bundle=bundle,
                 message="bundle is not verified or contains no changes",
+                audit=audit,
+            )
+        # 出口处再判一次（ADR-044）：prepare_bundle 已经拦过，但 publish_bundle
+        # 可以被直接调用；受保护路径必须在任何审批 / 推送动作之前返回失败。
+        protected_report = protected_paths_gate(bundle.files)
+        audit = {**audit, "gates": [protected_report.to_dict()]}
+        if protected_report.status == "failed":
+            details = "; ".join(
+                f"{violation.path}:{violation.detail}"
+                for violation in protected_report.violations
+            )
+            return ChangeResult(
+                status=ChangeStatus.GATE_FAILED,
+                bundle=bundle,
+                message=f"门禁未通过: {details}",
                 audit=audit,
             )
         if not self._push_enabled:

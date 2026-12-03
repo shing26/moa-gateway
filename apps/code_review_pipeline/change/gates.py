@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import importlib.util
 import json
 import subprocess
@@ -18,7 +19,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from apps.code_review_pipeline.change.bundle import FileChange
+
 _LINT_CODES = ("F401", "F841", "RUF100")
+
+# 受保护证据路径（ADR-044）：台账行由人签，评测用例与验收/基线证据是判定依据。
+# 管线内的 agent 改动一旦触及它们，就等于让被考核方改写考卷——在出口处硬拒。
+PROTECTED_PATHS: tuple[str, ...] = (
+    "docs/acceptance/dogfood-ledger.md",
+    "eval/cases/**",
+    "docs/acceptance/**",
+)
+
 # pytest.raises / unittest 的 assertRaises 都算有效断言意图
 _RAISES_ATTRS = frozenset({"raises", "assertRaises"})
 
@@ -322,6 +334,68 @@ def test_strength_gate(
         violations.extend(_vacuous_tests(rel_path, tree))
     return GateReport(
         name="test_strength",
+        status="failed" if violations else "passed",
+        violations=tuple(violations),
+    )
+
+
+def _normalize_protected_path(path: str) -> str:
+    """归一化到可比较形态：`\\` → `/`，去 `./` 前缀。
+
+    绝对路径保留前导 `/` 或盘符；下面的后缀匹配会把仓库内绝对路径还原成
+    「以 `<pattern>` 结尾」，不需要知道工作区根目录。
+    """
+    normalized = str(path).strip().replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def is_protected_path(path: str) -> bool:
+    """完整相对路径 / basename / 后缀三种形态命中任一保护 pattern 即为受保护。
+
+    与 `eval/gate_state.py::_matches_any` 同口径：glob 用成对全串匹配，字面量
+    pattern 额外接受「以 /pattern 结尾」，`dir/**` 额外接受任意层级下的该目录。
+    后缀形态让绝对路径（`C:/work/repo/docs/acceptance/x.md`）与裸相对路径
+    得到同一判定，避免靠工作区根目录做推断。
+    """
+    normalized = _normalize_protected_path(path)
+    basename = normalized.rsplit("/", 1)[-1]
+    for pattern in PROTECTED_PATHS:
+        if fnmatch.fnmatchcase(normalized, pattern):
+            return True
+        if basename != normalized and fnmatch.fnmatchcase(basename, pattern):
+            return True
+        if pattern.endswith("/**"):
+            prefix = pattern[: -len("/**")]
+            if normalized == prefix or f"/{prefix}/" in f"/{normalized}":
+                return True
+        elif normalized == pattern or normalized.endswith("/" + pattern):
+            return True
+    return False
+
+
+def protected_paths_gate(files: Sequence[FileChange | str]) -> GateReport:
+    """受保护证据路径：台账、评测用例、验收证据不得由管线内的改动触碰。
+
+    三类 kind（added / modified / deleted）一律检查——kind 不参与匹配，
+    删除与新增同样改变证据；纯函数、无 I/O，也不看是否改了 Python。
+    """
+    violations: list[GateViolation] = []
+    for item in files:
+        if isinstance(item, str):
+            path, kind = item, "changed"
+        else:
+            path, kind = item.path, item.kind
+        if is_protected_path(path):
+            violations.append(
+                GateViolation(
+                    path=_normalize_protected_path(path),
+                    detail=f"protected evidence path touched ({kind})",
+                )
+            )
+    return GateReport(
+        name="protected_paths",
         status="failed" if violations else "passed",
         violations=tuple(violations),
     )
