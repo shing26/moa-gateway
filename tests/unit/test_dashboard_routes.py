@@ -27,6 +27,32 @@ def test_dashboard_static_assets_served():
         assert client.get("/dashboard/static/dashboard.js").status_code == 200
 
 
+def _header_columns(html: str, tbody_id: str) -> int:
+    """取包含 tbody_id 的那张表，返回其表头列数。"""
+    marker = f'<tbody id="{tbody_id}">'
+    end = html.index(marker)
+    start = html.rindex("<table", 0, end)
+    thead = html[start:end].replace("<thead>", "").replace("</thead>", "")
+    return thead.count("<th")
+
+
+def test_table_headers_match_state_colspans():
+    """AC3：JS 三态行的 colspan 必须与后端渲染的表头列数一致。"""
+    with app_client(app) as client:
+        knowledge = client.get("/dashboard/knowledge").text
+        sessions = client.get("/dashboard/sessions").text
+        logs = client.get("/dashboard/logs").text
+        ops = client.get("/dashboard/ops").text
+        js = client.get("/dashboard/static/dashboard.js").text
+    assert _header_columns(knowledge, "kb-body") == 4
+    assert _header_columns(sessions, "session-body") == 4
+    assert _header_columns(logs, "log-body") == 8
+    assert _header_columns(ops, "ops-flag-body") == 3
+    for cols in (4, 8, 3):
+        assert f"rowState('loading', '加载中…', {cols})" in js
+        assert f"rowState('error', err.message, {cols})" in js
+
+
 def test_dashboard_logs_api_returns_list():
     with app_client(app) as client:
         res = client.get("/dashboard/api/logs")
