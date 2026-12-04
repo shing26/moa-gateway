@@ -631,7 +631,7 @@ textarea:disabled {
   color: var(--color-ink-3);
 }
 .row-state[data-tone="loading"] .row-state-cell {
-  color: var(--color-ink-3);
+  color: var(--color-ink-2);
 }
 .row-state[data-tone="empty"] .row-state-cell {
   color: var(--color-ink-3);
