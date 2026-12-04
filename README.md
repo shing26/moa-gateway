@@ -1,14 +1,14 @@
 <div align="center">
 
-<img src="docs/assets/readme-hero.svg" alt="MoA Gateway：受治理的仓库交付 Agent，交付经过验证、审批、审计三道门禁" width="100%">
+<img src="docs/assets/readme-hero.svg" alt="Warden（moa-gateway）：受治理的仓库交付 Agent，交付经过验证、审批、审计三道门禁" width="100%">
 
-# MoA Gateway
+# Warden
 
 **受治理的仓库交付 Agent**
 
 Agent 在隔离工作区里改代码、跑验证、产出可审批的 PR；推送、CI 与合并必须留下可复核证据并经过人批准。<br>S0 已实现，真实仓库端到端验收于 2026-10-30 完成；只读 Verifier 是预注册实验 S1，默认关闭。
 
-<sub><b>简历展示名：Warden</b> · 仓库名沿用历史写法 <code>moa-gateway</code>，正文停用「网关 / MoA」两个词（理由见下）</sub>
+<sub>GitHub 仓库沿用历史名 <code>moa-gateway</code> · 正文停用「网关 / MoA」两个词（理由见下）</sub>
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/) [![FastAPI](https://img.shields.io/badge/FastAPI-0.111+-009688.svg)](https://fastapi.tiangolo.com/) [![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-orange.svg)](https://github.com/langchain-ai/langgraph) [![Redis](https://img.shields.io/badge/Redis-DC382D?logo=redis&logoColor=white)](https://redis.io/) [![pgvector](https://img.shields.io/badge/pgvector-4169E1?logo=postgresql&logoColor=white)](https://github.com/pgvector/pgvector) [![Elasticsearch](https://img.shields.io/badge/Elasticsearch-005571?logo=elasticsearch&logoColor=white)](https://www.elastic.co/elasticsearch)
 

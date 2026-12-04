@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="380" viewBox="0 0 1280 380" role="img" aria-labelledby="title desc">
-  <title id="title">MoA Gateway — 受治理的仓库交付 Agent</title>
+  <title id="title">Warden — 受治理的仓库交付 Agent</title>
   <desc id="desc">交付请求进入后，由 Agent 在隔离工作区完成修改与验证，再经过人工审批与哈希链审计，最后产出可复核的 PR。三道门禁：验证、审批、审计。</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
@@ -37,7 +37,7 @@
       <path d="M24 12.5h5M24 27.5h5" stroke="#2DD4BF" stroke-opacity="0.55" stroke-width="2.2" stroke-linecap="round"/>
       <circle cx="33" cy="20" r="2.4" fill="#5EEAD4"/>
     </g>
-    <text x="54" y="21" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif" font-size="12.5" font-weight="700" letter-spacing="4.6" fill="#5EEAD4">MOA GATEWAY</text>
+    <text x="54" y="21" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif" font-size="12.5" font-weight="700" letter-spacing="4.6" fill="#5EEAD4">WARDEN</text>
     <text x="54" y="39" font-family="ui-monospace,'Cascadia Code',Consolas,monospace" font-size="10.5" letter-spacing="1.2" fill="#64748B">GOVERNED REPOSITORY DELIVERY</text>
 
     <text x="0" y="112" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif" font-size="44" font-weight="700" fill="#F8FAFC" letter-spacing="0.5">受治理的仓库交付 Agent</text>
