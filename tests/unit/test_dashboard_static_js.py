@@ -10,6 +10,11 @@ def _dashboard_js() -> str:
         return client.get("/dashboard/static/dashboard.js").text
 
 
+def _dashboard_css() -> str:
+    with TestClient(app) as client:
+        return client.get("/dashboard/static/dashboard.css").text
+
+
 def test_fetchjson_shows_server_error_detail() -> None:
     js = _dashboard_js()
     assert "data.detail || data.error || data.message" in js
@@ -56,3 +61,41 @@ def test_ops_save_shows_gate_hint_on_403() -> None:
     js = _dashboard_js()
     assert "ops_write_disabled" in js
     assert "DASHBOARD_OPS_WRITE" in js
+
+
+def test_table_states_use_distinct_tone_classes() -> None:
+    """AC1/AC2：加载/空/错误三态各自有独立语义类，.row-empty 不再兼任三态。"""
+    js = _dashboard_js()
+    assert 'class="row-state" data-tone="' in js
+    assert "'loading'" in js
+    assert "'empty'" in js
+    assert "'error'" in js
+    # 旧的“一行担三态”写法必须消失
+    assert 'class="row-empty"' not in js
+
+
+def test_error_rows_carry_alert_role() -> None:
+    """AC1：错误行有明确可访问性标识（role="alert"），加载行标 aria-busy。"""
+    js = _dashboard_js()
+    assert 'role="alert"' in js
+    assert 'aria-busy="true"' in js
+
+
+def test_error_state_uses_danger_semantic_color() -> None:
+    """AC1：错误态沿用项目 danger 语义 token，而不是自造颜色。"""
+    css = _dashboard_css()
+    assert '.row-state[data-tone="error"]' in css
+    assert '.empty-state[data-tone="error"]' in css
+    assert "var(--color-danger)" in css
+    assert "var(--color-danger-soft)" in css
+
+
+def test_table_state_colspans_match_headers() -> None:
+    """AC3：logs 8 列 / sessions-docs 4 列 / flags 3 列的 colspan 与表头一致。"""
+    js = _dashboard_js()
+    assert "rowState('loading', '加载中…', 8)" in js
+    assert "rowState('error', err.message, 8)" in js
+    assert "rowState('loading', '加载中…', 4)" in js
+    assert "rowState('error', err.message, 4)" in js
+    assert "rowState('empty', '暂无 Feature Flags', 3)" in js
+    assert "rowState('error', err.message, 3)" in js

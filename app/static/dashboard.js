@@ -60,8 +60,24 @@
     }
   }
 
-  function emptyState(text) {
-    return '<div class="empty-state">' + esc(text) + '</div>';
+  // 空/加载/错误三态共用容器，但用 data-tone 区分语义：
+  // loading 中性、empty 弱化、error 使用 danger 语义色并带 role="alert"。
+  function emptyState(text, tone) {
+    var kind = tone || 'empty';
+    var a11y = kind === 'error' ? ' role="alert"'
+      : kind === 'loading' ? ' aria-busy="true"' : '';
+    return '<div class="empty-state" data-tone="' + kind + '"' + a11y + '>' +
+      esc(text) + '</div>';
+  }
+
+  // 表格三态行：colspan 由调用处按表头列数显式给出（logs 8 / sessions-docs 4 / flags 3），
+  // 错误行带 role="alert"，加载行标记 aria-busy。
+  function rowState(tone, text, cols) {
+    var a11y = tone === 'error' ? ' role="alert"'
+      : tone === 'loading' ? ' aria-busy="true"' : '';
+    return '<tr class="row-state" data-tone="' + tone + '">' +
+      '<td colspan="' + cols + '" class="row-state-cell"' + a11y + '>' +
+      esc(text) + '</td></tr>';
   }
 
   function badge(value, tone) {
@@ -158,7 +174,7 @@
     }).catch(function (err) {
       overviewInterval = Math.min(overviewInterval * 2, 30000);
       var detail = document.getElementById('health-detail');
-      if (detail) detail.innerHTML = emptyState(err.message);
+      if (detail) detail.innerHTML = emptyState(err.message, 'error');
     }).finally(function () {
       overviewBusy = false;
     });
@@ -284,12 +300,12 @@
     var body = document.getElementById('kb-body');
     var count = document.getElementById('kb-count');
     if (!body) return;
-    body.innerHTML = '<tr><td colspan="4" class="row-empty">加载中…</td></tr>';
+    body.innerHTML = rowState('loading', '加载中…', 4);
     fetchJSON('/knowledge/list').then(function (data) {
       var docs = data.documents || [];
       if (count) count.textContent = '共 ' + docs.length + ' 篇';
       if (!docs.length) {
-        body.innerHTML = '<tr><td colspan="4" class="row-empty">暂无文档，先上传一篇</td></tr>';
+        body.innerHTML = rowState('empty', '暂无文档，先上传一篇', 4);
         return;
       }
       body.innerHTML = docs.map(function (doc) {
@@ -308,7 +324,7 @@
         });
       });
     }).catch(function (err) {
-      body.innerHTML = '<tr><td colspan="4" class="row-empty">' + esc(err.message) + '</td></tr>';
+      body.innerHTML = rowState('error', err.message, 4);
     });
   }
 
@@ -336,7 +352,7 @@
   function loadDocDetail(id) {
     var box = document.getElementById('doc-detail-root');
     if (!box) return;
-    box.innerHTML = '<div class="empty-state">加载中…</div>';
+    box.innerHTML = emptyState('加载中…', 'loading');
     fetchJSON('/dashboard/api/knowledge/' + encodeURIComponent(id)).then(function (data) {
       var doc = data.doc || {};
       var chunks = doc.chunks || [];
@@ -370,7 +386,7 @@
         });
       }
     }).catch(function (err) {
-      box.innerHTML = emptyState(err.message);
+      box.innerHTML = emptyState(err.message, 'error');
     });
   }
 
@@ -382,12 +398,12 @@
     var body = document.getElementById('session-body');
     var count = document.getElementById('session-count');
     if (!body) return;
-    body.innerHTML = '<tr><td colspan="4" class="row-empty">加载中…</td></tr>';
+    body.innerHTML = rowState('loading', '加载中…', 4);
     fetchJSON('/dashboard/api/sessions').then(function (data) {
       var sessions = data.sessions || [];
       if (count) count.textContent = '共 ' + sessions.length + ' 个';
       if (!sessions.length) {
-        body.innerHTML = '<tr><td colspan="4" class="row-empty">暂无活跃会话</td></tr>';
+        body.innerHTML = rowState('empty', '暂无活跃会话', 4);
         return;
       }
       body.innerHTML = sessions.map(function (s) {
@@ -411,7 +427,7 @@
         });
       });
     }).catch(function (err) {
-      body.innerHTML = '<tr><td colspan="4" class="row-empty">' + esc(err.message) + '</td></tr>';
+      body.innerHTML = rowState('error', err.message, 4);
     });
   }
 
@@ -452,13 +468,13 @@
     var box = document.getElementById('session-history');
     var count = document.getElementById('session-history-count');
     if (!box) return;
-    box.innerHTML = '<div class="empty-state">加载中…</div>';
+    box.innerHTML = emptyState('加载中…', 'loading');
     fetchJSON('/dashboard/api/sessions/' + encodeURIComponent(sid)).then(function (data) {
       var select = document.getElementById('session-mode-select');
       if (select) select.value = data.mode || 'default';
       if (count) count.textContent = data.history.length + ' 条消息';
       if (!data.history.length) {
-        box.innerHTML = '<div class="empty-state">暂无对话记录</div>';
+        box.innerHTML = emptyState('暂无对话记录', 'empty');
         return;
       }
       box.innerHTML = '<div class="history-list">' + data.history.map(function (h) {
@@ -467,7 +483,7 @@
           '<div class="history-bubble">' + esc(h.content) + '</div></div>';
       }).join('') + '</div>';
     }).catch(function (err) {
-      box.innerHTML = '<div class="empty-state">' + esc(err.message) + '</div>';
+      box.innerHTML = emptyState(err.message, 'error');
     });
   }
 
@@ -582,12 +598,12 @@
     var body = document.getElementById('log-body');
     if (!body) return;
     window.__moaLogsLoading = true;
-    body.innerHTML = '<tr><td colspan="8" class="row-empty">加载中…</td></tr>';
+    body.innerHTML = rowState('loading', '加载中…', 8);
     fetchJSON('/dashboard/api/logs').then(function (data) {
       allLogs = data.logs || [];
       renderLogs();
     }).catch(function (err) {
-      body.innerHTML = '<tr><td colspan="8" class="row-empty">' + esc(err.message) + '</td></tr>';
+      body.innerHTML = rowState('error', err.message, 8);
     }).finally(function () {
       window.__moaLogsLoading = false;
     });
@@ -648,6 +664,8 @@
   }
 
   function initOps() {
+    var flagBody = document.getElementById('ops-flag-body');
+    if (flagBody) flagBody.innerHTML = rowState('loading', '加载中…', 3);
     loadOpsConfig();
     var form = document.getElementById('ops-config-form');
     if (form) form.addEventListener('submit', onOpsSave);
@@ -675,7 +693,9 @@
       });
     }).catch(function (err) {
       var status = document.getElementById('ops-status');
-      if (status) status.innerHTML = emptyState(err.message);
+      if (status) status.innerHTML = emptyState(err.message, 'error');
+      var flagBody = document.getElementById('ops-flag-body');
+      if (flagBody) flagBody.innerHTML = rowState('error', err.message, 3);
     });
   }
 
@@ -749,7 +769,7 @@
     var body = document.getElementById('ops-flag-body');
     if (!body) return;
     if (!flags.length) {
-      body.innerHTML = '<tr><td colspan="3" class="row-empty">暂无 Feature Flags</td></tr>';
+      body.innerHTML = rowState('empty', '暂无 Feature Flags', 3);
       return;
     }
     body.innerHTML = flags.map(function (flag) {

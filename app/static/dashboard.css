@@ -623,10 +623,24 @@ textarea:disabled {
   text-align: right;
   white-space: nowrap;
 }
-.row-empty {
+/* 表格三态：loading 中性 / empty 弱化 / error 使用 danger 语义色。
+   .row-empty 已废弃——三态分别由 .row-state[data-tone] 承担。 */
+.row-state-cell {
   text-align: center;
-  color: var(--color-ink-3);
   padding: 26px 14px !important;
+  color: var(--color-ink-3);
+}
+.row-state[data-tone="loading"] .row-state-cell {
+  color: var(--color-ink-3);
+}
+.row-state[data-tone="empty"] .row-state-cell {
+  color: var(--color-ink-3);
+  opacity: 0.85;
+}
+.row-state[data-tone="error"] .row-state-cell {
+  color: var(--color-danger);
+  background: var(--color-danger-soft);
+  font-weight: 600;
 }
 .session-id,
 .preview-cell {
@@ -714,6 +728,18 @@ textarea:disabled {
   text-align: center;
   color: var(--color-ink-3);
   font-size: 13px;
+}
+.empty-state[data-tone="loading"] {
+  color: var(--color-ink-3);
+}
+.empty-state[data-tone="empty"] {
+  color: var(--color-ink-3);
+  opacity: 0.85;
+}
+.empty-state[data-tone="error"] {
+  color: var(--color-danger);
+  background: var(--color-danger-soft);
+  font-weight: 600;
 }
 
 .toast {
