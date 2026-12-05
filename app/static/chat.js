@@ -141,6 +141,83 @@
     if (list) list.scrollTop = list.scrollHeight;
   }
 
+  // 待审批输出：气泡内联「核准 / 驳回」。审批人闸门与原子认领都在服务端决策
+  // 端点里完成（重复点击 409），这里只负责禁用按钮并把结果落回同一个气泡。
+  function pendingReviewHtml(text) {
+    return '<div class="chat-avatar">m</div>' +
+      '<div class="chat-bubble"><div class="chat-meta">moa-gateway · ' +
+      esc(fmtTime(Date.now())) + '</div>' +
+      renderAssistantHtml(text) +
+      '<div class="chat-approval" role="group" aria-label="待审批输出">' +
+      '<p class="chat-approval-hint">该输出需要人工审批后才会生效。</p>' +
+      '<div class="chat-approval-actions">' +
+      '<button class="btn btn-primary btn-sm chat-approve-btn" type="button">核准</button>' +
+      '<button class="btn btn-ghost btn-sm chat-reject-btn" type="button">驳回</button>' +
+      '</div>' +
+      '<p class="chat-approval-notice" role="alert" hidden></p>' +
+      '</div></div>';
+  }
+
+  function setApprovalBusy(bubble, isBusy) {
+    var buttons = bubble.querySelectorAll('.chat-approval-actions button');
+    for (var i = 0; i < buttons.length; i++) buttons[i].disabled = isBusy;
+  }
+
+  function showApprovalNotice(bubble, message) {
+    var notice = $('.chat-approval-notice', bubble);
+    if (!notice) return;
+    notice.textContent = message;
+    notice.hidden = false;
+  }
+
+  function decideHitl(traceId, action) {
+    return fetch('/dashboard/api/chat/hitl/decide', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: sessionId,
+        trace_id: traceId,
+        action: action,
+        user_id: userId
+      })
+    }).then(function (res) {
+      return res.json().catch(function () {
+        if (!res.ok) return {};
+        throw new Error('响应格式异常');
+      }).then(function (data) {
+        return { res: res, data: data };
+      });
+    });
+  }
+
+  function renderPendingReview(bubble, text, traceId) {
+    var target = bubble && bubble.parentNode ? bubble : addMessage('assistant', text);
+    if (!target) return;
+    target.className = 'chat-row chat-assistant chat-awaiting-review';
+    target.removeAttribute('aria-busy');
+    target.innerHTML = pendingReviewHtml(text);
+    function onDecide(action) {
+      setApprovalBusy(target, true);
+      decideHitl(traceId, action).then(function (result) {
+        if (result.res.ok) {
+          replaceMessage(target, result.data.text || '（已处理）');
+          return;
+        }
+        var message = result.data.message || result.data.error || ('请求失败: ' + result.res.status);
+        showApprovalNotice(target, message);
+        // 409 = 记录已被处理：按钮不能恢复；其余失败允许重试。
+        if (result.res.status !== 409) setApprovalBusy(target, false);
+      }).catch(function (err) {
+        showApprovalNotice(target, '请求失败: ' + err.message);
+        setApprovalBusy(target, false);
+      });
+    }
+    var approveBtn = $('.chat-approve-btn', target);
+    var rejectBtn = $('.chat-reject-btn', target);
+    if (approveBtn) approveBtn.addEventListener('click', function () { onDecide('approve'); });
+    if (rejectBtn) rejectBtn.addEventListener('click', function () { onDecide('reject'); });
+  }
+
   function renderHistory(history) {
     var list = document.getElementById('chat-messages');
     if (!list) return;
@@ -206,6 +283,10 @@
     }).then(function (result) {
       if (!result.res.ok) {
         replaceMessageWithError(pending, result.data.message || result.data.error || ('请求失败: ' + result.res.status));
+        return;
+      }
+      if (result.data.status === 'pending_review') {
+        renderPendingReview(pending, result.data.text || '（待审批）', result.data.trace_id);
         return;
       }
       replaceMessage(pending, result.data.text || '（空回复）');
