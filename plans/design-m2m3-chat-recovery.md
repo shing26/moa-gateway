@@ -105,11 +105,11 @@ uv run python -c "import app.main"
 ### 验证（2026-12-05，本机 Windows 11 / uv Python 3.13）
 - `uv sync --all-extras --dev`：完成。
 - `uv run pytest tests/unit/test_dashboard_static_js.py -q`：`17 passed in 2.86s`。
-- `uv run pytest tests/unit -q`：本机全量运行中；推进到 26% 时本文件 17 条全部 `PASSED`，无 `FAILED`。本机 Windows 全量耗时远高于 CI（同命令 CI 1m53s），最终以 CI 为准。
+- `uv run pytest tests/unit -q`：`2726 passed, 7 skipped in 875.10s (0:14:35)`，exit 0；目标文件 17 条全部 PASSED。
 - `uv run ruff check .`：`All checks passed!`。
 - `uv run python -m ruff check --isolated --select F401,F841,RUF100 tests/unit/test_dashboard_static_js.py app/rendering/dashboard_html.py`：`All checks passed!`。
 - `uv run bandit -r app -q -s B105,B107,B110,B112,B324`：exit 0（仅既有 B608 nosec 提示）。
 - `uv run python -c "import app.main"`：`import ok`。
 - `git status --short`：工作树干净；diff 只含 Allowed paths。
-- CI（PR #198，代码提交 `ef02640`）：`test` success 1m53s、`integration` success 45s、`docker` skipped；`mergeStateStatus=CLEAN`。
+- CI（PR #198；代码提交 `ef02640`、文档提交 `9ccfa98` 均通过）：`test` success（`2727 passed, 6 skipped in 77.82s`）、`integration` success、`docker` skipped；`mergeStateStatus=CLEAN`。
 - 旧实现对照：base `649f036` + 新测试文件 → `5 failed, 12 passed`，即 5 条新测试在旧实现下全红。
