@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import logging
 import time
 
@@ -10,7 +11,6 @@ from pydantic import BaseModel
 from app.config import settings
 from app.deps import adapter, engine, memory, pipeline
 from app.fsm.state_machine import Event as FsmEvent
-from app.middleware.auth import approver_gate_error
 from app.middleware.request_logger import bind_trace, log_request
 from app.models.errors import ErrorCode
 from app.models.events import MoAEvent, new_trace_id
@@ -19,6 +19,14 @@ logger = logging.getLogger("moa.routes.chat")
 router = APIRouter()
 
 _WEB_SESSION_PREFIX = "web:"
+# Web 审批的独立令牌头。与 dashboard Basic 共享口令分离：Basic 只证明"能进面板"，
+# 该令牌才证明"有权批准模型输出"。令牌不得写日志、回显或进审计。
+_HITL_APPROVER_TOKEN_HEADER = "X-HITL-Approver-Token"
+
+
+def _token_eq(supplied: str, expected: str) -> bool:
+    """常量时间比较，避免按字符提前返回带来的时序侧信道。"""
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
 
 def web_session_id(raw: str) -> str:
@@ -43,7 +51,6 @@ class ChatHitlDecideRequest(BaseModel):
     session_id: str = ""
     trace_id: str = ""
     action: str = ""
-    user_id: str = ""
 
 
 @router.post("/dashboard/api/chat")
@@ -114,9 +121,14 @@ async def dashboard_chat_hitl_decide(
     """Web 对话的 HITL 审批出口：核准 / 驳回一条挂起的输出。
 
     与飞书卡片回调（``app/routes/feishu.py:_process_hitl_card``）同一套闭环语义：
-    **先判审批人闸门 → 再原子认领 → 再推进 FSM → 最后按同名字段写审计**。
-    顺序不可调换：无权限的点击不能消耗挂起记录（否则别人再也批不了）；
+    **先判审批令牌闸 → 再原子认领 → 再推进 FSM → 最后按同名字段写审计**。
+    顺序不可调换：没有令牌的点击不能消耗挂起记录（否则别人再也批不了）；
     重复/并发点击靠 ``pop_hitl`` 的原子认领拿不到 payload，第二个调用者 409。
+
+    身份：dashboard 的 Basic 共享口令只证明"能进面板"，无法证明"谁在批准"。
+    因此审批人身份由请求头 ``X-HITL-Approver-Token`` 的独立令牌证明，审计里的
+    ``hitl_operator`` 取配置的 ``HITL_WEB_APPROVER_LABEL``。**不接受请求体里的
+    user_id 作为身份**，``GATEWAY_ALLOW_INSECURE`` 也不绕过令牌闸。
     """
     action = body.action.strip()
     if action not in ("approve", "reject"):
@@ -131,24 +143,30 @@ async def dashboard_chat_hitl_decide(
             status_code=400,
         )
     trace_id = body.trace_id.strip()
-    operator_id = body.user_id.strip()
     hitl_id = trace_id or sid
     # 决策审计与触发审批的请求共享同一 trace，人工决定因此可按 trace 回流评测。
     bind_trace(hitl_id)
     started = time.time()
 
-    # 审批人闸门必须在认领之前：白名单为空时 fail-closed（除非显式 insecure）。
-    gate_error = approver_gate_error(
-        operator_id,
-        settings.hitl_approver_ids,
-        raw_insecure=settings.gateway_allow_insecure,
-    )
-    if gate_error is not None:
-        logger.warning("web hitl rejected: %s (hitl_id=%s)", gate_error, hitl_id)
+    # 独立审批令牌闸。fail-closed：未配置令牌一律不可审批；令牌缺失/不匹配一律
+    # 拒绝。两者都必须在 pop_hitl 之前——无权限的点击不能消耗待审批记录。
+    expected_token = settings.hitl_web_approver_token
+    if not expected_token:
+        logger.warning("web hitl approver token not configured (hitl_id=%s)", hitl_id)
         return JSONResponse(
-            {"error": ErrorCode.UNAUTHORIZED.value, "message": "没有审批该请求的权限"},
+            {"error": "web_hitl_not_configured", "message": "Web 审批未配置"},
+            status_code=503,
+        )
+    supplied_token = request.headers.get(_HITL_APPROVER_TOKEN_HEADER, "")
+    if not supplied_token or not _token_eq(supplied_token, expected_token):
+        # 不记录令牌本身：它可能是用户错输的真实令牌。
+        logger.warning("web hitl approver token missing or invalid (hitl_id=%s)", hitl_id)
+        return JSONResponse(
+            {"error": ErrorCode.UNAUTHORIZED.value, "message": "审批令牌无效"},
             status_code=403,
         )
+    # 审批人身份来自配置，不来自请求体。
+    operator_id = settings.hitl_web_approver_label
 
     # 原子认领（取走即删除）：不存在 / 已失效 / 已被并发的另一次点击认领同一处理。
     hitl = engine.session_store.pop_hitl(hitl_id)
