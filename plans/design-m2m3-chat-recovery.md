@@ -57,3 +57,50 @@ uv run python -c "import app.main"
 ## 额外输出（Verifier 会用）
 - oklch→sRGB 的对比度换算表（sev_badge 四档文字/背景）。
 - 历史失败、发送占位、失败替换三个状态在代码里的具体行与类名清单。
+
+---
+
+## 实施记录
+
+### 改动面
+- `app/static/chat.js`
+  - 抽出 `bubbleHtml`；新增 `addPendingMessage`：`.chat-row.chat-assistant.chat-pending`，`aria-busy="true"`，`role="status"`，文案「正在处理…」。
+  - 新增 `replaceMessage` / `replaceMessageWithError`，成功与失败都复用占位节点，不追加第二条 assistant 气泡。
+  - 新增 `renderHistoryError`：`.empty-state[data-tone="error"]` + `role="alert"` + 「重试」按钮（`id="chat-history-retry"`）；`loadHistory` 对非 2xx 也进入错误态，不再静默。
+  - 2xx 但响应非 JSON 时抛「响应格式异常」并替换占位气泡；非 2xx 保留服务端 `message/error` 文案。
+- `app/rendering/dashboard_html.py`
+  - `sev_badge` 输出 `class="sev-badge sev-badge--high|medium|low|unknown"`，删除全部 `style=`。
+- `app/static/dashboard.css`
+  - `.sev-badge` 四档：语义软底色 + `--color-ink`（unknown 用 `--color-ink-2`）。
+  - 新增 `.toast[data-tone="warn"]`。
+  - chat 块 3 个未定义 token 改为 `--color-line` / `--color-ink-2` / `--color-surface-2`，并移除与真值不一致的 fallback。
+  - 新增 `.chat-pending` / `.chat-pending-text` / `.chat-bubble-error` / `.chat-error` / `.chat-retry-btn`。
+- `tests/unit/test_dashboard_static_js.py`：只追加 5 条测试，既有断言未改。
+
+### AC 映射
+- AC1：`renderHistoryError`（chat.js:157）+ `loadHistory` catch（chat.js:179）。
+- AC2：`addPendingMessage`（chat.js:87）、`replaceMessage`（chat.js:103）、发送处（chat.js:194/211）。
+- AC3：`errorBubbleHtml`（chat.js:115）、`replaceMessageWithError`（chat.js:132）、非 JSON 分支（chat.js:200-202）、错误替换（chat.js:208/213）。
+- AC4：`sev_badge`（dashboard_html.py:181）+ `.sev-badge*`（dashboard.css）。
+- AC5：`.toast[data-tone="warn"]`（dashboard.css）。
+- AC6：chat 块 token 引用已换真名，`grep` 无 `--color-border/--color-muted/--color-surface-muted`。
+- AC7：新增 5 条断言（见测试文件末尾）。
+- AC8：只改 chat 块与徽标/toast；发送成功路径与按钮 busy 文案未变。
+
+### AC4 对比度实算（oklch → sRGB → WCAG 相对亮度）
+| 档位 | 文字 → sRGB | 背景 → sRGB | 对比度 |
+| --- | --- | --- | --- |
+| high | `--color-ink` oklch(24% 0.022 260) → `#19202a` | `--color-danger-soft` oklch(94.5% 0.05 25) → `#ffe1dc` | 13.34:1 |
+| medium | `--color-ink` → `#19202a` | `--color-warn-soft` oklch(95.5% 0.04 85) → `#fdefd2` | 14.43:1 |
+| low | `--color-ink` → `#19202a` | `--color-success-soft` oklch(94.5% 0.035 155) → `#dbf4e3` | 14.18:1 |
+| unknown | `--color-ink-2` oklch(42% 0.018 258) → `#474e57` | `--color-surface-3` oklch(93.2% 0.008 220) → `#e3eaec` | 6.94:1 |
+
+换算：OKLCH → OKLab → 线性 sRGB（标准矩阵）→ gamma 编码 → WCAG 相对亮度；四档均 ≥4.5:1。
+
+### 三个状态的位置与类名
+- 历史失败：`chat.js:157` `renderHistoryError`，类名 `.empty-state` + `data-tone="error"`，`role="alert"`，按钮 `#chat-history-retry`。
+- 发送占位：`chat.js:87` `addPendingMessage`，类名 `.chat-row.chat-assistant.chat-pending`，`aria-busy="true"`，`.chat-pending-text` + `role="status"`。
+- 失败替换：`chat.js:132` `replaceMessageWithError`，复用同一节点，类名 `.chat-bubble-error`，`.chat-error` + `role="alert"`。
+
+### 验证
+（见下方命令与结果）

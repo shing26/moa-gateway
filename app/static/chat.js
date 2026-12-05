@@ -62,21 +62,83 @@
       '<pre class="chat-text">' + esc(process) + '</pre></details>';
   }
 
+  function bubbleHtml(role, text, time) {
+    var isUser = role === 'user';
+    return '<div class="chat-avatar">' + (isUser ? '我' : 'm') + '</div>' +
+      '<div class="chat-bubble"><div class="chat-meta">' +
+      (isUser ? '我' : 'moa-gateway') + ' · ' + esc(time || fmtTime(Date.now())) +
+      '</div>' + (isUser ? '<pre class="chat-text">' + esc(text) + '</pre>' : renderAssistantHtml(text)) +
+      '</div>';
+  }
+
   function addMessage(role, text, time) {
     var list = document.getElementById('chat-messages');
     if (!list) return;
     var isUser = role === 'user';
     var bubble = document.createElement('div');
     bubble.className = 'chat-row chat-' + (isUser ? 'user' : 'assistant');
-    bubble.innerHTML =
-      '<div class="chat-avatar">' + (isUser ? '我' : 'm') + '</div>' +
-      '<div class="chat-bubble"><div class="chat-meta">' +
-      (isUser ? '我' : 'moa-gateway') + ' · ' + esc(time || fmtTime(Date.now())) +
-      '</div>' + (isUser ? '<pre class="chat-text">' + esc(text) + '</pre>' : renderAssistantHtml(text)) +
-      '</div>';
+    bubble.innerHTML = bubbleHtml(role, text, time);
     list.appendChild(bubble);
     list.scrollTop = list.scrollHeight;
     return bubble;
+  }
+
+  // 发送后先占位，成功/失败都复用同一个气泡，避免消息流出现重复 assistant 气泡。
+  function addPendingMessage() {
+    var list = document.getElementById('chat-messages');
+    if (!list) return null;
+    var bubble = document.createElement('div');
+    bubble.className = 'chat-row chat-assistant chat-pending';
+    bubble.setAttribute('aria-busy', 'true');
+    bubble.innerHTML =
+      '<div class="chat-avatar">m</div>' +
+      '<div class="chat-bubble"><div class="chat-meta">moa-gateway · ' +
+      esc(fmtTime(Date.now())) + '</div>' +
+      '<div class="chat-pending-text" role="status">正在处理…</div></div>';
+    list.appendChild(bubble);
+    list.scrollTop = list.scrollHeight;
+    return bubble;
+  }
+
+  function replaceMessage(bubble, text) {
+    if (!bubble || !bubble.parentNode) {
+      addMessage('assistant', text);
+      return;
+    }
+    bubble.className = 'chat-row chat-assistant';
+    bubble.removeAttribute('aria-busy');
+    bubble.innerHTML = bubbleHtml('assistant', text);
+    var list = document.getElementById('chat-messages');
+    if (list) list.scrollTop = list.scrollHeight;
+  }
+
+  function errorBubbleHtml(text) {
+    return '<div class="chat-avatar">m</div>' +
+      '<div class="chat-bubble chat-bubble-error"><div class="chat-meta">moa-gateway · ' +
+      esc(fmtTime(Date.now())) + '</div>' +
+      '<div class="chat-error" role="alert">' + esc(text) + '</div></div>';
+  }
+
+  function addErrorMessage(text) {
+    var list = document.getElementById('chat-messages');
+    if (!list) return;
+    var bubble = document.createElement('div');
+    bubble.className = 'chat-row chat-assistant';
+    bubble.innerHTML = errorBubbleHtml(text);
+    list.appendChild(bubble);
+    list.scrollTop = list.scrollHeight;
+  }
+
+  function replaceMessageWithError(bubble, text) {
+    if (!bubble || !bubble.parentNode) {
+      addErrorMessage(text);
+      return;
+    }
+    bubble.className = 'chat-row chat-assistant';
+    bubble.removeAttribute('aria-busy');
+    bubble.innerHTML = errorBubbleHtml(text);
+    var list = document.getElementById('chat-messages');
+    if (list) list.scrollTop = list.scrollHeight;
   }
 
   function renderHistory(history) {
@@ -92,14 +154,29 @@
     });
   }
 
+  function renderHistoryError() {
+    var list = document.getElementById('chat-messages');
+    if (!list) return;
+    list.innerHTML =
+      '<div class="empty-state" data-tone="error" role="alert">' +
+      '历史记录加载失败，请检查网络后重试。' +
+      '<button class="btn btn-ghost btn-sm chat-retry-btn" id="chat-history-retry" type="button">重试</button>' +
+      '</div>';
+    var retry = document.getElementById('chat-history-retry');
+    if (retry) retry.addEventListener('click', loadHistory);
+  }
+
   function loadHistory() {
       fetch('/dashboard/api/chat/history', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session_id: sessionId })
-    }).then(function (res) { return res.json(); })
+    }).then(function (res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    })
       .then(function (data) { renderHistory(data.history || []); })
-      .catch(function () { /* 历史加载失败静默 */ });
+      .catch(function () { renderHistoryError(); });
   }
 
   function sendMessage() {
@@ -114,22 +191,26 @@
       sendBtn.disabled = true;
       sendBtn.textContent = '处理中…';
     }
+    var pending = addPendingMessage();
       fetch('/dashboard/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session_id: sessionId, text: text, user_id: userId })
     }).then(function (res) {
-      return res.json().catch(function () { return {}; }).then(function (data) {
+      return res.json().catch(function () {
+        if (!res.ok) return {};
+        throw new Error('响应格式异常');
+      }).then(function (data) {
         return { res: res, data: data };
       });
     }).then(function (result) {
       if (!result.res.ok) {
-        addMessage('assistant', result.data.message || result.data.error || ('请求失败: ' + result.res.status));
+        replaceMessageWithError(pending, result.data.message || result.data.error || ('请求失败: ' + result.res.status));
         return;
       }
-      addMessage('assistant', result.data.text || '（空回复）');
+      replaceMessage(pending, result.data.text || '（空回复）');
     }).catch(function (err) {
-      addMessage('assistant', '请求失败: ' + err.message);
+      replaceMessageWithError(pending, '请求失败: ' + err.message);
     }).finally(function () {
       busy = false;
       if (sendBtn) {

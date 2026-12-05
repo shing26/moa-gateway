@@ -179,9 +179,9 @@ def fmt_ms(ms: float) -> str:
 
 
 def sev_badge(severity: str) -> str:
-    color = {"high": "#e5484d", "medium": "#f5a524", "low": "#2f9e44"}.get(severity, "#6b7280")
-    return (f'<span style="display:inline-block;padding:1px 10px;border-radius:10px;'
-            f'font-size:12px;color:#fff;background:{color};">{esc(severity or "unknown")}</span>')
+    tone = severity if severity in ("high", "medium", "low") else "unknown"
+    return (f'<span class="sev-badge sev-badge--{tone}">'
+            f'{esc(severity or "unknown")}</span>')
 
 
 def bar_row(label: str, count: int, total: int, color: str) -> str:
