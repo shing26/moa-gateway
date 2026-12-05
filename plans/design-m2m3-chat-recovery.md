@@ -113,3 +113,5 @@ uv run python -c "import app.main"
 - `git status --short`：工作树干净；diff 只含 Allowed paths。
 - CI（PR #198；代码提交 `ef02640`、文档提交 `9ccfa98` 均通过）：`test` success（`2727 passed, 6 skipped in 77.82s`）、`integration` success、`docker` skipped；`mergeStateStatus=CLEAN`。
 - 旧实现对照：base `649f036` + 新测试文件 → `5 failed, 12 passed`，即 5 条新测试在旧实现下全红。
+
+PR：https://github.com/shing26/moa-gateway/pull/198
