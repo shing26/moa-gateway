@@ -1342,6 +1342,12 @@ textarea:disabled {
   display: flex;
   gap: 8px;
 }
+.chat-approval-token {
+  display: block;
+  width: 100%;
+  margin: 0 0 8px;
+  box-sizing: border-box;
+}
 .chat-approval-notice {
   margin: 8px 0 0;
   font-size: 12px;

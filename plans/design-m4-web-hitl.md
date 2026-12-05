@@ -118,3 +118,98 @@ All checks passed!
 - `tests/unit/test_web_chat_hitl.py`（新增）
 - `plans/design-m4-web-hitl.md`（本文件，新增）
 
+---
+
+# 契约修订 v1.1 — 审批身份改为独立审批令牌（owner 2026-12-06 裁决）
+
+## 背景
+v1.0 的 Web 审批把请求体 `user_id` 当审批身份。dashboard 只有 Basic 共享口令，任何持口令者都能自报白名单 open_id 通过 `approver_gate_error`，审计把人记成白名单里的某人——身份可伪造。owner 选择「加独立审批令牌」。
+
+## 设计（冻结，勿另定）
+- 新配置（`app/config.py`）：
+  - `hitl_web_approver_token: str = ""`，来自环境变量 `HITL_WEB_APPROVER_TOKEN`；
+  - `hitl_web_approver_label: str = "web-approver"`，来自 `HITL_WEB_APPROVER_LABEL`，仅用于审计里的审批人标识。
+- 决策端点 `POST /dashboard/api/chat/hitl/decide`：
+  - 请求体改为 `{session_id, trace_id, action: "approve"|"reject"}`，**不再接受 user_id 作为身份**；
+  - 审批令牌放请求头 `X-HITL-Approver-Token`；
+  - 顺序：**令牌闸** → `pop_hitl` 原子认领（取不到 409「已失效或已被处理」）→ `engine.decide_hitl(...)` → 审计（字段与飞书一致：`guard_action`、`hitl_kind`、`hitl_operator = settings.hitl_web_approver_label`、`hitl_duration_ms` 为挂起→决定真实时延）→ 返回 `{status, text, trace_id}`。
+- 令牌闸规则（fail-closed）：
+  - `hitl_web_approver_token` 为空 → 503「Web 审批未配置」，**不 pop**；
+  - 请求头缺失或不匹配 → 403，**不 pop**；比较必须用 `hmac.compare_digest`；
+  - `GATEWAY_ALLOW_INSECURE` **不得**绕过令牌闸；
+  - 令牌不得写日志、不得回显、不得进审计原文。
+- 前端卡：`pending_review` 气泡下的核准/驳回卡增加一个令牌输入（type=password、autocomplete=off、不持久化到 localStorage/sessionStorage）；提交时带该请求头；成功即清空输入；403 显示「审批令牌无效」、503「Web 审批未配置」、409「已失效或已被处理」，403/5xx 恢复按钮、409 不恢复。
+
+## Acceptance criteria（v1.1 覆盖 AC1/AC5，其余沿用）
+- **AC1' 端点与顺序**：令牌闸先于任何 pop；无配置 503、错令牌 403 均不消费待审批记录；正确令牌才认领、决策、按同字段审计。
+- **AC2 幂等**：连点/并发第二次 409，只产生一条决策审计。
+- **AC3 过期**：`hitl_expired` 审计与人话响应，与飞书路径一致。
+- **AC4' 前端卡**：如上「前端卡」；令牌仅随请求头发送。
+- **AC5' 测试**（`tests/unit/test_web_chat_hitl.py`）：
+  1. 令牌未配置 → 503 且 `pop_hitl` 未被调用（记录仍在）；
+  2. 令牌缺失/错误 → 403 且 `pop_hitl` 未被调用；
+  3. 正确令牌 approve → `decide_hitl` 被调用、返回恢复文本、审计字段齐全且 `hitl_operator` = 配置的 label；
+  4. 连点两次 → 第二次 409，审计只有一条；
+  5. 过期记录 → `hitl_expired` 语义与飞书一致；
+  6. reject 路径同样走通并正确审计。
+  另断言：`GATEWAY_ALLOW_INSECURE=1` 也不能绕过令牌闸；错误路径不把令牌写进日志/响应。
+- **AC6 门禁**：`uv run pytest tests/unit -q`；`uv run ruff check app tests`；`uv run ruff check .`。
+- **AC7 范围**：diff 只允许上述路径；不改飞书路径/测试、`pipeline.py`/`engine.py`/`feishu_cards.py`、审计字段语义。
+
+## 实施记录 v1.1
+
+### 配置（`app/config.py`）
+只新增两项与读取：
+- `hitl_web_approver_token` ← `HITL_WEB_APPROVER_TOKEN`（空 = fail-closed）
+- `hitl_web_approver_label` ← `HITL_WEB_APPROVER_LABEL`（默认 `web-approver`，仅审计标识）
+
+仓库没有 `.env.example`（只有不在 allowed paths 的 `.env.template`），故未改动任何 env 模板。
+
+### 端点（`app/routes/chat.py`）
+- 请求模型删去 `user_id`；身份只来自请求头 `X-HITL-Approver-Token`。
+- 顺序：校验 action/session（400，不消费）→ **令牌闸**（未配置 503 / 缺失或错误 403，均不 pop；`hmac.compare_digest`）→ `pop_hitl`（409）→ `decide_hitl` → 审计。
+- 令牌闸不读取 `GATEWAY_ALLOW_INSECURE`，不存在任何旁路；`approver_gate_error` 不再参与 Web 决策。
+- 审计 `hitl_operator = settings.hitl_web_approver_label`；其余字段（`guard_action` / `hitl_kind` / `hitl_decision` / `hitl_duration_ms`）语义不变。
+- 令牌只出现在比较逻辑里：不写日志、不进响应、不进审计（测试逐项断言）。
+
+### 前端（`app/static/chat.js`、`app/static/dashboard.css`）
+- 审批卡新增 `type="password" autocomplete="off"` 的令牌输入，仅随请求头发送，不写入任何 storage。
+- 403 →「审批令牌无效」、503 →「Web 审批未配置」、409 →「已失效或已被处理」；403/5xx/网络失败恢复控件，409 保持禁用；成功清空输入并替换气泡。
+- CSS 仅新增 `.chat-approval-token` 一条布局样式。
+
+### 红绿证据
+红（旧实现 `beb6194`，临时 detached worktree，拷入 v1.1 测试）：
+```
+$ pytest tests/unit/test_web_chat_hitl.py -q
+7 failed in 5.57s
+E  AttributeError: <app.config.Settings object ...> has no attribute 'hitl_web_approver_token'
+```
+（v1.0 既没有令牌配置，端点也没有令牌闸，7 条 v1.1 用例全部无法成立。）
+
+绿（本 worktree）：
+```
+$ uv run pytest tests/unit/test_web_chat_hitl.py -q
+7 passed in 4.52s
+```
+
+### 门禁
+```
+$ uv run pytest tests/unit -q
+2733 passed, 7 skipped in 992.98s (0:16:32)
+
+$ uv run ruff check app tests
+All checks passed!
+
+$ uv run ruff check .
+All checks passed!
+```
+
+### Diff 清单（v1.1 增量，叠在 PR #199 上）
+- `app/config.py`
+- `app/routes/chat.py`
+- `app/static/chat.js`
+- `app/static/dashboard.css`
+- `tests/unit/test_web_chat_hitl.py`
+- `plans/design-m4-web-hitl.md`
+
+

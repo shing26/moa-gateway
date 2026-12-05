@@ -116,6 +116,15 @@ class Settings:
             for item in os.getenv("HITL_APPROVER_IDS", "").split(",")
             if item.strip()
         )
+        # Web 对话 HITL 的**独立审批令牌**（2026-12-06）。dashboard 只有 Basic 共享
+        # 口令，无法证明"是谁在点批准"；此前 Web 端点又把请求体里的 user_id 当身份，
+        # 任何持口令者都能自报白名单 open_id 通过闸门。令牌只放请求头
+        # X-HITL-Approver-Token，且**不接受 insecure 旁路**：空值即 fail-closed。
+        # label 仅用于审计里的审批人标识，不作任何鉴权判断。
+        self.hitl_web_approver_token: str = os.getenv("HITL_WEB_APPROVER_TOKEN", "")
+        self.hitl_web_approver_label: str = os.getenv(
+            "HITL_WEB_APPROVER_LABEL", "web-approver"
+        )
         self.feishu_verification_token: str = os.getenv("FEISHU_VERIFICATION_TOKEN", "")
         # ⚠️ 未实现且**已删除字段**：加密模式（X-Lark-Signature 的 HMAC / 时间戳防重放，
         # 以及加密体的 AES 解密）没有接线，且无法对着真实加密回调验证，所以决定不做
