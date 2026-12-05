@@ -99,3 +99,62 @@ def test_table_state_colspans_match_headers() -> None:
     assert "rowState('error', err.message, 4)" in js
     assert "rowState('empty', '暂无 Feature Flags', 3)" in js
     assert "rowState('error', err.message, 3)" in js
+
+
+def _chat_js() -> str:
+    with TestClient(app) as client:
+        return client.get("/dashboard/static/chat.js").text
+
+
+def test_chat_history_failure_is_visible_and_retryable() -> None:
+    """AC1：历史加载失败渲染可重试错误态，不再静默。"""
+    js = _chat_js()
+    assert 'data-tone="error"' in js
+    assert 'role="alert"' in js
+    assert "历史记录加载失败" in js
+    assert "重试" in js
+    assert "chat-history-retry" in js
+    # 旧实现的静默分支必须消失，否则本断言在旧实现下失败
+    assert "历史加载失败静默" not in js
+
+
+def test_chat_send_inserts_pending_bubble() -> None:
+    """AC2：发送后立即插入 assistant 占位气泡，成功/失败替换同一个气泡。"""
+    js = _chat_js()
+    assert "chat-pending" in js
+    assert "正在处理…" in js
+    assert "aria-busy" in js
+    assert "replaceMessage(pending" in js
+    assert "replaceMessageWithError(pending" in js
+
+
+def test_chat_error_paths_replace_pending_bubble() -> None:
+    """AC3：非 JSON 响应也走可读错误，且错误节点带 role="alert"。"""
+    js = _chat_js()
+    assert "响应格式异常" in js
+    assert 'class="chat-error" role="alert"' in js
+
+
+def test_sev_badge_has_no_inline_style() -> None:
+    """AC4：严重度徽标改用类名 + token，不再输出行内色。"""
+    from app.rendering.dashboard_html import sev_badge
+
+    for tone in ("high", "medium", "low", "unknown"):
+        html = sev_badge(tone)
+        assert f'class="sev-badge sev-badge--{tone}"' in html
+        assert "style=" not in html
+    assert "sev-badge--unknown" in sev_badge("unexpected")
+
+
+def test_warn_toast_and_real_tokens_in_css() -> None:
+    """AC5/AC6：warn toast 有样式，chat 块只引用已定义 token。"""
+    css = _dashboard_css()
+    assert '.toast[data-tone="warn"]' in css
+    assert "var(--color-warn)" in css
+    assert "var(--color-line)" in css
+    assert "var(--color-ink-2)" in css
+    assert "var(--color-surface-2)" in css
+    assert ".sev-badge--high" in css
+    assert "var(--color-border" not in css
+    assert "var(--color-muted" not in css
+    assert "var(--color-surface-muted" not in css
