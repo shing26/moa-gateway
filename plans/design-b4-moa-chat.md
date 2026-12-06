@@ -59,5 +59,17 @@
 - 120 秒覆盖常见长回合，同时把「fetch 不 settle 导致 busy 永久锁死」的上限压到 2 分钟；
 - abort 只停止前端等待，服务端可能仍在执行，因此停止/超时不自动重发，也不提供重试按钮，避免重复触发服务端工作。
 
-### 验证
-（见交付回报：完整命令与结果）
+### 验证（2026-12-06，本机 Windows 11 / uv Python 3.13）
+- `uv sync --all-extras --dev`：完成（worktree 首次需装 extras，否则 langgraph 相关测试收集失败）。
+- `uv run pytest tests/unit/test_web_chat_recovery.py tests/unit/test_dashboard_static_js.py -q`：`23 passed`（新增 6 条 + 既有 17 条）。
+- `uv run pytest tests/unit -q`：本机 Windows 全量 2759 条极慢（约 4 秒/条），运行约 20 分钟到 10% 后停止；同一命令由 CI `test` job 全量执行并通过（2m18s），以 CI 为准（与 M2+M3 时的本机表现一致）。
+- `uv run ruff check app tests`：`All checks passed!`。
+- `uv run ruff check .`：`All checks passed!`。
+- `uv run python -m ruff check --isolated --select F401,F841,RUF100 tests/unit/test_web_chat_recovery.py`：`All checks passed!`（仓库 ruff 忽略 F401，单独查死代码）。
+- `git status --short`：干净；diff 仅 Allowed paths（`app/static/chat.js`、`tests/unit/test_web_chat_recovery.py`、本文件）。
+
+### CI
+- PR #202（https://github.com/shing26/moa-gateway/pull/202），代码提交 `cce1233`。
+- `test` success 2m18s；`integration` success 47s；`docker` skipped；`mergeStateStatus=CLEAN`。
+- 未合并、未关闭。
+
