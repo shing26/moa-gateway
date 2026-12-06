@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 from app.rendering.dashboard_html import esc
 
@@ -40,6 +41,12 @@ def _gate_cell(gate: dict[str, Any]) -> str:
     return _pill(str(gate.get("label") or ""), tone) + _source(str(gate.get("source") or ""))
 
 
+def _run_detail_link(run_id: Any) -> str:
+    """Run ID 链接到只读详情页；href 先做 URL 编码再做 HTML 转义。"""
+    href = "/dashboard/product/runs/" + quote(str(run_id), safe="")
+    return f'<a class="text-link" href="{esc(href)}">{esc(run_id)}</a>'
+
+
 def _pr_link(url: str, label: str) -> str:
     if url.startswith("https://") or url.startswith("http://"):
         return f'<a class="text-link" href="{esc(url)}" rel="noreferrer noopener">{esc(label)}</a>'
@@ -65,7 +72,7 @@ def approvals_page(data: dict[str, Any]) -> str:
     if items:
         rows = "\n".join(
             "<tr>"
-            f'<td data-label="Run ID" class="mono mono-wrap">{esc(item["run_id"])}</td>'
+            f'<td data-label="Run ID" class="mono mono-wrap">{_run_detail_link(item["run_id"])}</td>'
             f'<td data-label="Repo" class="mono">{esc(item["repo"])}</td>'
             f'<td data-label="状态">{_pill(item["state_label"], "info")}</td>'
             f'<td data-label="Bundle hash" class="mono mono-wrap">{esc(item["bundle_hash"])}</td>'
