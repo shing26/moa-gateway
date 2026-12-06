@@ -531,12 +531,12 @@
     event.preventDefault();
     var btn = document.getElementById('wh-send-btn');
     var text = document.getElementById('wh-text').value.trim();
-    var body = JSON.stringify({
+    var payload = {
       session_id: document.getElementById('wh-session').value.trim() || 'dash-test',
       user_id: document.getElementById('wh-user').value.trim() || 'admin',
       text: text,
       message_id: 'dash-' + Date.now()
-    });
+    };
     var box = document.getElementById('wh-result');
     box.hidden = false;
     document.getElementById('wh-status').textContent = '发送中…';
@@ -552,10 +552,13 @@
         document.getElementById('wh-body').textContent = '服务端响应超时，请检查模型配置或稍后重试';
       }, 25000);
     }
-    fetch('/webhook/feishu', {
+    // 经服务端代理转发，浏览器不再直连 /webhook：webhook token 只保存在服务端，
+    // 测试台在常规鉴权配置（DASHBOARD_PASSWORD 已设置、GATEWAY_ALLOW_INSECURE=0）
+    // 下也能拿到真实的上游 status/body，而不是必然 401。
+    fetch('/dashboard/api/test/webhook', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: body,
+      body: JSON.stringify({ channel: 'feishu', payload: payload }),
       signal: controller ? controller.signal : undefined
     }).then(function (res) {
       return res.text().then(function (raw) {

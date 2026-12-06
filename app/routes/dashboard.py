@@ -9,11 +9,15 @@ HTML 模板在 ``app/rendering/dashboard_html.py``，请求模型在
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 from typing import Any
 
-from fastapi import APIRouter, File, Form, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse
+import httpx
+from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from pydantic import BaseModel, Field
 
 from app.agents.provider import LLMClient, LLMConfig
 from app.command_mode import MODES
@@ -61,6 +65,90 @@ __all__ = [
 ]
 
 router = APIRouter()
+
+logger = logging.getLogger("moa.routes.dashboard")
+
+# 测试台只允许把请求转发到 `/webhook/{channel}` 这一条路径。channel 走字符白名单，
+# 挡掉 `/`、`.`、`%` 等可以改写目标的字符：既避免 `..` 路径穿越，也保证这个端点
+# 不会被当成任意路径的开放代理（“不得形成无限转发”，见验收契约 AC2）。
+_CHANNEL_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_WEBHOOK_PROXY_TIMEOUT_S = 25.0
+_INTERNAL_BASE_URL = "http://moa-internal"
+
+
+class WebhookTestRequest(BaseModel):
+    """测试台转发请求体：目标渠道 + 原样转发给 webhook 的 payload。"""
+
+    channel: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+async def _forward_webhook(app: Any, channel: str, payload: dict[str, Any]) -> httpx.Response:
+    """在进程内走完整 ASGI 栈转发到 `/webhook/{channel}`。
+
+    复用真实 webhook 路由（鉴权中间件、限流、渠道处理都是上游那一份），不另写
+    一套语义。``raise_app_exceptions=False``：上游 500 也是**结果**，交给测试台
+    展示，而不是把本端点的请求打崩。
+
+    ``X-Gateway-Token`` 只在服务端拼接，绝不回显到响应、日志或前端资源。
+    """
+    headers = {"Content-Type": "application/json"}
+    if settings.webhook_auth_token:
+        headers["X-Gateway-Token"] = settings.webhook_auth_token
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url=_INTERNAL_BASE_URL,
+        timeout=_WEBHOOK_PROXY_TIMEOUT_S,
+    ) as client:
+        return await client.post(f"/webhook/{channel}", json=payload, headers=headers)
+
+
+@router.post("/dashboard/api/test/webhook")
+async def dashboard_test_webhook(body: WebhookTestRequest, request: Request) -> Response:
+    """内置测试台的服务端转发口。
+
+    浏览器直连 `/webhook/{channel}` 在常规配置下必然 401：中间件要求
+    `X-Gateway-Token`，而该令牌不能下发到浏览器 JS。测试台因此改调本端点，由
+    服务端注入令牌后转发；上游的 status/body（包括 401/429/500）原样透传，
+    测试台看到的就是真实结果。常规配置（DASHBOARD_PASSWORD 已设置、
+    GATEWAY_ALLOW_INSECURE=0）即可用，不依赖 insecure 逃生口。
+    """
+    channel = body.channel.strip()
+    if not _CHANNEL_RE.fullmatch(channel):
+        return JSONResponse(
+            {
+                "error": "invalid_channel",
+                "detail": "channel 只允许字母、数字、下划线与连字符（1-64 位）",
+            },
+            status_code=400,
+        )
+    try:
+        upstream = await _forward_webhook(request.app, channel, body.payload)
+    except httpx.TimeoutException:
+        logger.warning("dashboard test webhook timed out channel=%s", channel)
+        return JSONResponse({"error": "upstream_timeout"}, status_code=504)
+    except httpx.HTTPError as exc:
+        # 只记异常类型，不记请求头/请求体：令牌与用户数据都不进日志。
+        logger.warning(
+            "dashboard test webhook forward failed channel=%s error=%s",
+            channel,
+            type(exc).__name__,
+        )
+        return JSONResponse(
+            {"error": "forward_failed", "detail": type(exc).__name__},
+            status_code=502,
+        )
+    logger.info(
+        "dashboard test webhook forwarded channel=%s status=%s",
+        channel,
+        upstream.status_code,
+    )
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type", "application/json"),
+    )
 
 
 @router.post("/dashboard/upload")
