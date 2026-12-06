@@ -29,6 +29,13 @@
   var userId = localStorage.getItem(USER_KEY) || 'web-user';
 
   var busy = false;
+  // 120 秒：web 对话可能跑多步 Agent（模型 + 工具），dashboard 测试台用的 25 秒
+  // 会误伤正常长回合；120 秒覆盖常见长任务，同时把「busy 卡死」的等待上限限制在
+  // 两分钟。abort 只停止前端等待，服务端可能仍在执行。
+  var CHAT_TIMEOUT_MS = 120000;
+  var activeController = null;
+  var activeTimer = null;
+  var stopReason = '';
 
   function sessionBadge() {
     var el = document.getElementById('chat-sid');
@@ -94,7 +101,16 @@
       '<div class="chat-avatar">m</div>' +
       '<div class="chat-bubble"><div class="chat-meta">moa-gateway · ' +
       esc(fmtTime(Date.now())) + '</div>' +
-      '<div class="chat-pending-text" role="status">正在处理…</div></div>';
+      '<div class="chat-pending-text" role="status">正在处理…</div>' +
+      '<button class="btn btn-ghost btn-sm chat-stop-btn" type="button">停止等待</button></div>';
+    var stopBtn = bubble.querySelector('.chat-stop-btn');
+    if (stopBtn) {
+      stopBtn.addEventListener('click', function () {
+        if (stopBtn.disabled) return;
+        stopBtn.disabled = true;
+        requestStop();
+      });
+    }
     list.appendChild(bubble);
     list.scrollTop = list.scrollHeight;
     return bubble;
@@ -112,33 +128,74 @@
     if (list) list.scrollTop = list.scrollHeight;
   }
 
-  function errorBubbleHtml(text) {
+  // 失败气泡可选带「重试」：源文本随气泡闭包保存，点击后原样重发一次。
+  function errorBubbleHtml(text, retryText) {
+    var retry = retryText == null ? '' :
+      '<button class="btn btn-ghost btn-sm chat-retry-btn chat-error-retry" type="button">重试</button>';
     return '<div class="chat-avatar">m</div>' +
       '<div class="chat-bubble chat-bubble-error"><div class="chat-meta">moa-gateway · ' +
       esc(fmtTime(Date.now())) + '</div>' +
-      '<div class="chat-error" role="alert">' + esc(text) + '</div></div>';
+      '<div class="chat-error" role="alert">' + esc(text) + '</div>' + retry + '</div>';
   }
 
-  function addErrorMessage(text) {
+  // 重试按钮只发一次：点击即标记 consumed 并禁用，请求在途期间所有重试按钮都禁用。
+  function bindRetry(bubble, retryText) {
+    if (retryText == null) return;
+    var btn = bubble.querySelector('.chat-error-retry');
+    if (!btn) return;
+    btn.addEventListener('click', function () {
+      if (btn.disabled) return;
+      btn.setAttribute('data-consumed', '1');
+      btn.disabled = true;
+      sendMessage(retryText);
+    });
+  }
+
+  function setRetryButtonsDisabled(disabled) {
+    var list = document.getElementById('chat-messages');
+    if (!list) return;
+    var buttons = list.querySelectorAll('.chat-error-retry');
+    for (var i = 0; i < buttons.length; i++) {
+      if (buttons[i].getAttribute('data-consumed') === '1') continue;
+      buttons[i].disabled = disabled;
+    }
+  }
+
+  function addErrorMessage(text, retryText) {
     var list = document.getElementById('chat-messages');
     if (!list) return;
     var bubble = document.createElement('div');
     bubble.className = 'chat-row chat-assistant';
-    bubble.innerHTML = errorBubbleHtml(text);
+    bubble.innerHTML = errorBubbleHtml(text, retryText);
     list.appendChild(bubble);
     list.scrollTop = list.scrollHeight;
+    bindRetry(bubble, retryText);
+    return bubble;
   }
 
-  function replaceMessageWithError(bubble, text) {
+  function replaceMessageWithError(bubble, text, retryText) {
     if (!bubble || !bubble.parentNode) {
-      addErrorMessage(text);
+      addErrorMessage(text, retryText);
       return;
     }
     bubble.className = 'chat-row chat-assistant';
     bubble.removeAttribute('aria-busy');
-    bubble.innerHTML = errorBubbleHtml(text);
+    bubble.innerHTML = errorBubbleHtml(text, retryText);
+    bindRetry(bubble, retryText);
     var list = document.getElementById('chat-messages');
     if (list) list.scrollTop = list.scrollHeight;
+  }
+
+  // 停止等待只代表不再等待：服务端可能仍在执行，不能按成功渲染。
+  function replaceMessageWithStopped(bubble, text) {
+    replaceMessageWithError(bubble, text);
+  }
+
+  function stopNotice() {
+    if (stopReason === 'timeout') {
+      return '请求超时（超过 120 秒），已停止等待；服务端可能仍在执行。';
+    }
+    return '已停止等待；服务端可能仍在执行。';
   }
 
   // 待审批输出：气泡内联「核准 / 驳回」。审批令牌与原子认领都在服务端决策
@@ -275,23 +332,55 @@
       .catch(function () { renderHistoryError(); });
   }
 
-  function sendMessage() {
-    var input = document.getElementById('chat-input');
-    var text = (input ? input.value : '').trim();
-    if (!text || busy) return;
-    input.value = '';
-    addMessage('user', text);
-    busy = true;
+  function setSendBusy(isBusy) {
+    busy = isBusy;
     var sendBtn = document.getElementById('chat-send-btn');
     if (sendBtn) {
-      sendBtn.disabled = true;
-      sendBtn.textContent = '处理中…';
+      sendBtn.disabled = isBusy;
+      sendBtn.textContent = isBusy ? '处理中…' : '发送';
     }
+  }
+
+  // 失败回填：只有输入框为空（用户没开始写新内容）才回填原文，绝不覆盖草稿。
+  function restoreDraft(text) {
+    var input = document.getElementById('chat-input');
+    if (input && !input.value.trim()) input.value = text;
+  }
+
+  // 超时或用户点「停止等待」都走这里：置位后 abort，catch 不再按失败/成功渲染。
+  function requestStop() {
+    if (!busy || stopReason) return;
+    stopReason = 'stop';
+    if (activeController) activeController.abort();
+  }
+
+  function sendMessage(retryText) {
+    var input = document.getElementById('chat-input');
+    var isRetry = typeof retryText === 'string' && retryText.length > 0;
+    var text = isRetry ? retryText : (input ? input.value : '').trim();
+    if (!text || busy) return;
+    var draft = input ? input.value : '';
+    // 重试时只有输入框为空或仍是原文才清空，用户新写的草稿保持原样。
+    if (!isRetry || !draft.trim() || draft.trim() === text) {
+      if (input) input.value = '';
+    }
+    if (!isRetry) addMessage('user', text);
+    setSendBusy(true);
+    setRetryButtonsDisabled(true);
     var pending = addPendingMessage();
+    var controller = new AbortController();
+    activeController = controller;
+    stopReason = '';
+    activeTimer = window.setTimeout(function () {
+      if (stopReason) return;
+      stopReason = 'timeout';
+      controller.abort();
+    }, CHAT_TIMEOUT_MS);
       fetch('/dashboard/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sessionId, text: text, user_id: userId })
+      body: JSON.stringify({ session_id: sessionId, text: text, user_id: userId }),
+      signal: controller.signal
     }).then(function (res) {
       return res.json().catch(function () {
         if (!res.ok) return {};
@@ -300,8 +389,13 @@
         return { res: res, data: data };
       });
     }).then(function (result) {
+      if (stopReason) {
+        replaceMessageWithStopped(pending, stopNotice());
+        return;
+      }
       if (!result.res.ok) {
-        replaceMessageWithError(pending, result.data.message || result.data.error || ('请求失败: ' + result.res.status));
+        restoreDraft(text);
+        replaceMessageWithError(pending, result.data.message || result.data.error || ('请求失败: ' + result.res.status), text);
         return;
       }
       if (result.data.status === 'pending_review') {
@@ -310,13 +404,21 @@
       }
       replaceMessage(pending, result.data.text || '（空回复）');
     }).catch(function (err) {
-      replaceMessageWithError(pending, '请求失败: ' + err.message);
-    }).finally(function () {
-      busy = false;
-      if (sendBtn) {
-        sendBtn.disabled = false;
-        sendBtn.textContent = '发送';
+      if (stopReason || (err && err.name === 'AbortError')) {
+        replaceMessageWithStopped(pending, stopNotice());
+        return;
       }
+      restoreDraft(text);
+      replaceMessageWithError(pending, '请求失败: ' + err.message, text);
+    }).finally(function () {
+      if (activeTimer) {
+        window.clearTimeout(activeTimer);
+        activeTimer = null;
+      }
+      activeController = null;
+      stopReason = '';
+      setSendBusy(false);
+      setRetryButtonsDisabled(false);
       var inputEl = document.getElementById('chat-input');
       if (inputEl) inputEl.focus();
     });
