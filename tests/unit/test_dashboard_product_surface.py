@@ -19,6 +19,7 @@ import pytest
 from app.audit.wal import _canonical_payload, _chain_hash
 from app.config import settings
 from app.main import app
+from app.rendering.product_html import approvals_page
 from apps.code_review_pipeline.change.bundle import ChangeBundle, FileChange
 from apps.code_review_pipeline.change.refs import PullRequestRef
 from apps.code_review_pipeline.delivery.models import (
@@ -274,6 +275,59 @@ def test_approval_page_shows_gate_labels(run_dir, monkeypatch):
     assert "run-push" in page.text
     assert "未配置 · insecure 放行" in page.text
     assert "无法校验 · insecure 放行" in page.text
+
+
+def test_approval_page_links_run_id_to_detail_page(run_dir, monkeypatch):
+    monkeypatch.setattr(settings, "hitl_approver_ids", ("ou_approver",))
+    monkeypatch.setattr(settings, "gateway_allow_insecure", "")
+    monkeypatch.setattr(settings, "feishu_operator_open_id", "ou_operator")
+    _save(
+        run_dir,
+        _run(
+            "run-push",
+            DeliveryRunState.READY_FOR_PUSH_APPROVAL,
+            bundle=_bundle(),
+            push=_push(),
+        ),
+    )
+    with app_client(app) as client:
+        page = client.get("/dashboard/product/approvals")
+        detail = client.get("/dashboard/product/runs/run-push")
+    assert page.status_code == 200
+    assert (
+        '<a class="text-link" href="/dashboard/product/runs/run-push">run-push</a>'
+        in page.text
+    )
+    # 外部 PR 链接保留
+    assert 'href="https://github.com/owner/name/pull/42"' in page.text
+    # 链接目标就是现有只读详情页
+    assert detail.status_code == 200
+    assert "验证命令与结果" in detail.text
+
+
+def _approval_item(run_id: str) -> dict:
+    return {
+        "run_id": run_id,
+        "repo": "owner/name",
+        "state_label": "待推送审批",
+        "bundle_hash": "b" * 64,
+        "approval_type_label": "推送",
+        "gate": {
+            "expiry": {"status": "not_recorded", "label": "未记录", "source": "x"},
+            "allowlist": {"status": "configured", "label": "已配置", "source": "x"},
+            "self_approval": {"status": "verifiable", "label": "可校验", "source": "x"},
+        },
+        "pr_url": "https://github.com/owner/name/pull/42",
+    }
+
+
+def test_approval_run_id_link_encodes_special_characters():
+    html = approvals_page({"items": [_approval_item("run 1/a&b")], "count": 1})
+    # href 按 URL 安全编码后再 HTML 转义
+    assert 'href="/dashboard/product/runs/run%201%2Fa%26b"' in html
+    # 显示文案保持原样并做 HTML 转义，不破结构
+    assert ">run 1/a&amp;b</a>" in html
+    assert "https://github.com/owner/name/pull/42" in html
 
 
 # ── DeliveryRun 详情 ─────────────────────────────────────────────────
