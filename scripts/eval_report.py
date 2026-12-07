@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from eval.aggregate import Aggregate, aggregate, row_verdict
+from eval.aggregate import Aggregate, aggregate, exclusion_bucket, row_verdict
 
 
 def _rate(value: float | None) -> str:
@@ -74,7 +74,7 @@ def render(report: dict, result: Aggregate) -> str:
             "from every rate (not counted as pass, not counted as fail):"
         )
         for row in report.get("rows") or []:
-            if str(row.get("state") or "") in {"infra_error", "not_run_by_design"}:
+            if exclusion_bucket(row) is not None:
                 continue
             if row_verdict(row) is None:
                 reason = row.get("l0_reason") or "no l0 / gate_state verdict in the row"

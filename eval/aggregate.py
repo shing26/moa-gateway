@@ -21,10 +21,15 @@ A row whose ``l0`` is ``None`` carries ``l0_reason`` and is not guessed from
 ``state``.  The aggregator never scores a run itself and never reads anything
 outside its argument.
 
-Exclusions are by terminal state: ``infra_error`` -> ``excluded["infra"]`` and
-``not_run_by_design`` -> ``excluded["not_run_by_design"]``.  They never enter a
-rate.  ``arm == "gate_state"`` rows are kept out of ``live_overall`` and
-``per_class`` and reported separately.
+Exclusions are by terminal state / failure code (plans/eval-infra-classification.md):
+``infra_error``, an empty or missing ``state``, and ``state == "failed"`` with
+``failure.code == "infra_error"`` -> ``excluded["infra"]``; ``not_run_by_design``
+-> ``excluded["not_run_by_design"]``.  Rows written before the runner copied
+``failure`` into the row still carry ``state == "failed"``; the delivery flow
+only ever reaches ``failed`` through ``FailureCode.INFRA_ERROR``, so a bare
+``failed`` row is infra too.  Exclusions never enter a rate.
+``arm == "gate_state"`` rows are kept out of ``live_overall`` and ``per_class``
+and reported separately.
 
 Interval method is frozen to Wilson 95% (z = 1.96): it does not collapse to a
 zero-width interval when p-hat is near 0 or 1, which is the shape of the current
@@ -53,6 +58,42 @@ _EXCLUDED_STATES = {
 }
 
 _KNOWN_ARMS = frozenset({"live", "gate_state"})
+
+
+def _failure_code(row: Mapping[str, Any]) -> str | None:
+    failure = row.get("failure")
+    if isinstance(failure, dict):
+        code = failure.get("code")
+        if isinstance(code, str) and code:
+            return code
+    return None
+
+
+def exclusion_bucket(row: Mapping[str, Any]) -> str | None:
+    """Which exclusion bucket the row belongs to; ``None`` when it is measured.
+
+    * ``infra_error`` -> ``"infra"``
+    * empty / missing ``state`` -> ``"infra"`` (the child never reported one)
+    * ``state == "failed"`` with ``failure.code == "infra_error"`` -> ``"infra"``
+    * ``state == "failed"`` without any ``failure`` -> ``"infra"`` (legacy rows
+      written before the runner copied the failure; the delivery flow maps every
+      ``failed`` run to ``INFRA_ERROR``)
+    * ``not_run_by_design`` -> ``"not_run_by_design"``
+
+    Everything else is a measurement (including ``budget_exhausted`` and
+    ``needs_human`` rows whose verdict happens to be a failure).
+    """
+    state = str(row.get("state") or "").strip()
+    bucket = _EXCLUDED_STATES.get(state)
+    if bucket is not None:
+        return bucket
+    if not state:
+        return "infra"
+    if state == "failed":
+        code = _failure_code(row)
+        if code is None or code == "infra_error":
+            return "infra"
+    return None
 
 
 def wilson_interval(
@@ -232,10 +273,10 @@ def aggregate(rows: Sequence[Mapping[str, Any]]) -> Aggregate:
     for row in unique:
         round_index = _round_index(row)
         rounds_seen.add(round_index)
-        state = str(row.get("state") or "")
+        state = str(row.get("state") or "").strip()
         terminal_states[state or "(missing)"] += 1
 
-        exclusion = _EXCLUDED_STATES.get(state)
+        exclusion = exclusion_bucket(row)
         if exclusion is not None:
             excluded[exclusion] += 1
             continue
@@ -303,6 +344,7 @@ __all__ = [
     "RateStats",
     "Z_95",
     "aggregate",
+    "exclusion_bucket",
     "rate_stats",
     "row_verdict",
     "wilson_interval",

@@ -10,6 +10,7 @@ l0 scorer's ``l0.contract_passed``).
 from __future__ import annotations
 
 import copy
+import io
 import json
 import os
 import subprocess
@@ -389,6 +390,99 @@ def test_excluded_rows_stay_out_of_every_rate() -> None:
     }
 
 
+# ── infra classification (plans/eval-infra-classification.md, AC 1–4) ───────
+
+
+def test_failed_row_with_infra_error_failure_is_excluded() -> None:
+    """AC 1: state=failed + failure.code=infra_error is not a measurement."""
+    infra = _live_row("biz-070", 0, False, state="failed")
+    infra["failure"] = {"code": "infra_error", "message": "litellm.Connection error"}
+    rows = [_live_row("biz-067", 0, True), infra]
+
+    payload = aggregate(rows).to_dict()
+
+    assert payload["excluded"] == {"infra": 1, "not_run_by_design": 0}
+    assert payload["live_overall"]["passes"] == 1
+    assert payload["live_overall"]["rounds"] == 1
+    assert set(payload["per_case"]) == {"biz-067"}
+    assert payload["unscored"] == 0
+
+
+def test_legacy_failed_row_without_failure_is_excluded_as_infra() -> None:
+    """AC 1 compatibility: the 11-row report predates the failure copy.
+
+    The delivery flow only reaches ``state == "failed"`` through
+    ``FailureCode.INFRA_ERROR``, so a failed row with no ``failure`` field is
+    still infra and must not be counted as an F.
+    """
+    rows = [
+        _live_row("biz-030", 0, False, state="failed"),
+        _live_row("fail-077-df48b430", 0, False, state="failed", cls="failure"),
+    ]
+
+    payload = aggregate(rows).to_dict()
+
+    assert payload["excluded"] == {"infra": 2, "not_run_by_design": 0}
+    assert payload["live_overall"]["rounds"] == 0
+    assert payload["per_case"] == {}
+    assert payload["terminal_states"] == {"failed": 2}
+
+
+def test_failed_row_with_a_non_infra_failure_code_stays_measured() -> None:
+    """AC 1 is keyed on the code: only infra_error (or a legacy gap) excludes."""
+    row = _live_row("biz-999", 0, False, state="failed")
+    row["failure"] = {"code": "approval_rejected", "message": "human rejected"}
+
+    payload = aggregate([row]).to_dict()
+
+    assert payload["excluded"] == {"infra": 0, "not_run_by_design": 0}
+    assert payload["live_overall"]["rounds"] == 1
+    assert payload["per_case"]["biz-999"]["vector"] == "F"
+
+
+def test_empty_or_missing_state_rows_are_excluded_as_infra() -> None:
+    """AC 2: a child that never reported a state measured nothing."""
+    empty = _live_row("biz-050", 0, False, state="")
+    missing = _live_row("biz-062", 0, False)
+    del missing["state"]
+
+    payload = aggregate([empty, missing]).to_dict()
+
+    assert payload["excluded"] == {"infra": 2, "not_run_by_design": 0}
+    assert payload["live_overall"]["rounds"] == 0
+    assert payload["per_case"] == {}
+    assert payload["unscored"] == 0
+    assert payload["terminal_states"] == {"(missing)": 2}
+
+
+def test_not_run_by_design_exclusion_is_unchanged() -> None:
+    """AC 3: not_run_by_design keeps its own bucket and count."""
+    row = _probe_row("exc-by-design", 0, True, state="not_run_by_design")
+
+    payload = aggregate([row]).to_dict()
+
+    assert payload["excluded"] == {"infra": 0, "not_run_by_design": 1}
+    assert payload["gate_state_arm"]["rounds"] == 0
+    assert payload["per_case"] == {}
+    assert payload["terminal_states"] == {"not_run_by_design": 1}
+
+
+def test_real_measurement_failures_are_still_counted_as_f() -> None:
+    """AC 4: budget/needs_human failures are model/gate measurements, not infra."""
+    rows = [
+        _live_row("fail-070-budget", 0, False, cls="failure", state="budget_exhausted"),
+        _live_row("biz-070-needs-human", 0, False, state="needs_human"),
+    ]
+
+    payload = aggregate(rows).to_dict()
+
+    assert payload["excluded"] == {"infra": 0, "not_run_by_design": 0}
+    assert payload["live_overall"]["passes"] == 0
+    assert payload["live_overall"]["rounds"] == 2
+    assert payload["per_case"]["fail-070-budget"]["vector"] == "F"
+    assert payload["per_case"]["biz-070-needs-human"]["vector"] == "F"
+
+
 # ── criterion 5: one round is not sufficient for a conclusion ───────────────
 
 
@@ -614,3 +708,102 @@ def test_eval_report_cli_matches_a_direct_aggregate_call(tmp_path: Path) -> None
 
     assert json.loads(proc.stdout) == aggregate(rows).to_dict()
     assert proc.stderr == ""
+
+
+# ── criterion 8 / AC 5: the runner records the failure reason ───────────────
+
+
+class _FakePopen:
+    """Minimal Popen stand-in; no child process is ever spawned."""
+
+    def __init__(
+        self,
+        *,
+        stdout: str = "",
+        stderr: str = "",
+        returncode: int | None = 0,
+        timeout_on_first_call: bool = False,
+    ) -> None:
+        self.returncode = returncode
+        self.pid = 4321
+        self.stdin = io.StringIO()
+        self._stdout = stdout
+        self._stderr = stderr
+        self._timeout_on_first_call = timeout_on_first_call
+        self._calls = 0
+
+    def communicate(self, timeout: float | None = None):
+        self._calls += 1
+        if self._timeout_on_first_call and self._calls == 1:
+            raise subprocess.TimeoutExpired("fake-child", timeout)
+        return self._stdout, self._stderr
+
+
+def _patch_popen(monkeypatch, proc: _FakePopen) -> None:
+    from scripts import run_eval_baseline as runner_mod
+
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", lambda *a, **k: proc)
+
+
+def test_run_case_copies_the_run_record_failure_into_the_row(tmp_path: Path, monkeypatch) -> None:
+    """AC 5: a row must explain why the run ended, not just its state."""
+    from scripts import run_eval_baseline as runner_mod
+
+    failure = {"code": "infra_error", "message": "litellm.Connection error"}
+    record = {
+        "state": "failed",
+        "failure": failure,
+        "bundle": None,
+        "verification": None,
+        "attempts": [],
+    }
+    proc = _FakePopen(stdout="run_id: dlv-x\nstate: failed\n", returncode=1)
+    _patch_popen(monkeypatch, proc)
+    monkeypatch.setattr(runner_mod, "_load_run_record", lambda run_id: record)
+
+    row = run_case(_scored_case(), stamp="s", timeout_s=1.0, log_dir=tmp_path)
+
+    assert row["state"] == "failed"
+    assert row["failure"] == failure
+
+
+def test_run_case_marks_a_nonzero_exit_without_state_as_infra(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """AC 5: a crash with no state becomes infra_error with exit code + stderr."""
+    from scripts import run_eval_baseline as runner_mod
+
+    proc = _FakePopen(
+        stdout="run_id: dlv-crash\n",
+        stderr="Traceback (most recent call last):\nhttpx.ConnectError: github timeout\n",
+        returncode=1,
+    )
+    _patch_popen(monkeypatch, proc)
+    monkeypatch.setattr(runner_mod, "_load_run_record", lambda run_id: None)
+
+    row = run_case(_scored_case(), stamp="s", timeout_s=1.0, log_dir=tmp_path)
+
+    assert row["state"] == "infra_error"
+    assert row["failure"]["code"] == "infra_error"
+    assert "exit_code=1" in row["failure"]["message"]
+    assert "httpx.ConnectError: github timeout" in row["failure"]["message"]
+
+
+def test_run_case_marks_a_timeout_without_state_as_infra(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """AC 5: a wall-clock kill with no state is infra, not an unscored row."""
+    from scripts import run_eval_baseline as runner_mod
+
+    proc = _FakePopen(returncode=None, timeout_on_first_call=True)
+    _patch_popen(monkeypatch, proc)
+    monkeypatch.setattr(runner_mod, "_load_run_record", lambda run_id: None)
+    monkeypatch.setattr(runner_mod, "_find_run_id_for_branch", lambda branch: "")
+    monkeypatch.setattr(runner_mod, "_kill_tree", lambda pid: None)
+
+    row = run_case(_scored_case(), stamp="s", timeout_s=1.0, log_dir=tmp_path)
+
+    assert row["state"] == "infra_error"
+    assert row["wall_timeout"] is True
+    assert row["failure"]["code"] == "infra_error"
+    assert "timeout" in row["failure"]["message"]
