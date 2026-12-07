@@ -391,11 +391,14 @@ def test_run_detail_unknown_returns_not_found(run_dir):
 
 
 def test_evidence_chain_reports_valid_chain(log_dir, run_dir):
+    # 夹具日期必须落在 load_audit_entries 的最近 7 天窗口内；固定 2026-11-30
+    # 会随运行日期推移失效（base 既有缺陷），这里改为运行期当天。
+    audit_date = datetime.now(UTC).date().isoformat()
     _write_chain(
-        log_dir / "audit-2026-11-30.jsonl",
+        log_dir / f"audit-{audit_date}.jsonl",
         [
-            {"timestamp": "2026-11-30T10:00:00+00:00", "agent_name": "a", "intent": "delivery"},
-            {"timestamp": "2026-11-30T10:00:05+00:00", "agent_name": "b", "intent": "merge"},
+            {"timestamp": f"{audit_date}T10:00:00+00:00", "agent_name": "a", "intent": "delivery"},
+            {"timestamp": f"{audit_date}T10:00:05+00:00", "agent_name": "b", "intent": "merge"},
         ],
     )
     _save(run_dir, _run("run-link", DeliveryRunState.MERGED))
