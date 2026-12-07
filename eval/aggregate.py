@@ -24,10 +24,13 @@ outside its argument.
 Exclusions are by terminal state / failure code (plans/eval-infra-classification.md):
 ``infra_error``, an empty or missing ``state``, and ``state == "failed"`` with
 ``failure.code == "infra_error"`` -> ``excluded["infra"]``; ``not_run_by_design``
--> ``excluded["not_run_by_design"]``.  Rows written before the runner copied
-``failure`` into the row still carry ``state == "failed"``; the delivery flow
-only ever reaches ``failed`` through ``FailureCode.INFRA_ERROR``, so a bare
-``failed`` row is infra too.  Exclusions never enter a rate.
+-> ``excluded["not_run_by_design"]``.  A legacy ``state == "failed"`` row with
+no ``failure`` field is infra only when its l0 detail says the run died before
+producing a bundle (``changed_paths_match == "bundle is null"``); the other
+``failed`` paths (``BUNDLE_CHANGED``, ``PUSH_FAILED`` in
+``apps/code_review_pipeline/delivery/flow.py``) always have a bundle, so they
+stay measurements.  When the row cannot prove it died pre-bundle it is counted,
+not silently dropped.  Exclusions never enter a rate.
 ``arm == "gate_state"`` rows are kept out of ``live_overall`` and ``per_class``
 and reported separately.
 
@@ -69,19 +72,29 @@ def _failure_code(row: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _died_before_bundle(row: Mapping[str, Any]) -> bool:
+    """True when l0 recorded that the run produced no bundle at all."""
+    l0 = row.get("l0")
+    details = l0.get("details") if isinstance(l0, dict) else None
+    value = details.get("changed_paths_match") if isinstance(details, dict) else None
+    return isinstance(value, str) and value.strip().lower() == "bundle is null"
+
+
 def exclusion_bucket(row: Mapping[str, Any]) -> str | None:
     """Which exclusion bucket the row belongs to; ``None`` when it is measured.
 
     * ``infra_error`` -> ``"infra"``
     * empty / missing ``state`` -> ``"infra"`` (the child never reported one)
     * ``state == "failed"`` with ``failure.code == "infra_error"`` -> ``"infra"``
-    * ``state == "failed"`` without any ``failure`` -> ``"infra"`` (legacy rows
-      written before the runner copied the failure; the delivery flow maps every
-      ``failed`` run to ``INFRA_ERROR``)
+    * ``state == "failed"`` without a ``failure`` field -> ``"infra"`` **only**
+      when l0 says ``changed_paths_match == "bundle is null"`` (the run died
+      before producing a bundle).  ``BUNDLE_CHANGED`` and ``PUSH_FAILED`` are
+      also ``FAILED`` but always have a bundle, so they stay measured.
     * ``not_run_by_design`` -> ``"not_run_by_design"``
 
     Everything else is a measurement (including ``budget_exhausted`` and
-    ``needs_human`` rows whose verdict happens to be a failure).
+    ``needs_human`` rows whose verdict happens to be a failure, and a legacy
+    ``failed`` row that cannot prove it died pre-bundle).
     """
     state = str(row.get("state") or "").strip()
     bucket = _EXCLUDED_STATES.get(state)
@@ -90,8 +103,11 @@ def exclusion_bucket(row: Mapping[str, Any]) -> str | None:
     if not state:
         return "infra"
     if state == "failed":
+        failure = row.get("failure")
         code = _failure_code(row)
-        if code is None or code == "infra_error":
+        if code == "infra_error":
+            return "infra"
+        if failure is None and _died_before_bundle(row):
             return "infra"
     return None
 

@@ -408,17 +408,18 @@ def test_failed_row_with_infra_error_failure_is_excluded() -> None:
     assert payload["unscored"] == 0
 
 
-def test_legacy_failed_row_without_failure_is_excluded_as_infra() -> None:
+def test_legacy_failed_row_without_failure_is_excluded_only_when_bundle_is_null() -> None:
     """AC 1 compatibility: the 11-row report predates the failure copy.
 
-    The delivery flow only reaches ``state == "failed"`` through
-    ``FailureCode.INFRA_ERROR``, so a failed row with no ``failure`` field is
-    still infra and must not be counted as an F.
+    Those five rows all say ``changed_paths_match == "bundle is null"``: the
+    child died before producing a bundle, which is the litellm-connection
+    shape.  The comparison ignores surrounding whitespace and case.
     """
-    rows = [
-        _live_row("biz-030", 0, False, state="failed"),
-        _live_row("fail-077-df48b430", 0, False, state="failed", cls="failure"),
-    ]
+    null_bundle = _live_row("biz-030", 0, False, state="failed")
+    null_bundle["l0"]["details"] = {"changed_paths_match": "bundle is null"}
+    spaced = _live_row("fail-077-df48b430", 0, False, state="failed", cls="failure")
+    spaced["l0"]["details"] = {"changed_paths_match": "  Bundle Is Null  "}
+    rows = [null_bundle, spaced]
 
     payload = aggregate(rows).to_dict()
 
@@ -428,8 +429,61 @@ def test_legacy_failed_row_without_failure_is_excluded_as_infra() -> None:
     assert payload["terminal_states"] == {"failed": 2}
 
 
+def test_bare_failed_row_with_a_bundle_is_measured_like_bundle_changed_or_push_failed() -> None:
+    """A legacy FAILED row that produced a bundle is a real delivery failure.
+
+    ``flow.py`` also reaches ``FAILED`` via ``BundleChanged``
+    (``BUNDLE_CHANGED``) and publish exceptions (``PUSH_FAILED``); both paths
+    always have a bundle, so they count as F and must never become infra.
+    """
+    bare_with_bundle = _live_row("biz-bare-bundle", 0, False, state="failed")
+    bare_with_bundle["l0"]["details"] = {
+        "changed_paths_match": "all changed paths are in allowed_paths",
+    }
+    push_failed = _live_row("biz-push-failed", 0, False, state="failed")
+    push_failed["failure"] = {"code": "push_failed", "message": "publish failed"}
+    bundle_changed = _live_row("biz-bundle-changed", 0, False, state="failed")
+    bundle_changed["failure"] = {"code": "bundle_changed", "message": "bundle changed"}
+
+    payload = aggregate([bare_with_bundle, push_failed, bundle_changed]).to_dict()
+
+    assert payload["excluded"] == {"infra": 0, "not_run_by_design": 0}
+    assert payload["live_overall"]["passes"] == 0
+    assert payload["live_overall"]["rounds"] == 3
+    for case_id in ("biz-bare-bundle", "biz-push-failed", "biz-bundle-changed"):
+        assert payload["per_case"][case_id]["vector"] == "F"
+
+
+def test_bare_failed_row_without_l0_is_measured_not_excluded() -> None:
+    """No bundle evidence and no l0 is a measurement gap, never an infra guess."""
+    no_l0 = _live_row("biz-no-l0", 0, False, state="failed")
+    del no_l0["l0"]
+    no_detail_field = _live_row("biz-no-detail-field", 0, False, state="failed")
+    no_detail_field["l0"] = {"contract_passed": False}
+
+    payload = aggregate([no_l0, no_detail_field]).to_dict()
+
+    assert payload["excluded"] == {"infra": 0, "not_run_by_design": 0}
+    assert payload["unscored"] == 1
+    assert "biz-no-l0" not in payload["per_case"]
+    assert payload["live_overall"]["rounds"] == 1
+    assert payload["per_case"]["biz-no-detail-field"]["vector"] == "F"
+
+
+def test_failed_row_with_a_malformed_failure_is_measured_not_infra() -> None:
+    """A present but unreadable ``failure`` must not be guessed as legacy infra."""
+    row = _live_row("biz-malformed", 0, False, state="failed")
+    row["l0"]["details"] = {"changed_paths_match": "bundle is null"}
+    row["failure"] = {}
+
+    payload = aggregate([row]).to_dict()
+
+    assert payload["excluded"] == {"infra": 0, "not_run_by_design": 0}
+    assert payload["per_case"]["biz-malformed"]["vector"] == "F"
+
+
 def test_failed_row_with_a_non_infra_failure_code_stays_measured() -> None:
-    """AC 1 is keyed on the code: only infra_error (or a legacy gap) excludes."""
+    """AC 1 is keyed on the code: only infra_error excludes a coded failure."""
     row = _live_row("biz-999", 0, False, state="failed")
     row["failure"] = {"code": "approval_rejected", "message": "human rejected"}
 
