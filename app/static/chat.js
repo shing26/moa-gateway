@@ -299,7 +299,7 @@
     if (!list) return;
     list.innerHTML = '';
     if (!history || !history.length) {
-      list.innerHTML = '<div class="empty-state">描述任务开始吧（例如：检查当前仓库的测试失败原因，给出可复核的修复方案）<br>输入后按 Enter 发送，处理过程可按需展开</div>';
+      list.innerHTML = '<div class="empty-state">描述任务开始吧（例如：从知识库里找出关于报销流程的文档，并给出引用出处）<br>输入后按 Enter 发送，处理过程可按需展开</div>';
       return;
     }
     history.forEach(function (item) {

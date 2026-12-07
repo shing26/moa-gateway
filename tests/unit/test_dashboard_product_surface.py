@@ -162,6 +162,19 @@ def test_product_pages_render_empty_states(run_dir, log_dir):
         assert pr_ci.status_code == 200
         assert "暂无 PR/CI 记录（未采集）" in pr_ci.text
 
+        # 对话页空状态示例只承诺 Web Agent 真能完成的任务（knowledge_search /
+        # current_time），不再承诺仓库/测试能力。
+        chat = client.get("/dashboard/chat")
+        assert chat.status_code == 200
+        assert "检查当前仓库" not in chat.text
+        assert "从知识库里找出关于报销流程的文档，并给出引用出处" in chat.text
+
+    chat_js = (
+        Path(__file__).resolve().parents[2] / "app" / "static" / "chat.js"
+    ).read_text(encoding="utf-8")
+    assert "检查当前仓库" not in chat_js
+    assert "从知识库里找出关于报销流程的文档，并给出引用出处" in chat_js
+
 
 def test_product_apis_return_empty_shapes(run_dir, log_dir):
     with app_client(app) as client:
