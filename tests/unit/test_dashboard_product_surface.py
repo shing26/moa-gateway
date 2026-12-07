@@ -175,6 +175,24 @@ def test_product_pages_render_empty_states(run_dir, log_dir):
     assert "检查当前仓库" not in chat_js
     assert "从知识库里找出关于报销流程的文档，并给出引用出处" in chat_js
 
+    # 删除接口对不存在的文档返回 200 + {"ok": false}；两个删除入口都必须
+    # 先读 ok，失败时如实提示，不能无条件提示「已删除文档」。
+    dashboard_js = (
+        Path(__file__).resolve().parents[2] / "app" / "static" / "dashboard.js"
+    ).read_text(encoding="utf-8")
+    assert dashboard_js.count("文档不存在或已被删除") == 2
+    assert dashboard_js.count("data.ok !== true") == 2
+    for success_toast in (
+        "toast('已删除文档')",
+        "sessionStorage.setItem('moaToast', '已删除文档')",
+    ):
+        index = dashboard_js.find(success_toast)
+        assert index != -1
+        guard = dashboard_js.rfind("data.ok !== true", 0, index)
+        assert guard != -1, success_toast + " 前缺少 ok 判定"
+        # 同一删除处理函数内：ok 判定之后、成功提示之前必须有失败分支
+        assert "文档不存在或已被删除" in dashboard_js[guard:index]
+
 
 def test_product_apis_return_empty_shapes(run_dir, log_dir):
     with app_client(app) as client:

@@ -334,7 +334,15 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ doc_id: btn.dataset.id })
-    }).then(function () {
+    }).then(function (data) {
+      // 删除接口对不存在的文档返回 200 + {"ok": false}：必须读 ok，
+      // 否则会把没删掉误报成成功。
+      if (!data || data.ok !== true) {
+        btn.disabled = false;
+        toast('文档不存在或已被删除', 'danger');
+        loadKb();
+        return;
+      }
       toast('已删除文档');
       loadKb();
     }).catch(function (err) {
@@ -376,7 +384,15 @@
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ doc_id: id })
-          }).then(function () {
+          }).then(function (data) {
+            // 同 onDeleteDoc：ok 不为 true 表示目标文档不存在，
+            // 留在当前页如实提示，不跳转、不清空详情。
+            if (!data || data.ok !== true) {
+              del.disabled = false;
+              toast('文档不存在或已被删除', 'danger');
+              loadKb();
+              return;
+            }
             sessionStorage.setItem('moaToast', '已删除文档');
             window.location.href = '/dashboard/knowledge';
           }).catch(function (err) {
