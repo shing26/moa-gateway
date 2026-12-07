@@ -68,9 +68,18 @@ FAILED tests/unit/test_dashboard_product_surface.py::test_approval_run_id_link_e
 失败点是断言（单元格为纯文本），不是 `ImportError`/collection error。
 
 ### 验证
+
 ```
 uv run pytest tests/unit -q
 uv run ruff check app tests
 uv run ruff check .
 ```
-结果见提交说明与 PR 描述。
+
+- `uv run pytest tests/unit -q`：`2 failed, 2752 passed, 7 skipped in 2162.22s`。
+  两条失败均与本 diff 无关，且在本机可复现为环境/时区问题：
+  - `tests/unit/test_bench_harness.py::test_extra_tasks_fail_first_fails_on_the_fix_surface[a746b81]`：子进程 pytest 在临时目录收集时抛 `OSError: [WinError 1450] 系统资源不足`，即本机内存压力导致；单独重跑 `4 passed in 51.82s`。
+  - `tests/unit/test_dashboard_product_surface.py::test_evidence_chain_reports_valid_chain`：既有测试写死 `audit-2026-11-30.jsonl`，`load_audit_entries(7)` 按本地日期取 7 天窗口；本机本地时区已到 2026-12-07（UTC 仍为 12-06），窗口起点变为 12-01，文件被过滤导致 `event_count==0`。CI 运行在 UTC，预期恢复；与本次渲染改动无关，且不在 Allowed paths，未修改。
+- `uv run ruff check app tests`：All checks passed。
+- `uv run ruff check .`：All checks passed。
+
+完整套件中新增两条测试均通过（`test_dashboard_product_surface.py` 本文件 17 passed / 1 个上述既有失败）。
