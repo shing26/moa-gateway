@@ -663,7 +663,7 @@ def chat_page() -> str:
   </div>
   <div class="chat-main">
     <div class="chat-messages" id="chat-messages">
-      <div class="empty-state">描述你要完成的任务，例如：检查当前仓库的测试失败原因，给出可复核的修复方案<br>输入后按 Enter 发送，处理过程可按需展开</div>
+      <div class="empty-state">描述你要完成的任务，例如：从知识库里找出关于报销流程的文档，并给出引用出处<br>输入后按 Enter 发送，处理过程可按需展开</div>
     </div>
     <form class="chat-form" id="chat-form">
       <input id="chat-input" class="input chat-input" placeholder="输入任务…" autocomplete="off" autofocus aria-label="任务内容">

@@ -162,6 +162,19 @@ def test_product_pages_render_empty_states(run_dir, log_dir):
         assert pr_ci.status_code == 200
         assert "暂无 PR/CI 记录（未采集）" in pr_ci.text
 
+        # 对话页空状态示例只承诺 Web Agent 真能完成的任务（knowledge_search /
+        # current_time），不再承诺仓库/测试能力。
+        chat = client.get("/dashboard/chat")
+        assert chat.status_code == 200
+        assert "检查当前仓库" not in chat.text
+        assert "从知识库里找出关于报销流程的文档，并给出引用出处" in chat.text
+
+    chat_js = (
+        Path(__file__).resolve().parents[2] / "app" / "static" / "chat.js"
+    ).read_text(encoding="utf-8")
+    assert "检查当前仓库" not in chat_js
+    assert "从知识库里找出关于报销流程的文档，并给出引用出处" in chat_js
+
 
 def test_product_apis_return_empty_shapes(run_dir, log_dir):
     with app_client(app) as client:
@@ -378,11 +391,14 @@ def test_run_detail_unknown_returns_not_found(run_dir):
 
 
 def test_evidence_chain_reports_valid_chain(log_dir, run_dir):
+    # 夹具日期必须落在 load_audit_entries 的最近 7 天窗口内；固定 2026-11-30
+    # 会随运行日期推移失效（base 既有缺陷），这里改为运行期当天。
+    audit_date = datetime.now(UTC).date().isoformat()
     _write_chain(
-        log_dir / "audit-2026-11-30.jsonl",
+        log_dir / f"audit-{audit_date}.jsonl",
         [
-            {"timestamp": "2026-11-30T10:00:00+00:00", "agent_name": "a", "intent": "delivery"},
-            {"timestamp": "2026-11-30T10:00:05+00:00", "agent_name": "b", "intent": "merge"},
+            {"timestamp": f"{audit_date}T10:00:00+00:00", "agent_name": "a", "intent": "delivery"},
+            {"timestamp": f"{audit_date}T10:00:05+00:00", "agent_name": "b", "intent": "merge"},
         ],
     )
     _save(run_dir, _run("run-link", DeliveryRunState.MERGED))
