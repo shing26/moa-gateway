@@ -334,7 +334,15 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ doc_id: btn.dataset.id })
-    }).then(function () {
+    }).then(function (data) {
+      // 删除接口对不存在的文档返回 200 + {"ok": false}：必须读 ok，
+      // 否则会把没删掉误报成成功。
+      if (!data || data.ok !== true) {
+        btn.disabled = false;
+        toast('文档不存在或已被删除', 'danger');
+        loadKb();
+        return;
+      }
       toast('已删除文档');
       loadKb();
     }).catch(function (err) {
@@ -376,7 +384,15 @@
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ doc_id: id })
-          }).then(function () {
+          }).then(function (data) {
+            // 同 onDeleteDoc：ok 不为 true 表示目标文档不存在，
+            // 留在当前页如实提示，不跳转、不清空详情。
+            if (!data || data.ok !== true) {
+              del.disabled = false;
+              toast('文档不存在或已被删除', 'danger');
+              loadKb();
+              return;
+            }
             sessionStorage.setItem('moaToast', '已删除文档');
             window.location.href = '/dashboard/knowledge';
           }).catch(function (err) {
@@ -586,30 +602,118 @@
     });
   }
 
+  // 请求日志：首载显示「加载中…」，之后每 3s 轮询只换数据不清表体。
+  // 展开的原始记录按稳定行 key 记录在 expandedLogKeys 里，重绘（轮询或筛选）
+  // 后按 key 恢复——筛选只影响渲染，不写 key 表，所以清空筛选后原展开行回来。
   var allLogs = [];
+  var visibleLogs = [];
+  var logsLoaded = false;
+  var logsLoadingShown = false;
+  var logsTimer = null;
+  var expandedLogKeys = Object.create(null);
+
+  // 稳定行 key：同一请求的 timestamp/session/intent 不随刷新变化；trace_id
+  // 在时一并纳入，避免同秒同会话同意图的两条记录共用一个展开状态。
+  function logKey(entry) {
+    return [entry.timestamp, entry.session_id, entry.intent, entry.trace_id].map(function (value) {
+      return String(value == null ? '' : value);
+    }).join('\u001f');
+  }
 
   function initLogs() {
     var filter = document.getElementById('log-filter');
     if (filter) filter.addEventListener('input', renderLogs);
     loadLogs();
-    window.setInterval(function () {
+    document.addEventListener('visibilitychange', onLogsVisibility);
+    if (document.hidden) stopLogsPolling();
+    else startLogsPolling();
+  }
+
+  // 只保留一个 interval：重复调用是空操作，可见性切换不会叠加计时器。
+  function startLogsPolling() {
+    if (logsTimer !== null) return;
+    logsTimer = window.setInterval(function () {
+      if (document.hidden) return;
       if (!window.__moaLogsLoading) loadLogs();
     }, 3000);
+  }
+
+  function stopLogsPolling() {
+    if (logsTimer === null) return;
+    window.clearInterval(logsTimer);
+    logsTimer = null;
+  }
+
+  function onLogsVisibility() {
+    if (document.hidden) {
+      stopLogsPolling();
+      return;
+    }
+    // 恢复时先保证只有一个 interval，再立即拉一次，不等下一个 3s。
+    startLogsPolling();
+    loadLogs();
   }
 
   function loadLogs() {
     var body = document.getElementById('log-body');
     if (!body) return;
     window.__moaLogsLoading = true;
-    body.innerHTML = rowState('loading', '加载中…', 8);
+    // 加载态只出现一次：后台轮询不清空表体，不重画「加载中…」。
+    if (!logsLoadingShown) {
+      logsLoadingShown = true;
+      body.innerHTML = rowState('loading', '加载中…', 8);
+    }
     fetchJSON('/dashboard/api/logs').then(function (data) {
       allLogs = data.logs || [];
+      logsLoaded = true;
+      clearLogsError();
       renderLogs();
     }).catch(function (err) {
+      // 已有数据时保留当前表与展开状态，只给非阻塞提示，不清表、不收起。
+      if (logsLoaded) {
+        showLogsError('日志刷新失败：' + err.message);
+        return;
+      }
       body.innerHTML = rowState('error', err.message, 8);
     }).finally(function () {
       window.__moaLogsLoading = false;
     });
+  }
+
+  // 错误提示挂在表格之后，role="status" 让它非阻塞播报，不抢焦点、不遮挡表格。
+  function logsErrorBox() {
+    var box = document.getElementById('log-error');
+    if (box) return box;
+    var body = document.getElementById('log-body');
+    var table = body ? body.closest('table') : null;
+    var wrap = table ? table.parentNode : null;
+    if (!wrap || !wrap.parentNode) return null;
+    box = document.createElement('p');
+    box.id = 'log-error';
+    box.className = 'empty-state';
+    box.dataset.tone = 'error';
+    box.setAttribute('role', 'status');
+    box.hidden = true;
+    // 放在表格外框之后，不挤进带边框的 .table-wrap 里。
+    wrap.parentNode.insertBefore(box, wrap.nextSibling);
+    return box;
+  }
+
+  function showLogsError(message) {
+    var box = logsErrorBox();
+    if (!box) return;
+    box.textContent = message;
+    box.hidden = false;
+  }
+
+  function clearLogsError() {
+    var box = document.getElementById('log-error');
+    if (box) box.hidden = true;
+  }
+
+  function logDetailRow(entry) {
+    return '<tr class="log-detail"><td colspan="8"><pre class="log-json">' +
+      esc(JSON.stringify(entry, null, 2)) + '</pre></td></tr>';
   }
 
   function renderLogs() {
@@ -623,6 +727,7 @@
       if (!q) return true;
       return JSON.stringify(entry).toLowerCase().indexOf(q) !== -1;
     });
+    visibleLogs = logs;
     if (count) count.textContent = allLogs.length ? '显示 ' + logs.length + ' / ' + allLogs.length : '暂无记录';
     if (!logs.length) {
       body.innerHTML = '';
@@ -630,7 +735,10 @@
       return;
     }
     if (empty) empty.hidden = true;
-    body.innerHTML = logs.map(function (entry) {
+    // 展开状态只查 expandedLogKeys：新出现的行 key 不在表里，不会被误展开；
+    // 筛掉的行 key 仍在表里，清空筛选后按原 key 恢复。
+    body.innerHTML = logs.map(function (entry, index) {
+      var key = logKey(entry);
       return '<tr>' +
         '<td class="mono">' + esc(fmtTime(entry.timestamp)) + '</td>' +
         '<td>' + badge(entry.intent || 'unknown', 'accent') + '</td>' +
@@ -641,29 +749,26 @@
           esc((entry.input_preview || '').slice(0, 40)) + '</td>' +
         '<td class="mono log-preview" title="' + esc((entry.output_preview || '').slice(0, 200)) + '">' +
           esc((entry.output_preview || '').slice(0, 40)) + '</td>' +
-        '<td class="col-actions"><button class="btn btn-ghost btn-xs" type="button" data-log="' +
-        esc(JSON.stringify(entry)) + '">查看原始记录</button></td>' +
-        '</tr>';
+        '<td class="col-actions"><button class="btn btn-ghost btn-xs" type="button" data-log-index="' +
+        index + '">' + (expandedLogKeys[key] ? '收起原始记录' : '查看原始记录') + '</button></td>' +
+        '</tr>' +
+        (expandedLogKeys[key] ? logDetailRow(entry) : '');
     }).join('');
-    $$('[data-log]', body).forEach(function (btn) {
+    $$('[data-log-index]', body).forEach(function (btn) {
       btn.addEventListener('click', function () {
         toggleLogDetail(btn);
       });
     });
   }
 
+  // 只改状态再按当前数据重绘：展开内容随轮询更新，筛选不会清掉展开记录。
   function toggleLogDetail(btn) {
-    var row = btn.closest('tr');
-    var detail = row.nextElementSibling;
-    if (detail && detail.classList.contains('log-detail')) {
-      detail.remove();
-      return;
-    }
-    detail = document.createElement('tr');
-    detail.className = 'log-detail';
-    detail.innerHTML = '<td colspan="8"><pre class="log-json">' +
-      esc(JSON.stringify(JSON.parse(btn.dataset.log), null, 2)) + '</pre></td>';
-    row.insertAdjacentElement('afterend', detail);
+    var entry = visibleLogs[Number(btn.dataset.logIndex)];
+    if (!entry) return;
+    var key = logKey(entry);
+    if (expandedLogKeys[key]) delete expandedLogKeys[key];
+    else expandedLogKeys[key] = true;
+    renderLogs();
   }
 
   function initOps() {

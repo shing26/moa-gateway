@@ -303,6 +303,14 @@
       return;
     }
     history.forEach(function (item) {
+      // 挂起的轮次带着 pending_review + trace_id：刷新后用与实时消息相同的
+      // 卡片结构重建审批卡（令牌输入 + 核准 / 驳回），而不是当成已通过的
+      // 普通 assistant 气泡。审批完成后服务端会摘掉标记，这里自然回落普通渲染。
+      if (item && item.pending_review === true) {
+        var pendingBubble = addMessage('assistant', item.content);
+        renderPendingReview(pendingBubble, item.content, item.trace_id || '');
+        return;
+      }
       addMessage(item.role === 'user' ? 'user' : 'assistant', item.content);
     });
   }

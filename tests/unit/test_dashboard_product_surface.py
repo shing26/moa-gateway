@@ -175,6 +175,107 @@ def test_product_pages_render_empty_states(run_dir, log_dir):
     assert "检查当前仓库" not in chat_js
     assert "从知识库里找出关于报销流程的文档，并给出引用出处" in chat_js
 
+    # 删除接口对不存在的文档返回 200 + {"ok": false}；两个删除入口都必须
+    # 先读 ok，失败时如实提示，不能无条件提示「已删除文档」。
+    dashboard_js = (
+        Path(__file__).resolve().parents[2] / "app" / "static" / "dashboard.js"
+    ).read_text(encoding="utf-8")
+    assert dashboard_js.count("文档不存在或已被删除") == 2
+    assert dashboard_js.count("data.ok !== true") == 2
+    for success_toast in (
+        "toast('已删除文档')",
+        "sessionStorage.setItem('moaToast', '已删除文档')",
+    ):
+        index = dashboard_js.find(success_toast)
+        assert index != -1
+        guard = dashboard_js.rfind("data.ok !== true", 0, index)
+        assert guard != -1, success_toast + " 前缺少 ok 判定"
+        # 同一删除处理函数内：ok 判定之后、成功提示之前必须有失败分支
+        assert "文档不存在或已被删除" in dashboard_js[guard:index]
+
+    # ── B8-D：日志轮询保留展开记录 ────────────────────────────────────
+    # 先断言行为标记存在（旧实现缺失，这里会直接断言失败），再做结构检查。
+    assert "function logKey(" in dashboard_js
+    assert "expandedLogKeys" in dashboard_js
+    assert "if (!logsLoadingShown)" in dashboard_js
+    assert "document.addEventListener('visibilitychange', onLogsVisibility)" in dashboard_js
+    assert "if (logsTimer !== null) return" in dashboard_js
+    assert "window.clearInterval(logsTimer)" in dashboard_js
+    assert "box.setAttribute('role', 'status')" in dashboard_js
+
+    # AC1：加载态只写一次，且受首载标记保护；后台轮询不清表体。
+    logs_fn = dashboard_js[
+        dashboard_js.index("function loadLogs(") : dashboard_js.index("function logsErrorBox(")
+    ]
+    assert logs_fn.count("rowState('loading', '加载中…', 8)") == 1
+    loading_at = logs_fn.index("rowState('loading', '加载中…', 8)")
+    assert logs_fn.rfind("if (!logsLoadingShown)", 0, loading_at) != -1
+    assert logs_fn.index("logsLoadingShown = true") < loading_at
+    assert "logsLoaded = true" in logs_fn
+
+    # AC5：已有数据时失败只提示，不覆盖表体、不清展开。
+    assert "showLogsError('日志刷新失败：' + err.message)" in logs_fn
+    assert logs_fn.index("if (logsLoaded)") < logs_fn.index("showLogsError(")
+    assert logs_fn.index("if (logsLoaded)") < logs_fn.index(
+        "rowState('error', err.message, 8)"
+    )
+
+    # AC2：稳定行 key = timestamp + session_id + intent（+ trace_id）。
+    key_fn = dashboard_js[
+        dashboard_js.index("function logKey(") : dashboard_js.index("function initLogs(")
+    ]
+    for field in ("entry.timestamp", "entry.session_id", "entry.intent"):
+        assert field in key_fn
+    assert "expandedLogKeys = Object.create(null)" in dashboard_js
+
+    # AC2/AC3：展开只由 key 表决定，筛选重绘不重置它（清空筛选即恢复）。
+    render_fn = dashboard_js[
+        dashboard_js.index("function renderLogs(") : dashboard_js.index(
+            "function toggleLogDetail("
+        )
+    ]
+    assert "expandedLogKeys[key] ? logDetailRow(entry) : ''" in render_fn
+    assert "expandedLogKeys =" not in render_fn
+    assert "delete expandedLogKeys" not in render_fn
+    toggle_fn = dashboard_js[
+        dashboard_js.index("function toggleLogDetail(") : dashboard_js.index("function initOps(")
+    ]
+    assert "expandedLogKeys[key] = true" in toggle_fn
+    assert "delete expandedLogKeys[key]" in toggle_fn
+    init_logs_fn = dashboard_js[
+        dashboard_js.index("function initLogs(") : dashboard_js.index(
+            "function startLogsPolling("
+        )
+    ]
+    assert "filter.addEventListener('input', renderLogs)" in init_logs_fn
+
+    # AC4：document.hidden 暂停；可见时立即拉一次；全文件只有一个 interval。
+    poll_fn = dashboard_js[
+        dashboard_js.index("function startLogsPolling(") : dashboard_js.index(
+            "function stopLogsPolling("
+        )
+    ]
+    assert poll_fn.count("window.setInterval(") == 1
+    assert "}, 3000)" in poll_fn
+    assert "document.hidden" in poll_fn
+    assert "if (logsTimer !== null) return" in poll_fn
+    stop_fn = dashboard_js[
+        dashboard_js.index("function stopLogsPolling(") : dashboard_js.index(
+            "function onLogsVisibility("
+        )
+    ]
+    assert "window.clearInterval(logsTimer)" in stop_fn
+    assert "logsTimer = null" in stop_fn
+    vis_fn = dashboard_js[
+        dashboard_js.index("function onLogsVisibility(") : dashboard_js.index(
+            "function loadLogs("
+        )
+    ]
+    assert "document.hidden" in vis_fn
+    assert "stopLogsPolling()" in vis_fn
+    assert vis_fn.index("startLogsPolling()") < vis_fn.index("loadLogs()")
+    assert dashboard_js.count("window.setInterval(") == 1
+
 
 def test_product_apis_return_empty_shapes(run_dir, log_dir):
     with app_client(app) as client:
