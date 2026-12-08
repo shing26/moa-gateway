@@ -333,14 +333,17 @@ def overview_page() -> str:
     return f"""
 <section class="hero" aria-labelledby="start-heading">
   <p class="eyebrow">moa-gateway · 受治理的仓库交付 Agent</p>
-  <h2 id="start-heading">让 Agent 把仓库改动做完，<br>由人决定能不能推、能不能合。</h2>
-  <p class="hero-lede">面向维护真实仓库的开发者：任务在本机执行，验证用目标仓库自己的门禁；
-     真实交付还要经过推送审批、合并审批与证据留痕。</p>
+  <h2 id="start-heading">Web 这边发起对话任务、回看过程；<br>仓库交付从命令行发起，推送与合并也在那里审批。</h2>
+  <p class="hero-lede">对话任务在本机执行，验证用目标仓库自己的门禁。Web 负责发起对话任务与回看过程；
+     创建仓库交付 Run（<code class="mono">DeliveryRun</code>）以及推送、合并审批都在命令行完成，
+     Web 只展示其过程、证据与审批状态。</p>
+  <p class="hero-lede">在命令行创建交付 Run：<code class="mono">python -m app.cli delivery run</code></p>
   <div class="hero-actions">
     <a class="btn btn-primary" href="/dashboard/chat">开始一个任务</a>
     <a class="btn btn-ghost" href="/dashboard/sessions">回看任务记录</a>
+    <a class="btn btn-ghost" href="/dashboard/product/approvals">审批队列</a>
   </div>
-  <p class="hero-note">Web 只展示任务执行与处理过程；推送与合并需在命令行完成人工审批。</p>
+  <p class="hero-note">Web 只展示任务执行与处理过程；创建 DeliveryRun、推送与合并需在命令行完成人工审批。</p>
 </section>
 
 <section class="start-grid" aria-label="三步开始">
