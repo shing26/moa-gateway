@@ -163,6 +163,26 @@ class RedisConversationStorage:
             self._fallback(exc)
             self._memory[key] = self._slice(self._memory.get(key, []), start, end)
 
+    def lset(self, key: str, index: int, value: str) -> None:
+        """覆盖列表中的一个元素（原地改写，不动其它条目与 TTL）。
+
+        待审批条目在会话历史里是普通列表元素；审批完成后要把它原地换成最终
+        文本，而不是删了重写整段历史——后者在并发追加时会丢条目。
+        """
+        client = self._resolve()
+        if client is None:
+            items = self._memory.get(key, [])
+            if -len(items) <= index < len(items):
+                items[index] = value
+            return
+        try:
+            self._bridge.call(client.lset(key, index, value))
+        except Exception as exc:  # noqa: BLE001 - redis lset：任意后端异常降级改内存副本
+            self._fallback(exc)
+            items = self._memory.get(key, [])
+            if -len(items) <= index < len(items):
+                items[index] = value
+
     def expire(self, key: str, ttl: int) -> None:
         client = self._resolve()
         if client is None:
@@ -205,6 +225,44 @@ class RedisConversationStorage:
         return items[s : e + 1]
 
 
+def _is_pending_review_entry(entry: Any, trace_id: str) -> bool:
+    """这个历史条目是不是某一轮的「待审批输出」占位。
+
+    标记只在管线 REVIEW 分支写入（见 ``ConversationMemory.add_pending``）；
+    普通成功 / 拒绝条目不带 ``pending_review``，因此永远不像审批卡。
+    """
+    return (
+        isinstance(entry, dict)
+        and entry.get("role") == "assistant"
+        and entry.get("pending_review") is True
+        and str(entry.get("trace_id") or "") == str(trace_id)
+    )
+
+
+def _find_pending_index(raw_items: list[Any], trace_id: str) -> int | None:
+    """在已序列化的历史列表里找待审批条目的下标（从最新往回找）。"""
+    for index in range(len(raw_items) - 1, -1, -1):
+        item = raw_items[index]
+        try:
+            entry = json.loads(item) if isinstance(item, (str, bytes, bytearray)) else item
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if _is_pending_review_entry(entry, trace_id):
+            return index
+    return None
+
+
+def _replace_pending_entry(
+    history: list[dict[str, Any]], trace_id: str, replacement: dict[str, str]
+) -> bool:
+    """把内存历史里的待审批条目原地换成最终条目（标记随之消失）。"""
+    for index in range(len(history) - 1, -1, -1):
+        if _is_pending_review_entry(history[index], trace_id):
+            history[index] = replacement
+            return True
+    return False
+
+
 class ConversationMemory:
     def __init__(self, max_turns: int = 10, storage: Any = None) -> None:
         self._max = max_turns
@@ -237,6 +295,72 @@ class ConversationMemory:
         while len(history) > self._max * 2:
             history.pop(0)
             history.pop(0)
+
+    def add_pending(
+        self,
+        session_id: str,
+        user_msg: str,
+        assistant_msg: str,
+        trace_id: str = "",
+    ) -> None:
+        """记下一轮「用户输入 + 待审批草稿 + trace_id」，草稿带挂起标记。
+
+        与 ``add`` 同样是 user + assistant 两条，但 assistant 条目额外带
+        ``pending_review: true`` 与 ``trace_id``：历史接口据此原样返回，前端
+        刷新时能把审批卡重建出来（而不是当成已通过的普通回复）。审批决定落定
+        后由 ``resolve_pending`` 把这一条换成最终文本并摘掉标记。
+        """
+        user_entry = {"role": "user", "content": user_msg}
+        assistant_entry = {
+            "role": "assistant",
+            "content": assistant_msg,
+            "pending_review": True,
+            "trace_id": trace_id,
+        }
+        if self._storage is None:
+            history = self._store[session_id]
+            history.append(user_entry)
+            history.append(assistant_entry)
+            while len(history) > self._max * 2:
+                history.pop(0)
+                history.pop(0)
+            return
+        key = self._storage.key(session_id)
+        self._storage.rpush(key, json.dumps(user_entry))
+        self._storage.rpush(key, json.dumps(assistant_entry))
+        self._storage.ltrim(key, -(self._max * 2), -1)
+        self._storage.expire(key, self._storage.ttl)
+        history = self._store[session_id]
+        history.append(user_entry)
+        history.append(assistant_entry)
+        while len(history) > self._max * 2:
+            history.pop(0)
+            history.pop(0)
+
+    def resolve_pending(
+        self, session_id: str, trace_id: str, assistant_msg: str
+    ) -> bool:
+        """审批落定后把该轮草稿原地换成最终文本，并摘掉挂起标记。
+
+        返回是否真的找到了待审批条目。找不到（记录已被裁剪、过期或本就不属于
+        本会话）时**什么都不改**——重复 / 过期决策因此不会污染历史。
+        """
+        replacement = {"role": "assistant", "content": assistant_msg}
+        if self._storage is None:
+            return _replace_pending_entry(
+                self._store.get(session_id, []), trace_id, replacement
+            )
+        key = self._storage.key(session_id)
+        raw = self._storage.lrange(key, 0, -1)
+        replaced = False
+        index = _find_pending_index(raw, trace_id)
+        if index is not None:
+            self._storage.lset(key, index, json.dumps(replacement))
+            replaced = True
+        mirror = self._store.get(session_id)
+        if mirror is not None:
+            replaced = _replace_pending_entry(mirror, trace_id, replacement) or replaced
+        return replaced
 
     def get_history(self, session_id: str, limit: int = 10) -> list[dict[str, str]]:
         if self._storage is None:

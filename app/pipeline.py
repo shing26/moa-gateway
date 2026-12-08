@@ -195,6 +195,19 @@ class MoAPipeline:
     def set_card_sender(self, sender: Any) -> None:
         self.card_sender = sender
 
+    def _persist_pending_review(self, event: MoAEvent, draft: str) -> None:
+        """记下挂起的一轮（用户输入 + 待审批草稿 + trace_id）到会话历史。
+
+        只在 REVIEW 分支调用：成功与 DENY 路径仍走 ``memory.add`` / 不写历史，
+        条目形状与行为不变。历史组件（``ConversationMemory``）提供 ``add_pending``
+        时写入带 ``pending_review`` 标记的条目；测试桩等不提供该能力的协作方按
+        无操作处理——历史标记是展示层的恢复手段，不能反过来影响审批闭环本身。
+        """
+        add_pending = getattr(self.memory, "add_pending", None)
+        if add_pending is None:
+            return
+        add_pending(event.session_id, event.text, draft, event.trace_id)
+
     @staticmethod
     def _resolve_user_id(event: MoAEvent) -> str:
         raw = getattr(event, "user_id", "") or event.context.get("user_id", "")
@@ -616,6 +629,9 @@ class MoAPipeline:
                 applicant=user_id, reason=verdict.reason,
             )
             self.engine.session_store.store_hitl(event.session_id, hitl_request)
+            # 挂起输出不能悄悄丢掉：连同用户输入与 trace_id 写进会话历史，刷新后
+            # 由前端按 pending_review 重建审批卡（普通成功/拒绝条目形状不变）。
+            self._persist_pending_review(event, raw_output)
             await self.engine.handle_event(MoAEvent(
                 trace_id=event.trace_id, event=FsmEvent.NEEDS_HUMAN,
                 session_id=event.session_id, text=event.text,

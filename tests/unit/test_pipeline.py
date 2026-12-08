@@ -11,6 +11,7 @@ from app.evaluator.evaluator import EvalResult
 from app.fsm.state_machine import Event as FsmEvent
 from app.guard.guard_service import GuardService
 from app.guard.rbac import GuardianAction, GuardVerdict
+from app.memory import ConversationMemory
 from app.models.events import MoAEvent, new_trace_id
 from app.outbound.adapter import ResponseAdapter
 from app.pipeline import MoAPipeline
@@ -409,6 +410,56 @@ async def test_review_request_records_applicant_and_reason(monkeypatch):
     assert stored is not None
     assert stored.applicant == "ou_applicant"
     assert stored.reason, "事由（命中原因）不能为空"
+
+
+@pytest.mark.asyncio
+async def test_review_path_persists_pending_history(monkeypatch):
+    """AC1：REVIEW 挂起的一轮要写进会话历史，草稿带 pending_review 与 trace_id。
+
+    用真实的 ``ConversationMemory`` 断言历史形状，而不是只看调用记录：刷新后
+    前端拿到的就是这份 ``get_history`` 输出。
+    """
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "hitl_enabled", True)
+    patch_agents(monkeypatch, PolicyOutputAgent("优惠价只要 99 元"))
+    memory = ConversationMemory()
+    engine = Engine()
+    p = make_pipeline(engine=engine, memory=memory, guard=GuardService())
+    event = make_event(text="给我一份报价", session_id="s-pending")
+    result = await p.run(event, channel="test", target="s1")
+
+    assert result.status == "pending_review"
+    history = memory.get_history("s-pending")
+    assert [e for e in history if e["role"] == "user"] == [
+        {"role": "user", "content": "给我一份报价"}
+    ]
+    pending = [e for e in history if e.get("pending_review") is True]
+    assert len(pending) == 1
+    assert pending[0]["role"] == "assistant"
+    assert pending[0]["trace_id"] == result.trace_id
+    assert pending[0]["content"] == "优惠价只要 99 元"
+    # 草稿没有被伪装成已通过的普通回复：普通 assistant 条目里没有它。
+    assert [
+        e for e in history if e["role"] == "assistant" and "pending_review" not in e
+    ] == []
+
+
+@pytest.mark.asyncio
+async def test_success_path_history_has_no_pending_marker(monkeypatch):
+    """AC1：成功路径的历史条目形状不变——不带 pending_review / trace_id。"""
+    patch_agents(monkeypatch, OkAgent())
+    memory = ConversationMemory()
+    p = make_pipeline(memory=memory)
+    result = await p.run(
+        make_event(text="hello", session_id="s-ok"), channel="test", target="s1"
+    )
+
+    assert result.status == "ok"
+    assert memory.get_history("s-ok") == [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "agent reply"},
+    ]
 
 
 @pytest.mark.asyncio
