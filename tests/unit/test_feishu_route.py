@@ -685,3 +685,125 @@ async def test_t9_other_execution_errors_still_return_500(monkeypatch) -> None:
     assert sender.updates == []
     assert store.get(record.identity).state == MergeState.AWAITING_APPROVAL.value
     assert audits == []
+
+
+async def _push_session_to_suspended(session_id: str, trace_id: str) -> None:
+    """把会话推到 SUSPENDED，好让 ``decide_hitl`` 不是「已失效」分支。"""
+    from app.fsm.state_machine import Event as FsmEvent
+    from app.models.events import MoAEvent
+
+    await feishu_route.engine.handle_event(MoAEvent(
+        trace_id=trace_id, event=FsmEvent.MESSAGE_RECEIVED,
+        session_id=session_id, text="", context={},
+    ))
+    await feishu_route.engine.handle_event(MoAEvent(
+        trace_id=trace_id, event=FsmEvent.NEEDS_HUMAN,
+        session_id=session_id, text="", context={},
+    ))
+
+
+def _pending_memory(session_id: str, user_text: str, draft: str, trace_id: str):
+    """真实 ConversationMemory，预置一轮带 pending_review 标记的待审批历史。"""
+    from app.memory import ConversationMemory
+
+    memory = ConversationMemory()
+    memory.add_pending(session_id, user_text, draft, trace_id)
+    return memory
+
+
+@pytest.mark.asyncio
+async def test_hitl_approve_writes_final_text_back_to_history(monkeypatch) -> None:
+    """AC3：飞书 approve 落定后写回，历史以送达的最终文本回到正常条目。"""
+    from app.config import settings
+    from app.engine import HitlRequest
+
+    monkeypatch.setattr(settings, "hitl_approver_ids", ("ou_allowed",))
+    session_id, trace_id = "fh-approve", "fh-approve-trace"
+    memory = _pending_memory(session_id, "请给我结果", "待审批草稿", trace_id)
+    monkeypatch.setattr(feishu_route, "memory", memory)
+
+    store = feishu_route.engine.session_store
+    store.store_hitl(session_id, HitlRequest(
+        session_id=session_id, trace_id=trace_id, agent_output="最终输出",
+        intent="coding", agent_name="coder", channel="feishu", target="chat",
+    ))
+    await _push_session_to_suspended(session_id, trace_id)
+
+    try:
+        await feishu_route._process_hitl_card(
+            "approve", trace_id, session_id, "ou_allowed"
+        )
+    finally:
+        store.remove_hitl(trace_id)
+
+    history = memory.get_history(session_id)
+    assert [e for e in history if e.get("pending_review") is True] == []
+    assert history == [
+        {"role": "user", "content": "请给我结果"},
+        {"role": "assistant", "content": "最终输出"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_hitl_reject_writes_rejection_text_back_to_history(monkeypatch) -> None:
+    """AC3：飞书 reject 落定后写回，拒绝文案与 Web 审批逐字一致。"""
+    from app.config import settings
+    from app.engine import HitlRequest
+
+    monkeypatch.setattr(settings, "hitl_approver_ids", ("ou_allowed",))
+    session_id, trace_id = "fh-reject", "fh-reject-trace"
+    memory = _pending_memory(session_id, "请给我结果", "待审批草稿", trace_id)
+    monkeypatch.setattr(feishu_route, "memory", memory)
+
+    store = feishu_route.engine.session_store
+    store.store_hitl(session_id, HitlRequest(
+        session_id=session_id, trace_id=trace_id, agent_output="最终输出",
+        intent="coding", agent_name="coder", channel="feishu", target="chat",
+    ))
+    await _push_session_to_suspended(session_id, trace_id)
+
+    try:
+        await feishu_route._process_hitl_card(
+            "reject", trace_id, session_id, "ou_allowed"
+        )
+    finally:
+        store.remove_hitl(trace_id)
+
+    history = memory.get_history(session_id)
+    assert [e for e in history if e.get("pending_review") is True] == []
+    assert history == [
+        {"role": "user", "content": "请给我结果"},
+        {"role": "assistant", "content": "已拒绝，输出已按你的选择丢弃"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_hitl_expired_does_not_write_back_history(monkeypatch) -> None:
+    """AC3：``expired`` 分支不写回——历史保持原样（草稿仍带标记）。"""
+    from app.config import settings
+    from app.engine import HitlRequest
+
+    monkeypatch.setattr(settings, "hitl_approver_ids", ("ou_allowed",))
+    session_id, trace_id = "fh-expired", "fh-expired-trace"
+    memory = _pending_memory(session_id, "过期问题", "过期草稿", trace_id)
+    monkeypatch.setattr(feishu_route, "memory", memory)
+
+    store = feishu_route.engine.session_store
+    store.store_hitl(session_id, HitlRequest(
+        session_id=session_id, trace_id=trace_id, agent_output="最终输出",
+        intent="coding", agent_name="coder", channel="feishu", target="chat",
+    ))
+    # 不推 FSM：模拟重启后会话状态已丢 → decide_hitl 判 expired
+    feishu_route.engine.reset_session(session_id)
+    before = memory.get_history(session_id)
+
+    try:
+        await feishu_route._process_hitl_card(
+            "approve", trace_id, session_id, "ou_allowed"
+        )
+    finally:
+        store.remove_hitl(trace_id)
+
+    assert memory.get_history(session_id) == before
+    assert [e for e in memory.get_history(session_id) if e.get("pending_review") is True]
+

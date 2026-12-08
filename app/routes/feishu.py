@@ -21,6 +21,7 @@ from app.deps import (
     adapter,
     delivery_run_store,
     engine,
+    memory,
     merge_store,
     pipeline,
 )
@@ -222,9 +223,24 @@ async def _process_hitl_card(
         # 这是"单次决策"的代价：与之相比重复送达是更坏的语义。
         if action == "approve":
             adapted = adapter.adapt(hitl.agent_output, channel=hitl.channel, target=hitl.target)
-            body = "✅ 已批准，以下是输出：\n" + (adapted.text or hitl.agent_output)
+            final_text = adapted.text or hitl.agent_output
+            body = "✅ 已批准，以下是输出：\n" + final_text
         else:
+            final_text = "已拒绝，输出已按你的选择丢弃"
             body = "❌ 已拒绝，输出已按你的选择丢弃"
+        # 聊天 HITL 决策已落定：把该轮待审批草稿原地换成最终文本并摘掉
+        # pending_review 标记。此前只有 Dashboard Web 审批会写回，飞书会话的
+        # 草稿因此永久残留，还会持续进入后续轮次的模型上下文。写回是旁路：
+        # 失败只告警，不能影响已生效的审批闭环与送达。
+        try:
+            memory.resolve_pending(
+                hitl.session_id or session_id, trace_id or hitl_id, final_text
+            )
+        except Exception:  # noqa: BLE001 - 历史写回旁路：失败只告警，审批结果已经生效
+            logger.warning(
+                "feishu hitl history write-back failed session=%s trace=%s",
+                hitl.session_id or session_id, hitl_id, exc_info=True,
+            )
         duration_ms = round((time.time() - started) * 1000, 1)
         await log_request(
             None, 200, duration_ms, session_id=session_id,

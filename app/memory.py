@@ -379,6 +379,35 @@ class ConversationMemory:
             self._store[session_id] = list(history)
         return history
 
+    def get_model_history(
+        self, session_id: str, limit: int = 10
+    ) -> list[dict[str, str]]:
+        """LLM 上下文的「模型视图」：只留 ``role`` / ``content``，且不含待审批草稿。
+
+        与 ``get_history`` 的分工是刻意分开的：
+
+        * ``get_history`` 是**展示/恢复视图**，原样返回库里的条目（含
+          ``pending_review`` / ``trace_id``），历史接口与前端刷新据此重建审批卡，
+          返回形状不能变；
+        * 本方法只给模型用。未通过审批的草稿不是「助手已经说过的话」，把它原样
+          塞进 messages 会让模型把被拦截的输出当成既定事实；附加的
+          ``pending_review`` / ``trace_id`` 也不是 OpenAI 兼容端点认识的字段。
+          待审批条目整条剔除，但同一轮的 **user 条目保留**——用户确实问过，
+          连问题一起丢会让会话语义断裂。
+
+        正常历史（不含待审批条目）投影后与 ``get_history`` 逐条相等；顺序和
+        ``limit`` 语义都沿用 ``get_history``。
+        """
+        history = self.get_history(session_id, limit=limit)
+        projected: list[dict[str, str]] = []
+        for entry in history:
+            if not isinstance(entry, dict) or entry.get("pending_review") is True:
+                continue
+            projected.append(
+                {"role": entry.get("role", ""), "content": entry.get("content", "")}
+            )
+        return projected
+
     def list_sessions(self) -> list[str]:
         sessions = set(self._store.keys())
         if self._storage is not None:
