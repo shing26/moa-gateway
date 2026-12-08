@@ -135,6 +135,29 @@ def test_chat_error_paths_replace_pending_bubble() -> None:
     assert 'class="chat-error" role="alert"' in js
 
 
+def test_chat_history_rebuilds_pending_review_card() -> None:
+    """AC4/AC6c：历史渲染识别 pending_review 并用该条 trace_id 重建审批卡；
+    普通条目仍走原来的普通气泡渲染。"""
+    js = _chat_js()
+    render_history = js.split("function renderHistory", 1)[1].split(
+        "function renderHistoryError", 1
+    )[0]
+    assert "item.pending_review === true" in render_history
+    assert "item.trace_id" in render_history
+    assert "renderPendingReview(pendingBubble, item.content, item.trace_id" in (
+        render_history
+    )
+    # 普通条目渲染与现状一致（同一行 addMessage 调用仍在）。
+    assert (
+        "addMessage(item.role === 'user' ? 'user' : 'assistant', item.content);"
+        in render_history
+    )
+    # 实时审批卡结构不变：令牌输入 + 核准 / 驳回。
+    assert "chat-approval-token" in js
+    assert "chat-approve-btn" in js
+    assert "chat-reject-btn" in js
+
+
 def test_sev_badge_has_no_inline_style() -> None:
     """AC4：严重度徽标改用类名 + token，不再输出行内色。"""
     from app.rendering.dashboard_html import sev_badge

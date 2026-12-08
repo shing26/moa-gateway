@@ -216,6 +216,17 @@ async def dashboard_chat_hitl_decide(
             text = adapted.text or hitl.agent_output
         else:
             text = "已拒绝，输出已按你的选择丢弃"
+        # 决策落定后把该轮草稿换成最终文本并摘掉 pending_review 标记：刷新后
+        # 不再重建审批卡。approve 用与返回值同一份最终文本，reject 用拒绝文案
+        # （被拒输出不得留成正常历史）。找不到条目时是无操作——重复决策在这
+        # 之前已被 409 拦住，过期决策在上面的 expired 分支提前返回。
+        try:
+            memory.resolve_pending(hitl.session_id or sid, trace_id or hitl_id, text)
+        except Exception:  # noqa: BLE001 - 历史写回旁路：失败只告警，审批结果已经生效
+            logger.warning(
+                "web hitl history write-back failed session=%s trace=%s",
+                hitl.session_id or sid, hitl_id, exc_info=True,
+            )
         await log_request(
             request, 200, duration_ms, session_id=sid,
             agent_name=hitl.agent_name, intent=hitl.intent,
