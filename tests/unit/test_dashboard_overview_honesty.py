@@ -28,15 +28,17 @@ def _hero_actions() -> str:
     return hero[start:end]
 
 
-def test_hero_heading_stops_promising_web_delivery():
+def test_hero_region_stops_promising_web_delivery():
     hero = _hero()
     start = hero.index('id="start-heading"')
     heading = hero[start : hero.index("</h2>", start)]
     # 标题改说 Web 能做的事，并把交付交给命令行
     assert "Web" in heading
     assert "命令行" in heading
-    assert "能不能推" not in heading
-    assert "能不能合" not in heading
+    # 「能不能推 / 能不能合」在整个 hero 区都不许出现：写回 lede 或
+    # hero-note 同样会让读者以为 Web 能完成交付，测试必须钉住整个区域。
+    assert "能不能推" not in hero
+    assert "能不能合" not in hero
 
 
 def test_hero_names_the_cli_entrypoint_in_monospace():
