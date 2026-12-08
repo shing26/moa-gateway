@@ -306,3 +306,12 @@ PR #90（`merge 1472218`，篡改 bundle 哈希在任何远端/工作区活动�
 
 **仍然不能据此宣称的**：样本量 1；同一操作者；同一台机器。issue #95（多轮评测）与
 issue #26（远程/第二操作者审批回写）落地之前，不能说「可交付的产品」。
+
+## Eval 台账（2026-12-08 起）
+
+评测跑批独立记账，不占用上方 ADR-033 的「累计 10 个真实交付」名额；一行对应一次完整跑批，
+绑定报告、测量 HEAD 与独立验收结论。
+
+| # | 日期 | 报告 | 范围 | 主读数（Wilson 95%） | 排除 | 证据 |
+|---|---|---|---|---|---|---|
+| 1 | 2026-12-08 | `docs/acceptance/eval-multiround-v1.md` + `evals/reports/eval-multiround-v1-clean.json` | issue #180：26 case × K=3 = 78 行，`nvidia/nemotron-3.5-super-vl-120b-a12b` | live 24/49 = 49.0% [0.3557, 0.6253]；gate_state 15/15 = 100% [0.7961, 1.0] | `excluded.infra = 14`（failed 5 + infra_error 5 + needs_human 4），unscored 0、duplicates 0 | 测量 HEAD `4878ea2`；AC9 定稿 `0f5269b`；独立 Verifier 两轮 PASS |
