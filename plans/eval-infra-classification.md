@@ -38,7 +38,9 @@
 `bundle is null` 能分开「死在 bundle 之前的环境失败」与「真实交付失败」。判不了宁可
 当测量行，不能静默丢分母。
 
-## 归类口径（修订 3，2026-12-08）：AC9 needs_human
+## 归类口径（修订 3.1，2026-12-08）：AC9 needs_human
+
+修订 3.1 只改判据首句的措辞，行为不变；谓词自 `1e6fd1b` 起已实现并验收。
 
 ### 证据：78 行报告中的全部 needs_human（13 行）
 
@@ -73,8 +75,9 @@ gate oracle。
 
 ### AC9（冻结）
 
-`state == "needs_human"` 时，只有能判定「原因属于基础设施且没有可用的模型/门禁结论」
-才进入 `excluded["infra"]`。可判定的形状只有两种：
+`state == "needs_human"` 时，只有能判定「原因是基础设施，且没有任何可用于判 P/F 的
+模型/门禁结论（bundle 缺失导致的 l0 全 false 不算结论）」才进入 `excluded["infra"]`。
+可判定的形状只有两种：
 
 1. `failure.code == "preflight_failed"`，且 `failure.message` 含 transport/timeout
    错误标记（大小写不敏感）：`ConnectTimeout`、`ConnectError`、`ReadTimeout`、
@@ -133,6 +136,10 @@ ConnectTimeout）与 `biz-070` r1（infra_error）。`bnd-empty-diff` 与
 只改 `plans/eval-infra-classification.md`、`eval/aggregate.py`、
 `tests/unit/test_eval_aggregate.py`。`scripts/run_eval_baseline.py`、`evals/reports/*.json`
 与 `docs/acceptance/eval-multiround-v1.md` 在本次修订中不动。
+
+AC9 的审计范围是 `5de0227..1e6fd1b`。`docs/acceptance/eval-multiround-v1.md` 是
+`5de0227` 的独立交付物（评测报告），落在 `4878ea2..1e6fd1b` 的 diff 里只是因为起点
+更早；它不是 AC9 代码改动的一部分。
 
 ## Allowed paths
 
