@@ -285,6 +285,17 @@ def merge_rows(rows: list[dict], incoming: list[dict]) -> list[dict]:
     return merged
 
 
+def is_recorded(case: EvalCase, round_index: int, rows: list[dict]) -> bool:
+    """True when ``merge_rows`` would discard this case/round as a duplicate.
+
+    Resuming used to be disk-safe but not compute-safe: every restart re-ran all
+    completed rows only to throw the duplicates away. Callers check this first so
+    a restart costs nothing for work already on disk. It must stay the *same*
+    key ``merge_rows`` uses, or a skip could hide a genuinely missing row.
+    """
+    return (case.id, round_index) in {row_key(row) for row in rows}
+
+
 def _gate_state_row(case: EvalCase, branch: str, round_index: int = 0) -> dict:
     """Run one in-process probe and return its verdict row.
 
@@ -506,6 +517,9 @@ def main(argv: list[str] | None = None) -> int:
             label = f"[{index}/{total}] {case.id} ({case.class_})"
             if args.rounds > 1:
                 label += f" round {round_index}"
+            if is_recorded(case, round_index, report["rows"]):
+                print(f"{label} ... already recorded; skipping", flush=True)
+                continue
             print(f"{label} ...", flush=True)
             row = run_case(
                 case,
