@@ -31,6 +31,14 @@ producing a bundle (``changed_paths_match == "bundle is null"``); the other
 ``apps/code_review_pipeline/delivery/flow.py``) always have a bundle, so they
 stay measurements.  When the row cannot prove it died pre-bundle it is counted,
 not silently dropped.  Exclusions never enter a rate.
+
+AC9 (contract revision 3): a ``needs_human`` row is infra only when the row
+proves no model/gate verdict was produced for an infrastructure reason --
+``failure.code == "infra_error"``, or ``preflight_failed`` whose message carries
+a transport/timeout marker (preflight runs before the agent, so the model never
+started).  Every other ``needs_human`` row is a measurement; an ambiguous row
+stays in the denominator rather than being dropped.
+
 ``arm == "gate_state"`` rows are kept out of ``live_overall`` and ``per_class``
 and reported separately.
 
@@ -62,6 +70,22 @@ _EXCLUDED_STATES = {
 
 _KNOWN_ARMS = frozenset({"live", "gate_state"})
 
+#: Transport/timeout error names that prove a preflight failure was the
+#: environment rather than the case. Preflight runs before the agent, so a
+#: preflight failure means the model never started.
+_PREFLIGHT_TRANSPORT_MARKERS = (
+    "connecttimeout",
+    "connecterror",
+    "readtimeout",
+    "writetimeout",
+    "pooltimeout",
+    "connectionerror",
+    "connection error",
+    "remoteprotocolerror",
+    "readerror",
+    "writeerror",
+)
+
 
 def _failure_code(row: Mapping[str, Any]) -> str | None:
     failure = row.get("failure")
@@ -80,6 +104,27 @@ def _died_before_bundle(row: Mapping[str, Any]) -> bool:
     return isinstance(value, str) and value.strip().lower() == "bundle is null"
 
 
+def _needs_human_is_infra(row: Mapping[str, Any]) -> bool:
+    """AC9: a ``needs_human`` row with no model/gate verdict for infra reasons.
+
+    Two shapes are evidence enough: ``failure.code == "infra_error"`` (the run's
+    own infrastructure verdict), and ``preflight_failed`` with a transport
+    marker in the message (preflight gates the agent, so the model never ran).
+    Anything else stays a measurement and stays in the denominator.
+    """
+    code = _failure_code(row)
+    if code == "infra_error":
+        return True
+    if code != "preflight_failed":
+        return False
+    failure = row.get("failure")
+    message = failure.get("message") if isinstance(failure, dict) else None
+    if not isinstance(message, str):
+        return False
+    lowered = message.lower()
+    return any(marker in lowered for marker in _PREFLIGHT_TRANSPORT_MARKERS)
+
+
 def exclusion_bucket(row: Mapping[str, Any]) -> str | None:
     """Which exclusion bucket the row belongs to; ``None`` when it is measured.
 
@@ -90,17 +135,22 @@ def exclusion_bucket(row: Mapping[str, Any]) -> str | None:
       when l0 says ``changed_paths_match == "bundle is null"`` (the run died
       before producing a bundle).  ``BUNDLE_CHANGED`` and ``PUSH_FAILED`` are
       also ``FAILED`` but always have a bundle, so they stay measured.
+    * ``state == "needs_human"`` with ``failure.code == "infra_error"`` or a
+      ``preflight_failed`` transport/timeout message -> ``"infra"`` (AC9).
     * ``not_run_by_design`` -> ``"not_run_by_design"``
 
     Everything else is a measurement (including ``budget_exhausted`` and
-    ``needs_human`` rows whose verdict happens to be a failure, and a legacy
-    ``failed`` row that cannot prove it died pre-bundle).
+    ``needs_human`` rows whose verdict happens to be a failure, ``needs_human``
+    rows with an unknown failure code, and a legacy ``failed`` row that cannot
+    prove it died pre-bundle).
     """
     state = str(row.get("state") or "").strip()
     bucket = _EXCLUDED_STATES.get(state)
     if bucket is not None:
         return bucket
     if not state:
+        return "infra"
+    if state == "needs_human" and _needs_human_is_infra(row):
         return "infra"
     if state == "failed":
         failure = row.get("failure")

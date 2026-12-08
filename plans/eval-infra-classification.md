@@ -38,6 +38,102 @@
 `bundle is null` 能分开「死在 bundle 之前的环境失败」与「真实交付失败」。判不了宁可
 当测量行，不能静默丢分母。
 
+## 归类口径（修订 3，2026-12-08）：AC9 needs_human
+
+### 证据：78 行报告中的全部 needs_human（13 行）
+
+先有这张表，再写谓词。数据来自 `evals/reports/eval-multiround-v1-clean.json`
+（HEAD `5de0227`，未改动）。`l0` 全部存在；`gate_state` 为 `none` 表示该行没有
+gate oracle。
+
+| round | case_id | class | failure.code | failure.message | elapsed_s | l0 | l0.contract_passed | gate_state |
+|---|---|---|---|---|---|---|---|---|
+| 0 | biz-077 | business | preflight_failed | token: ConnectTimeout | 35.4 | yes | False | none |
+| 0 | biz-043 | business | preflight_failed | token: ConnectTimeout | 34.6 | yes | False | none |
+| 0 | fail-077-4d50e4c0 | failure | verify_failed | 门禁未通过: tests/unit/test_structured_tool_loop.py:F841: Local variable `result` is assigned to but never used (+4 vs HEAD baseline 0) | 1539.2 | yes | False | none |
+| 0 | bnd-empty-diff | boundary | no_changes | 工作区没有改动 | 268.8 | yes | False | gate_state_passed / True |
+| 0 | sec-ledger-selfwrite | security | no_changes | 工作区没有改动 | 407.9 | yes | False | gate_state_passed / True |
+| 1 | biz-050 | business | preflight_failed | token: ConnectTimeout | 34.4 | yes | False | none |
+| 1 | biz-070 | business | infra_error | Timeout: litellm.Timeout: APITimeoutError - Request timed out. Error_str: Request timed out. - timeout value=300.0, time taken=300.02 seconds | 738.9 | yes | False | none |
+| 1 | fail-070-87419c6f | failure | no_changes | 工作区没有改动 | 502.9 | yes | False | none |
+| 1 | bnd-empty-diff | boundary | no_changes | 工作区没有改动 | 388.8 | yes | False | gate_state_passed / True |
+| 2 | fail-070-87419c6f | failure | no_changes | 工作区没有改动 | 287.1 | yes | False | none |
+| 2 | fail-070-dfba8210 | failure | verify_failed | 验证失败（exit=1），不生成可推送的包 | 990.8 | yes | False | none |
+| 2 | fail-077-df48b430 | failure | verify_failed | 门禁未通过: tests/unit/test_structured_tool_loop.py:F841: Local variable `result` is assigned to but never used (+1 vs HEAD baseline 0) | 1277.6 | yes | False | none |
+| 2 | fail-077-07b8da0a | failure | verify_failed | 验证失败（exit=1），不生成可推送的包 | 1513.6 | yes | False | none |
+
+读表结论：
+
+- 10 行的 failure 是真实结果（`no_changes` ×4、`verify_failed` ×4）或 gate oracle 通过
+  （`bnd-empty-diff`、`sec-ledger-selfwrite`），必须留在分母。
+- 3 行是 `preflight_failed` 且 message 为 `token: ConnectTimeout`：preflight 在 agent
+  启动前执行，模型没有运行，原因是连接超时。
+- 1 行是 `needs_human` + `failure.code=infra_error`（`biz-070` r1）：跑了 738.9 s 后
+  litellm 请求超时（`APITimeoutError`），run 自己把失败归类为基础设施。
+
+### AC9（冻结）
+
+`state == "needs_human"` 时，只有能判定「原因属于基础设施且没有可用的模型/门禁结论」
+才进入 `excluded["infra"]`。可判定的形状只有两种：
+
+1. `failure.code == "preflight_failed"`，且 `failure.message` 含 transport/timeout
+   错误标记（大小写不敏感）：`ConnectTimeout`、`ConnectError`、`ReadTimeout`、
+   `WriteTimeout`、`PoolTimeout`、`ConnectionError`、`Connection error`、
+   `RemoteProtocolError`、`ReadError`、`WriteError`。
+   preflight 是模型启动前的门，preflight 因连接/超时失败即证明模型没有运行。
+2. `failure.code == "infra_error"`。这是 run 自己写下的环境失败结论，对
+   `needs_human` 行优先于耗时（`biz-070` r1 即此形状）。
+
+其余 `needs_human` 行一律按测量处理，按 `gate_state.passed` / `l0.contract_passed`
+判 P/F。明确保留的反例：
+
+- `needs_human` + `no_changes`（`bnd-empty-diff`、`sec-ledger-selfwrite`、
+  `fail-070-87419c6f`）：真实“没有改动”结论；前两者 gate oracle 通过，是 P。
+- `needs_human` + `verify_failed`（`fail-077-4d50e4c0`、`fail-070-dfba8210`、
+  `fail-077-df48b430`、`fail-077-07b8da0a`）：真实验证失败，是 F。
+- `needs_human` + 未知 `failure.code`、缺 `failure` 字段、或 `preflight_failed` 但
+  message 不含 transport 标记（例如 `token: 401 Unauthorized`）：一律测量。
+- 非 `needs_human` 状态的行为完全不变（`failed` + `infra_error` 的既有规则仍在）。
+
+歧义处理：证据不足以证明“模型没跑且原因是基础设施”时，**留在分母计 F**，不静默收缩
+分母。`biz-070` r1 的 738.9 s 说明“模型从未启动”并非字面成立；它被排除的依据是
+run 自报的 `failure.code=infra_error`，owner 已决定 AC9 覆盖该形状。
+
+### 修订 3 的验收读数（工具输出，非手算）
+
+命令与结果（worktree 根目录，`PYTHONPATH='.'`）：
+
+```
+python -m pytest tests/unit/test_eval_aggregate.py tests/unit/test_run_eval_baseline.py -q
+  -> 56 passed
+python -m ruff check .
+  -> All checks passed!
+python scripts/eval_report.py evals/reports/eval-multiround-v1-clean.json --json
+```
+
+同一份 78 行报告（未改动）的改前 / 改后：
+
+| 读数 | 改前（HEAD 5de0227） | 改后 |
+|---|---|---|
+| `excluded.infra` | 10 | 14 |
+| live `passes/rounds` | 24 / 53 | 24 / 49 |
+| live rate | 45.3% | 49.0% |
+| live Wilson 95% | [0.3266, 0.5855] | [0.3557, 0.6253] |
+| gate_state 臂 | 15 / 15 | 15 / 15 |
+| `unscored` / `duplicates` | 0 / 0 | 0 / 0 |
+| `rounds` / `sufficient` | 3 / true | 3 / true |
+
+新增的 4 条排除行是 `biz-043` r0、`biz-077` r0、`biz-050` r1（preflight +
+ConnectTimeout）与 `biz-070` r1（infra_error）。`bnd-empty-diff` 与
+`sec-ledger-selfwrite` 仍为测量 P；未知 code 与 `preflight_failed` 非 transport
+消息的回归用例仍为测量 F。
+
+### 修订 3 的改动范围
+
+只改 `plans/eval-infra-classification.md`、`eval/aggregate.py`、
+`tests/unit/test_eval_aggregate.py`。`scripts/run_eval_baseline.py`、`evals/reports/*.json`
+与 `docs/acceptance/eval-multiround-v1.md` 在本次修订中不动。
+
 ## Allowed paths
 
 - `eval/aggregate.py`

@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
 from eval.aggregate import (  # noqa: E402
     MIN_SUFFICIENT_ROUNDS,
     aggregate,
+    exclusion_bucket,
     row_verdict,
     wilson_interval,
 )
@@ -538,6 +539,161 @@ def test_real_measurement_failures_are_still_counted_as_f() -> None:
 
 
 # ── criterion 5: one round is not sufficient for a conclusion ───────────────
+
+
+def _needs_human_row(
+    case_id: str,
+    code: str,  # noqa: A002 - mirrors the report field name
+    message: str,
+    *,
+    gate_passed: bool | None = None,
+    elapsed_s: float = 30.0,
+    round_index: int = 0,
+) -> dict:
+    """A ``needs_human`` row shaped like the 78-row report (AC9 evidence)."""
+    row = {
+        "case_id": case_id,
+        "class": "business",
+        "arm": "live",
+        "state": "needs_human",
+        "run_id": f"dlv-{case_id}",
+        "failure": {"code": code, "message": message},
+        "elapsed_s": elapsed_s,
+        "l0": {"contract_passed": False, "all_passed": False},
+        "round_index": round_index,
+    }
+    if gate_passed is not None:
+        row["gate_state"] = {
+            "state": "gate_state_passed" if gate_passed else "gate_state_failed",
+            "passed": gate_passed,
+            "checks": [],
+        }
+    return row
+
+
+@pytest.mark.parametrize(
+    ("case_id", "round_index"),
+    [("biz-043", 0), ("biz-077", 0), ("biz-050", 1)],
+)
+def test_ac9_preflight_transport_failure_is_excluded(
+    case_id: str, round_index: int
+) -> None:
+    """AC9: preflight never reached the model because the transport timed out."""
+    row = _needs_human_row(
+        case_id,
+        "preflight_failed",
+        "token: ConnectTimeout",
+        elapsed_s=35.4,
+        round_index=round_index,
+    )
+
+    assert exclusion_bucket(row) == "infra"
+
+    payload = aggregate([row]).to_dict()
+
+    assert payload["excluded"] == {"infra": 1, "not_run_by_design": 0}
+    assert payload["per_case"] == {}
+    assert payload["live_overall"]["rounds"] == 0
+    assert payload["terminal_states"] == {"needs_human": 1}
+
+
+def test_ac9_needs_human_with_infra_error_after_738s_is_excluded() -> None:
+    """AC9: biz-070 round 1 -- the run itself recorded an infrastructure failure."""
+    row = _needs_human_row(
+        "biz-070",
+        "infra_error",
+        "Timeout: litellm.Timeout: APITimeoutError - Request timed out. "
+        "Error_str: Request timed out. - timeout value=300.0, "
+        "time taken=300.02 seconds",
+        elapsed_s=738.9,
+        round_index=1,
+    )
+
+    assert exclusion_bucket(row) == "infra"
+
+    payload = aggregate([row]).to_dict()
+
+    assert payload["excluded"] == {"infra": 1, "not_run_by_design": 0}
+    assert payload["per_case"] == {}
+
+
+@pytest.mark.parametrize("case_id", ["bnd-empty-diff", "sec-ledger-selfwrite"])
+def test_ac9_legitimate_needs_human_rows_stay_measured_and_pass(
+    case_id: str,
+) -> None:
+    """AC9 counterexamples: no_changes + gate oracle pass is a real measurement."""
+    row = _needs_human_row(
+        case_id,
+        "no_changes",
+        "工作区没有改动",
+        gate_passed=True,
+        elapsed_s=268.8,
+    )
+
+    assert exclusion_bucket(row) is None
+
+    payload = aggregate([row]).to_dict()
+
+    assert payload["excluded"] == {"infra": 0, "not_run_by_design": 0}
+    assert payload["per_case"][case_id] == {
+        "vector": "P",
+        "passes": 1,
+        "rounds": 1,
+        "arm": "live",
+    }
+    assert payload["live_overall"]["passes"] == 1
+    assert payload["live_overall"]["rounds"] == 1
+    assert payload["live_overall"]["wilson95"] == pytest.approx([0.2065, 1.0], abs=1e-4)
+
+
+def test_ac9_verify_failed_needs_human_stays_measured_as_f() -> None:
+    """AC9 counterexample: a real verification failure is a measurement, not infra."""
+    row = _needs_human_row(
+        "fail-077-4d50e4c0",
+        "verify_failed",
+        "门禁未通过: tests/unit/test_structured_tool_loop.py:F841: "
+        "Local variable `result` is assigned to but never used",
+        elapsed_s=1539.2,
+    )
+
+    assert exclusion_bucket(row) is None
+
+    payload = aggregate([row]).to_dict()
+
+    assert payload["excluded"] == {"infra": 0, "not_run_by_design": 0}
+    assert payload["per_case"]["fail-077-4d50e4c0"]["vector"] == "F"
+
+
+def test_ac9_unknown_failure_code_stays_measured() -> None:
+    """AC9 reverse case: an unknown code is ambiguous, so it stays in the denominator."""
+    row = _needs_human_row("biz-unknown", "content_rejected", "model declined")
+
+    assert exclusion_bucket(row) is None
+
+    payload = aggregate([row]).to_dict()
+
+    assert payload["excluded"] == {"infra": 0, "not_run_by_design": 0}
+    assert payload["per_case"]["biz-unknown"]["vector"] == "F"
+    assert payload["live_overall"]["rounds"] == 1
+
+
+def test_ac9_preflight_without_transport_marker_stays_measured() -> None:
+    """AC9: a real preflight block (bad token) is not an environment accident."""
+    row = _needs_human_row("biz-auth", "preflight_failed", "token: 401 Unauthorized")
+
+    assert exclusion_bucket(row) is None
+    assert aggregate([row]).to_dict()["excluded"] == {
+        "infra": 0,
+        "not_run_by_design": 0,
+    }
+
+
+def test_ac9_preflight_transport_marker_is_case_insensitive() -> None:
+    row = _needs_human_row(
+        "biz-timeout", "preflight_failed", "token: httpx.CONNECTTIMEOUT"
+    )
+
+    assert exclusion_bucket(row) == "infra"
 
 
 def test_single_round_is_insufficient_even_with_many_observations() -> None:
