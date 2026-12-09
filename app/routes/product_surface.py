@@ -1,18 +1,27 @@
-"""产品界面的只读路由：审批队列 / DeliveryRun / 证据链 / PR-CI。
+"""产品界面的路由：审批中心 / DeliveryRun / 证据链 / PR-CI。
 
-全部为 GET；路径都在 ``/dashboard`` 前缀下，沿用 dashboard 既有 Basic 鉴权
-（``app/middleware/auth.py`` 的 ``_DASH_PROTECTED_PREFIXES``）。本批不含任何
-写审批动作——需要时重新冻结契约。
+本批在既有只读面之上新增：
+
+* 两个只读聚合端点 ``GET /dashboard/api/product/ops/summary`` 与
+  ``/ops/approvals``（口径见 ``app/services/approval_metrics.py``，契约 §3.4）；
+* 唯一写端点 ``POST /dashboard/api/product/runs/{run_id}/abandon``（放弃运行，
+  权限/幂等/锁/审计/失败映射见契约 §3.5 与 AC6–AC8）。
+
+其余路由保持不变；``/dashboard`` 前缀沿用 Basic 鉴权（``app/middleware/auth.py``）。
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import HTMLResponse
+import hmac
+from pathlib import Path
 
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+
+from app.config import settings
 from app.rendering.dashboard_html import render_shell
 from app.rendering.product_html import (
-    approvals_page,
+    approval_center_page,
     evidence_page,
     not_found_page,
     pr_ci_page,
@@ -26,9 +35,26 @@ from app.schemas.product_surface import (
     RunDetailResponse,
     RunListResponse,
 )
-from app.services import product_surface as service
+from app.services import approval_metrics, product_surface as service
+from apps.code_review_pipeline.delivery.abandon import abandon_run
+from apps.code_review_pipeline.delivery.audit import WalDeliveryAudit
+from apps.code_review_pipeline.delivery.lockfile import read_holder
+from apps.code_review_pipeline.delivery.run_store import DeliveryRunStore
+from apps.code_review_pipeline.merge_store import PostgresMergeStore, build_merge_store
 
 router = APIRouter()
+
+_APPROVER_TOKEN_HEADER = "X-HITL-Approver-Token"
+_ABANDONABLE_STATES = frozenset({"ready_for_push_approval", "awaiting_merge_approval"})
+_WINDOWS = frozenset({"7d", "30d", "all"})
+
+
+def _token_eq(supplied: str, expected: str) -> bool:
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _bad_request(message: str) -> JSONResponse:
+    return JSONResponse({"error": "invalid_request", "message": message}, status_code=400)
 
 
 # ── JSON API（只读）─────────────────────────────────────────────────────
@@ -40,8 +66,20 @@ async def approvals_api() -> ApprovalQueueResponse:
 
 
 @router.get("/dashboard/api/product/runs", response_model=RunListResponse)
-async def runs_api() -> RunListResponse:
-    return RunListResponse(**service.build_run_list())
+async def runs_api(
+    state: str | None = None,
+    failure_code: str | None = None,
+    window: str = "all",
+    retry_only: bool = False,
+) -> RunListResponse:
+    return RunListResponse(
+        **service.build_run_list(
+            state=state,
+            failure_code=failure_code,
+            window=window,
+            retry_only=retry_only,
+        )
+    )
 
 
 @router.get("/dashboard/api/product/runs/{run_id}", response_model=RunDetailResponse)
@@ -62,27 +100,210 @@ async def pr_ci_api() -> PrCiResponse:
     return PrCiResponse(**service.build_pr_ci())
 
 
+@router.get("/dashboard/api/product/ops/summary")
+async def ops_summary_api(window: str = "7d") -> JSONResponse:
+    if window not in _WINDOWS:
+        return _bad_request("window must be one of 7d|30d|all")
+    data = service.build_ops_summary(window)
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/dashboard/api/product/ops/approvals")
+async def ops_approvals_api(window: str = "7d", limit: str = "50") -> JSONResponse:
+    if window not in _WINDOWS:
+        return _bad_request("window must be one of 7d|30d|all")
+    try:
+        parsed_limit = int(limit)
+    except ValueError:
+        return _bad_request("limit must be an integer in 1..200")
+    if not 1 <= parsed_limit <= 200:
+        return _bad_request("limit must be in 1..200")
+    data = service.build_ops_approvals(window, parsed_limit)
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+# ── 写端点（本期唯一：放弃运行）───────────────────────────────────────
+
+
+def _lock_path(directory: str, repo: str) -> Path:
+    # 与 abandon.py 的 _lock_path 同一公式（apps/code_review_pipeline/delivery/abandon.py:85）。
+    return Path(directory) / ".locks" / f"delivery-{repo.replace('/', '-')}.lock"
+
+
+class _RouteAbandonAudit:
+    """注入 abandon 审计的 route 适配器：补 action/route 来源，不修改领域 WAL。"""
+
+    def __init__(self, route: str) -> None:
+        self._route = route
+        self._inner = WalDeliveryAudit()
+
+    async def record(self, *, run, previous, current, detail) -> None:
+        detail = {**detail, "action": "abandoned", "route": self._route}
+        await self._inner.record(run=run, previous=previous, current=current, detail=detail)
+
+
+def _build_abandon_merge_store():
+    """有 PR 的 run 放弃时需要共享 MergeStore；内存实现（无 DSN）视为不可用。"""
+    try:
+        candidate = build_merge_store()
+    except Exception:  # noqa: BLE001 - 拿不到共享存储时由 abandon_run 统一拒绝
+        return None
+    return candidate if isinstance(candidate, PostgresMergeStore) else None
+
+
+def _abandon_response(outcome, *, holder=None) -> tuple[int, dict]:
+    code = outcome.exit_code
+    if code == 0:
+        body: dict = {"ok": True, "already": outcome.already, "state": "abandoned"}
+        if outcome.run is not None:
+            body["run_id"] = outcome.run.run_id
+        if outcome.merge_record:
+            body["merge_record"] = outcome.merge_record
+        return 200, body
+    if code == 1:  # run 已终结、审计写入失败
+        return 502, {
+            "ok": False,
+            "state_changed": True,
+            "audit": "failed",
+            "warning": outcome.reason,
+        }
+    if code == 3:  # 活进程持锁
+        body = {"ok": False, "error": "live_run", "message": outcome.reason}
+        if holder is not None:
+            body["holder"] = {
+                "pid": holder.pid,
+                "started_at": holder.started_at,
+                "host": holder.host,
+            }
+        return 409, body
+    reason = outcome.reason or ""
+    if reason.startswith("delivery run not found"):
+        return 404, {"ok": False, "error": "not_found", "message": reason}
+    if reason.startswith("run state is"):
+        return 409, {"ok": False, "error": "state_refused", "message": reason}
+    if "MergeStore" in reason or "共享 MergeStore" in reason:
+        return 503, {"ok": False, "error": "merge_store_unavailable", "message": reason}
+    if "failed to supersede" in reason:
+        return 502, {"ok": False, "error": "supersede_failed", "message": reason}
+    if "failed to write" in reason:
+        return 502, {
+            "ok": False,
+            "error": "write_failed",
+            "state_changed": False,
+            "message": reason,
+        }
+    return 409, {"ok": False, "error": "refused", "message": reason}
+
+
+@router.post("/dashboard/api/product/runs/{run_id}/abandon")
+async def abandon_api(run_id: str, request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - 非法 JSON 一律 400
+        return _bad_request("request body must be JSON")
+    if not isinstance(body, dict):
+        return _bad_request("request body must be a JSON object")
+    reason = str(body.get("reason") or "").strip()
+    if not reason or len(reason) > 500:
+        return _bad_request("reason is required and must be 1..500 characters")
+
+    # 独立审批人令牌闸（fail-closed）：在读取/消耗任何记录之前。insecure 不绕过。
+    expected_token = settings.hitl_web_approver_token
+    if not expected_token:
+        return JSONResponse(
+            {"error": "web_approver_not_configured", "message": "Web 审批未配置"},
+            status_code=503,
+        )
+    supplied_token = request.headers.get(_APPROVER_TOKEN_HEADER, "")
+    if not supplied_token or not _token_eq(supplied_token, expected_token):
+        return JSONResponse(
+            {"error": "unauthorized", "message": "审批令牌无效"},
+            status_code=403,
+        )
+    operator = settings.hitl_web_approver_label
+
+    store = DeliveryRunStore(settings.delivery_run_record_dir)
+    try:
+        run = store.load(run_id)
+    except FileNotFoundError:
+        return JSONResponse(
+            {"ok": False, "error": "not_found", "message": f"delivery run not found: {run_id}"},
+            status_code=404,
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            {"ok": False, "error": "invalid_run", "message": str(exc)},
+            status_code=400,
+        )
+
+    holder = read_holder(_lock_path(settings.delivery_run_record_dir, run.request.repo))
+    merge_store = _build_abandon_merge_store()
+    audit = _RouteAbandonAudit(route=f"POST /dashboard/api/product/runs/{run_id}/abandon")
+    outcome = await abandon_run(
+        run_id,
+        store=store,
+        merge_store=merge_store,
+        settings=settings,
+        reason=reason,
+        operator=operator,
+        audit=audit,
+    )
+    status_code, payload = _abandon_response(outcome, holder=holder)
+    return JSONResponse(payload, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
 # ── HTML 页面（服务端渲染）────────────────────────────────────────────
 
 
+def _pending_liveness(item: dict) -> str:
+    return approval_metrics.heartbeat_liveness(
+        settings.delivery_run_record_dir, item["run_id"]
+    )
+
+
 @router.get("/dashboard/product/approvals", response_class=HTMLResponse)
-async def approvals_html() -> HTMLResponse:
+async def approvals_html(window: str = "7d") -> HTMLResponse:
+    if window not in _WINDOWS:
+        window = "7d"
+    summary = service.build_ops_summary(window)
+    history = service.build_ops_approvals(window, 50)
+    queue = service.build_approval_queue()
+    for item in queue["items"]:
+        item["liveness"] = _pending_liveness(item)
+        item["abandonable"] = item["state"] in _ABANDONABLE_STATES
     return render_shell(
-        "审批队列",
+        "审批中心",
         "product-approvals",
-        "待推送 / 待合并审批与门禁状态",
-        approvals_page(service.build_approval_queue()),
+        "审批需求、结果、时延与交付运行台账",
+        approval_center_page(summary, history, queue, window=window),
         active_key="approvals",
     )
 
 
 @router.get("/dashboard/product/runs", response_class=HTMLResponse)
-async def runs_html() -> HTMLResponse:
+async def runs_html(
+    state: str | None = None,
+    failure_code: str | None = None,
+    window: str = "all",
+    retry_only: bool = False,
+) -> HTMLResponse:
+    data = service.build_run_list(
+        state=state,
+        failure_code=failure_code,
+        window=window,
+        retry_only=retry_only,
+    )
+    filters = {
+        "state": state or "",
+        "failure_code": failure_code or "",
+        "window": window if window in _WINDOWS else "all",
+        "retry_only": retry_only,
+    }
     return render_shell(
         "DeliveryRun",
         "product-runs",
         "运行详情、验证命令与审批时间线",
-        runs_page(service.build_run_list()),
+        runs_page(data, filters=filters),
         active_key="runs",
     )
 
