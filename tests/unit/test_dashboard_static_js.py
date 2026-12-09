@@ -101,6 +101,20 @@ def test_table_state_colspans_match_headers() -> None:
     assert "rowState('error', err.message, 3)" in js
 
 
+def test_session_views_mark_pending_review_drafts() -> None:
+    """AC3/AC4/AC6b：会话列表与详情用既有 warn badge 标注待审批草稿。
+
+    标注是**追加**而非替换：普通行渲染与内容转义（``esc``）保持原样，也不
+    新增 CSS 类——复用已有的 ``badge()`` 与 ``badge-warn``。
+    """
+    js = _dashboard_js()
+    assert "h.pending_review === true" in js
+    assert "badge('待审批', 'warn')" in js
+    assert "badge('待审批草稿（未交付）', 'warn')" in js
+    # 历史渲染仍对内容调用 esc()，标注没有越过转义。
+    assert "esc(h.content)" in js
+
+
 def _chat_js() -> str:
     with TestClient(app) as client:
         return client.get("/dashboard/static/chat.js").text

@@ -198,6 +198,24 @@ async def dashboard_knowledge_search(body: SearchQuery) -> JSONResponse:
     return JSONResponse({"hits": hits, "doc_count": result.doc_count})
 
 
+def _history_view_entry(entry: dict[str, Any], *, preview: bool) -> dict[str, Any]:
+    """Dashboard 历史投影：普通条目与旧响应逐字节一致，待审批草稿透传标记。
+
+    展示/恢复视图（``memory.get_history``）原样保留 ``pending_review``；这里
+    只有 ``role`` / ``content``（列表再加 80 字截断）是每种条目都有的字段。
+    对确实还在等审批的草稿额外带上 ``pending_review: true``，运维面板据此显式
+    标注，而不是把它误读成助手已经交付的回复；普通条目**不新增该键**。
+    """
+    content = entry["content"]
+    view: dict[str, Any] = {
+        "role": entry["role"],
+        "content": content[:80] if preview else content,
+    }
+    if entry.get("pending_review") is True:
+        view["pending_review"] = True
+    return view
+
+
 @router.get("/dashboard/api/sessions")
 async def dashboard_sessions() -> JSONResponse:
     sessions = []
@@ -213,7 +231,7 @@ async def dashboard_sessions() -> JSONResponse:
             "mode": mode,
             "mode_label": MODES.get(mode, {}).get("label", mode),
             "message_count": len(full),
-            "history": [{"role": h["role"], "content": h["content"][:80]} for h in history],
+            "history": [_history_view_entry(h, preview=True) for h in history],
         })
     for sid in list(command_mode._store.keys()):
         if sid not in seen:
@@ -237,7 +255,7 @@ async def dashboard_session_detail(session_id: str) -> JSONResponse:
         "id": session_id,
         "mode": mode,
         "mode_label": MODES.get(mode, {}).get("label", mode),
-        "history": [{"role": h["role"], "content": h["content"]} for h in history],
+        "history": [_history_view_entry(h, preview=False) for h in history],
     })
 
 

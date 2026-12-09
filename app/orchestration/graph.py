@@ -434,7 +434,15 @@ class LangGraphOrchestrator:
                 "node_path": ["execute"],
             }
 
-        history = self._memory.get_history(state["session_id"])
+        # 与 MoAPipeline 同源：送进模型的是「模型视图」而非展示视图——只留
+        # role/content，并剔除未通过审批的草稿（否则模型会把被拦截的输出当成
+        # 自己已经说过的话，``pending_review`` / ``trace_id`` 额外键也会一路带进
+        # provider 请求体）。memory 没有该方法时按既有容错风格回退到 get_history。
+        get_model_history = getattr(self._memory, "get_model_history", None)
+        if get_model_history is not None:
+            history = get_model_history(state["session_id"])
+        else:
+            history = self._memory.get_history(state["session_id"])
         # 与 MoAPipeline 共用 apply_context_budget 与同一个 ContextBudget 实例
         # （组合根注入），两条引擎送给 agent 的上下文因此不会漂移。
         budgeted = apply_context_budget(

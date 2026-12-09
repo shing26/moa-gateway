@@ -338,6 +338,56 @@ def test_guard_rule_is_imported_not_reimplemented() -> None:
     assert graph_module._merge_guard is _merge_guard
 
 
+@pytest.mark.asyncio
+async def test_execute_uses_model_history_view(monkeypatch) -> None:
+    """AC5/AC6c：execute 与管线同源，只把「模型视图」交给 agent。
+
+    构造与 ``build_both`` 相同，但 memory 换成真实 ``ConversationMemory``：
+    先 ``add_pending`` 一轮、再放一轮正常问答。送进 envelope 的历史必须只剩
+    ``role`` / ``content``、不含待审批草稿明文，但同一轮的 user 提问保留；
+    展示视图 ``get_history`` 仍带 ``pending_review``，证明只改了模型视图。
+    """
+    from app.memory import ConversationMemory
+
+    session_id = "model-view"
+    memory = ConversationMemory()
+    memory.add_pending(
+        session_id, "待审批问题", "草稿不该进模型上下文", trace_id="trace-pending"
+    )
+    memory.add(session_id, "正常问题", "正常回答")
+
+    agent = FixedOutputAgent(ALLOW_OUTPUT)
+    monkeypatch.setitem(AGENT_REGISTRY, "coder", agent)
+
+    orchestrator = LangGraphOrchestrator(
+        router=FakeRouter(),
+        retriever=FakeRetriever(),
+        prompt_registry=make_registry(),
+        flag_client=FakeFlagClient(),
+        guard_service=guard_service,
+        evaluator=RuleEvaluator(),
+        adapter=ResponseAdapter(),
+        memory=memory,
+        session_store=SessionStore(),
+    )
+
+    result = await orchestrator.run(
+        make_event(session_id=session_id), channel="test", target="t1"
+    )
+    assert result.status == "ok"
+
+    history = agent.envelopes[-1].history
+    assert history, "agent should receive the conversation history"
+    assert all(set(item.keys()) == {"role", "content"} for item in history)
+    contents = [item["content"] for item in history]
+    assert "草稿不该进模型上下文" not in contents
+    assert contents == ["待审批问题", "正常问题", "正常回答"]
+
+    # 展示/恢复视图未变：原始历史仍带 pending_review，审批卡可据此重建。
+    raw_history = memory.get_history(session_id)
+    assert any(entry.get("pending_review") is True for entry in raw_history)
+
+
 # ── drift guard ────────────────────────────────────────────────────────────
 #
 # The adapter models a subset of MoAPipeline. That subset was correct when it
