@@ -468,7 +468,14 @@ class MoAPipeline:
             event.session_id, self.prompt_registry, agent_name, canary_config,
         )
 
-        conversation_history = self.memory.get_history(event.session_id)
+        # 送进模型的是「模型视图」而非展示视图：只留 role/content，并剔除未通过
+        # 审批的草稿（否则模型会把被拦截的输出当成自己已经说过的话，额外键也会
+        # 一路带进 provider 请求体）。协作方没有该方法时按既有容错风格回退。
+        get_model_history = getattr(self.memory, "get_model_history", None)
+        if get_model_history is not None:
+            conversation_history = get_model_history(event.session_id)
+        else:
+            conversation_history = self.memory.get_history(event.session_id)
 
         # 上下文预算（上下文工程）：双引擎共用 apply_context_budget，保证送进
         # agent 的历史与摘要完全一致；决策统计绑定到审计上下文，可按 trace 查询。

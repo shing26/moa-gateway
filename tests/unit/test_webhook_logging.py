@@ -402,3 +402,95 @@ def test_webhook_callback_approve_logs_hitl_decision_and_duration(monkeypatch) -
     assert kwargs["agent_name"] == "coder"
     assert kwargs["intent"] == "run_code"
     assert kwargs["guard_action"] == "hitl_approve"
+
+
+def _pending_memory(session_id: str, user_text: str, draft: str, trace_id: str):
+    from app.memory import ConversationMemory
+
+    memory = ConversationMemory()
+    memory.add_pending(session_id, user_text, draft, trace_id)
+    return memory
+
+
+async def _quiet_log(*args, **kwargs):
+    return None
+
+
+@pytest.mark.asyncio
+async def test_webhook_callback_approve_writes_back_history(monkeypatch) -> None:
+    """AC4：Webhook approve 落定后把草稿换成送达文本并摘掉标记。"""
+    import app.routes.webhook as webhook_route
+
+    session_id, trace_id = "wb-approve", "wb-approve-trace"
+    memory = _pending_memory(session_id, "webhook 问题", "webhook 草稿", trace_id)
+    monkeypatch.setattr(webhook_route, "memory", memory)
+    monkeypatch.setattr(webhook_route, "log_request", _quiet_log)
+
+    store = webhook_route.engine.session_store
+    await _suspended_engine_setup(store, session_id, trace_id)
+    try:
+        resp = await webhook_route.webhook_callback(
+            _JsonRequest(_callback_body(session_id, trace_id, "approve"))
+        )
+    finally:
+        store.remove_hitl(trace_id)
+
+    assert resp.status_code == 200
+    assert json.loads(resp.body)["text"] == "output text"
+    assert memory.get_history(session_id) == [
+        {"role": "user", "content": "webhook 问题"},
+        {"role": "assistant", "content": "output text"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_webhook_callback_reject_writes_back_history(monkeypatch) -> None:
+    """AC4：Webhook reject 落定后写回同一句拒绝文案。"""
+    import app.routes.webhook as webhook_route
+
+    session_id, trace_id = "wb-reject", "wb-reject-trace"
+    memory = _pending_memory(session_id, "webhook 问题", "webhook 草稿", trace_id)
+    monkeypatch.setattr(webhook_route, "memory", memory)
+    monkeypatch.setattr(webhook_route, "log_request", _quiet_log)
+
+    store = webhook_route.engine.session_store
+    await _suspended_engine_setup(store, session_id, trace_id)
+    try:
+        resp = await webhook_route.webhook_callback(
+            _JsonRequest(_callback_body(session_id, trace_id, "reject"))
+        )
+    finally:
+        store.remove_hitl(trace_id)
+
+    assert resp.status_code == 200
+    assert json.loads(resp.body)["status"] == "rejected"
+    assert memory.get_history(session_id) == [
+        {"role": "user", "content": "webhook 问题"},
+        {"role": "assistant", "content": "已拒绝，输出已按你的选择丢弃"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_webhook_callback_second_click_does_not_touch_history(monkeypatch) -> None:
+    """AC4：第二次点击（404）不写回——历史停在第一次决策后的样子。"""
+    import app.routes.webhook as webhook_route
+
+    session_id, trace_id = "wb-twice", "wb-twice-trace"
+    memory = _pending_memory(session_id, "webhook 问题", "webhook 草稿", trace_id)
+    monkeypatch.setattr(webhook_route, "memory", memory)
+    monkeypatch.setattr(webhook_route, "log_request", _quiet_log)
+
+    store = webhook_route.engine.session_store
+    await _suspended_engine_setup(store, session_id, trace_id)
+    body = _callback_body(session_id, trace_id, "approve")
+    try:
+        first = await webhook_route.webhook_callback(_JsonRequest(body))
+        after_first = memory.get_history(session_id)
+        second = await webhook_route.webhook_callback(_JsonRequest(body))
+    finally:
+        store.remove_hitl(trace_id)
+
+    assert first.status_code == 200
+    assert second.status_code == 404
+    assert memory.get_history(session_id) == after_first
+

@@ -1026,3 +1026,45 @@ async def test_different_sessions_still_run_in_parallel(monkeypatch):
 
     assert [r.status for r in results] == ["ok", "ok", "ok"]
     assert agent.max_inflight == 3
+
+
+@pytest.mark.asyncio
+async def test_model_context_excludes_pending_draft_on_next_turn(monkeypatch):
+    """AC2：REVIEW 挂起后的下一轮，送进 agent 的是「模型视图」而不是原始历史。
+
+    同一会话第二轮不得再看到 ``pending_review`` / ``trace_id``，也不得看到未通过
+    审批的草稿；但第一轮的 user 输入必须还在——用户确实问过，不能连问题一起丢。
+    """
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "hitl_enabled", True)
+    patch_agents(monkeypatch, PolicyOutputAgent("优惠价只要 99 元"))
+    memory = ConversationMemory()
+    engine = Engine()
+    p = make_pipeline(engine=engine, memory=memory, guard=GuardService())
+
+    first = await p.run(
+        make_event(text="给我一份报价", session_id="s-model-ctx"),
+        channel="test", target="s1",
+    )
+    assert first.status == "pending_review"
+    assert memory.get_history("s-model-ctx")[-1].get("pending_review") is True
+
+    recording = RecordingAgent()
+    patch_agents(monkeypatch, recording)
+    second = await p.run(
+        make_event(text="换个问题", session_id="s-model-ctx"),
+        channel="test", target="s1",
+    )
+    assert second.status == "ok"
+
+    history = recording.envelopes[-1].history
+    assert history, "第二轮必须带上会话历史"
+    assert all(set(entry) == {"role", "content"} for entry in history), history
+    assert not any("pending_review" in entry or "trace_id" in entry for entry in history)
+    assert not any(entry["content"] == "优惠价只要 99 元" for entry in history)
+    assert any(
+        entry["role"] == "user" and entry["content"] == "给我一份报价"
+        for entry in history
+    )
+
