@@ -109,6 +109,63 @@ def test_dashboard_session_detail_and_mode():
         command_mode.clear(sid)
 
 
+def test_dashboard_session_history_marks_pending_review(monkeypatch):
+    """AC1/AC2/AC6a：待审批草稿在列表与详情里带 pending_review，普通条目不新增键。
+
+    用真实 ``ConversationMemory`` 造一轮待审批 + 两轮正常问答，monkeypatch 到
+    路由模块的 ``memory`` 上；断言投影形状、80 字截断与 message_count 计数都
+    与改造前一致，只有 pending 条目多一个标记。
+    """
+    from app.memory import ConversationMemory
+
+    sid = "test-session-pending-surfaces"
+    long_answer = "正常回答" + "x" * 100  # 超过 80 字，验证列表预览仍截断
+    mem = ConversationMemory()
+    mem.add_pending(sid, "待审批问题", "待审批草稿", trace_id="trace-pending")
+    mem.add(sid, "普通问题一", long_answer)
+    mem.add(sid, "普通问题二", "普通回答二")
+    monkeypatch.setattr(dashboard_routes, "memory", mem)
+
+    with app_client(app) as client:
+        listing = client.get("/dashboard/api/sessions")
+        assert listing.status_code == 200
+        session = next(s for s in listing.json()["sessions"] if s["id"] == sid)
+        detail = client.get(f"/dashboard/api/sessions/{sid}")
+        assert detail.status_code == 200
+
+    full = mem.get_history(sid, limit=50)
+    assert len(full) == 6
+    assert len(long_answer) > 80
+
+    # message_count 语义不变：仍按完整历史条数计。
+    assert session["message_count"] == len(full)
+
+    # 列表：pending 条目带标记，普通条目**不带**该键；content 仍按 80 字截断。
+    expected_preview = []
+    for entry in full[-6:]:
+        view = {"role": entry["role"], "content": entry["content"][:80]}
+        if entry.get("pending_review") is True:
+            view["pending_review"] = True
+        expected_preview.append(view)
+    assert session["history"] == expected_preview
+    assert session["history"][1].get("pending_review") is True
+    assert "pending_review" not in session["history"][0]
+    assert "pending_review" not in session["history"][3]
+    assert session["history"][3]["content"] == long_answer[:80]
+
+    # 详情：pending 条目透传标记，content 不截断，其余条目形状不变。
+    detail_history = detail.json()["history"]
+    assert detail_history[1] == {
+        "role": "assistant",
+        "content": "待审批草稿",
+        "pending_review": True,
+    }
+    assert "pending_review" not in detail_history[0]
+    assert "pending_review" not in detail_history[3]
+    assert detail_history[3]["content"] == long_answer
+    assert [h["content"] for h in detail_history] == [h["content"] for h in full]
+
+
 @_needs_vector_db
 def test_dashboard_knowledge_file_upload_detail_search():
     with app_client(app) as client:

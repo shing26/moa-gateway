@@ -424,9 +424,10 @@
       }
       body.innerHTML = sessions.map(function (s) {
         var preview = (s.history || []).slice(-2).map(function (h) {
+          var pending = h.pending_review === true ? badge('待审批', 'warn') : '';
           return '<div class="msg-row">' +
             '<span class="msg-role msg-role-' + esc(h.role) + '">' + esc(h.role) + '</span>' +
-            '<span class="msg-text">' + esc(h.content) + '</span></div>';
+            '<span class="msg-text">' + esc(h.content) + '</span>' + pending + '</div>';
         }).join('') || '<div class="msg-row muted">无对话记录</div>';
         return '<tr>' +
           '<td class="session-id"><details class="id-fold"><summary>会话 ID</summary><span class="mono">' + esc(s.session_id) + '</span></details></td>' +
@@ -494,9 +495,10 @@
         return;
       }
       box.innerHTML = '<div class="history-list">' + data.history.map(function (h) {
+        var pending = h.pending_review === true ? badge('待审批草稿（未交付）', 'warn') : '';
         return '<div class="history-item history-' + esc(h.role) + '">' +
           '<span class="history-role">' + esc(h.role) + '</span>' +
-          '<div class="history-bubble">' + esc(h.content) + '</div></div>';
+          '<div class="history-bubble">' + esc(h.content) + '</div>' + pending + '</div>';
       }).join('') + '</div>';
     }).catch(function (err) {
       box.innerHTML = emptyState(err.message, 'error');
