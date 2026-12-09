@@ -1740,3 +1740,108 @@ textarea:disabled {
     flex: 0 0 auto;
   }
 }
+
+/* ── 审批与交付运营中心（W-P1）──────────────────────────────────── */
+
+.kpi-band {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: var(--space-3);
+}
+
+.kpi-card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  padding: var(--space-3);
+}
+
+.kpi-card summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.kpi-card summary::-webkit-details-marker {
+  display: none;
+}
+
+.kpi-card .stat-value {
+  font-size: var(--text-lg);
+  overflow-wrap: anywhere;
+}
+
+.kpi-def {
+  margin-top: var(--space-2);
+  border-top: 1px solid var(--color-line);
+  padding-top: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+}
+
+.kpi-def p {
+  margin: 0 0 var(--space-1);
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.filter-bar .inline-field {
+  margin: 0;
+}
+
+.filter-bar .checkbox-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.abandon-dialog {
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  padding: var(--space-5);
+  max-width: 480px;
+  width: calc(100% - 32px);
+}
+
+.abandon-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.4);
+}
+
+.abandon-dialog h3 {
+  margin-top: 0;
+}
+
+.abandon-dialog .form-stack-label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: var(--space-3) 0;
+}
+
+.abandon-dialog textarea,
+.abandon-dialog input[type="password"] {
+  min-height: 44px;
+}
+
+@media (max-width: 390px) {
+  .kpi-band {
+    grid-template-columns: 1fr;
+  }
+
+  .filter-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .abandon-dialog {
+    padding: var(--space-3);
+  }
+}
