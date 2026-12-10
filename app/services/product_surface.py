@@ -7,7 +7,8 @@
 * 推送审批侧车：``<dir>/.push-approvals/<hitl_id>.json``（``push_approval_registry``）；
 * 审计链：``settings.log_dir`` 下的 ``audit-*.jsonl``，校验复用
   ``app.audit.wal.verify_audit_dir``；
-* 门禁状态：只读 ``settings`` 上的既有配置，不在本模块读环境变量。
+* 门禁状态：只读 ``settings`` 上的既有配置；唯一例外是心跳间隔
+  ``DELIVERY_HEARTBEAT_S``（交付域用同名环境变量，``settings`` 未暴露）。
 
 缺字段一律如实返回 ``未记录`` / ``未采集``，绝不补默认值或编造指标。
 """
@@ -15,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,7 +25,9 @@ from typing import Any
 from app.audit.wal import verify_audit_dir
 from app.config import settings
 from app.middleware.auth import insecure_mode_enabled
+from app.services import approval_metrics
 from app.services.audit_stats import load_audit_entries
+from apps.code_review_pipeline.delivery.heartbeat import read_age_s
 from apps.code_review_pipeline.delivery.push_approval_registry import list_pending
 
 MISSING = "未记录"
@@ -80,6 +84,13 @@ def _state_label(state: str) -> str:
 
 def _record_dir() -> Path:
     return Path(settings.delivery_run_record_dir)
+
+
+def heartbeat_interval_s() -> float:
+    """交付心跳间隔（秒）：``DELIVERY_HEARTBEAT_S``，非法/缺失回退 30s。"""
+    return approval_metrics.heartbeat_interval_seconds(
+        os.environ.get("DELIVERY_HEARTBEAT_S")
+    )
 
 
 def _load_payloads() -> tuple[list[dict[str, Any]], str]:
@@ -292,22 +303,90 @@ def build_approval_queue(*, now: float | None = None) -> dict[str, Any]:
     }
 
 
-def build_run_list() -> dict[str, Any]:
+def build_run_list(
+    *,
+    state: str | None = None,
+    failure_code: str | None = None,
+    window: str = "all",
+    retry_only: bool = False,
+) -> dict[str, Any]:
     payloads, note = _sorted_payloads()
-    runs = [
-        {
-            "run_id": str(payload.get("run_id") or ""),
-            "repo": _repo(payload),
-            "title": _title(payload),
-            "state": str(payload.get("state") or ""),
-            "state_label": _state_label(str(payload.get("state") or "")),
-            "bundle_hash": _bundle_hash(payload) or MISSING,
-            "pr_url": _pr_url(payload),
-            "updated_at": _updated_at(payload),
-        }
-        for payload in payloads
-    ]
+    states = {item for item in (state or "").split(",") if item.strip()}
+    failure_filter = (failure_code or "").strip() or None
+    try:
+        window_key = approval_metrics.parse_window(window)
+    except ValueError:
+        window_key = "all"
+    start, end = approval_metrics.window_bounds(window_key, datetime.now(UTC))
+    audit_run_ids = _audit_run_ids()
+    runs: list[dict[str, Any]] = []
+    for payload in payloads:
+        run_state = str(payload.get("state") or "")
+        if states and run_state not in states:
+            continue
+        code = _failure_code(payload)
+        if failure_filter and code != failure_filter:
+            continue
+        started = approval_metrics.parse_datetime(payload.get("started_at"))
+        if started is not None and (start is not None and (started < start or started >= end)):
+            continue
+        source_ref = _source_ref(payload)
+        if retry_only and not source_ref.startswith("retry:"):
+            continue
+        run_id = str(payload.get("run_id") or "")
+        heartbeat_path = _record_dir() / f"{run_id}.heartbeat"
+        age = read_age_s(heartbeat_path)
+        liveness = approval_metrics.heartbeat_liveness(
+            settings.delivery_run_record_dir,
+            run_id,
+            interval_s=heartbeat_interval_s(),
+        )
+        runs.append(
+            {
+                "run_id": run_id,
+                "repo": _repo(payload),
+                "title": _title(payload),
+                "state": run_state,
+                "state_label": _state_label(run_state),
+                "bundle_hash": _bundle_hash(payload) or MISSING,
+                "pr_url": _pr_url(payload),
+                "updated_at": _updated_at(payload),
+                "failure_code": code or MISSING,
+                "retry_of": source_ref[len("retry:"):] if source_ref.startswith("retry:") else "",
+                "heartbeat_age_s": round(age, 1) if age is not None else None,
+                "liveness": liveness,
+                "has_audit": run_id in audit_run_ids,
+            }
+        )
     return {"runs": runs, "count": len(runs), "source_note": note}
+
+
+def _source_ref(payload: dict[str, Any]) -> str:
+    request = payload.get("request")
+    if isinstance(request, dict):
+        value = request.get("source_ref")
+        if isinstance(value, str):
+            return value
+    return ""
+
+
+def _failure_code(payload: dict[str, Any]) -> str | None:
+    failure = payload.get("failure")
+    if not isinstance(failure, dict):
+        return None
+    code = failure.get("code")
+    return code if isinstance(code, str) and code.strip() else None
+
+
+def _audit_run_ids() -> set[str]:
+    """所有审计条目里出现过的 run_id；用于台账页的 has_audit 标记。"""
+    read = approval_metrics.read_audit_dir(settings.log_dir)
+    run_ids: set[str] = set()
+    for entry in read["entries"]:
+        run_id = entry.get("run_id")
+        if isinstance(run_id, str) and run_id.strip():
+            run_ids.add(run_id)
+    return run_ids
 
 
 def _title(payload: dict[str, Any]) -> str:
@@ -565,6 +644,44 @@ def build_pr_ci() -> dict[str, Any]:
     return {"items": items, "count": len(items), "source_note": note}
 
 
+def build_ops_summary(window: str) -> dict[str, Any]:
+    """审批与交付运营中心聚合（只读）：§3.4 全部口径，纯函数层产出。"""
+    return approval_metrics.compute_ops_summary(
+        settings.delivery_run_record_dir,
+        settings.log_dir,
+        window=window,
+        heartbeat_interval_s=heartbeat_interval_s(),
+    )
+
+
+def build_ops_approvals(window: str, limit: int = 50) -> dict[str, Any]:
+    """窗口内审批历史事件（只读）：推送来自审计、合并来自 merge.transitions。"""
+    key = approval_metrics.parse_window(window)
+    runs_read = approval_metrics.read_run_dir(settings.delivery_run_record_dir)
+    audits_read = approval_metrics.read_audit_dir(settings.log_dir)
+    start, end = approval_metrics.window_bounds(key, datetime.now(UTC))
+    events = approval_metrics.approval_history(
+        audits_read["entries"],
+        runs_read["payloads"],
+        start=start,
+        end=end,
+        limit=limit,
+    )
+    note = runs_read["note"]
+    return {
+        "items": events,
+        "count": len(events),
+        "limit": limit,
+        "window": {
+            "key": key,
+            "start": start.isoformat() if start else None,
+            "end": end.isoformat(),
+            "timezone": "UTC",
+        },
+        "source_note": note,
+    }
+
+
 __all__ = [
     "CI_LABELS",
     "MERGE_STATE_LABELS",
@@ -574,7 +691,10 @@ __all__ = [
     "UNCOLLECTED",
     "build_approval_queue",
     "build_evidence_chain",
+    "build_ops_approvals",
+    "build_ops_summary",
     "build_pr_ci",
     "build_run_detail",
     "build_run_list",
+    "heartbeat_interval_s",
 ]

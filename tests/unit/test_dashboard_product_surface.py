@@ -314,8 +314,8 @@ def test_product_nav_is_first_and_maintainer_tools_folded(run_dir, log_dir):
         assert '<details class="nav-group"' in text
         assert "维护者工具" in text
         assert 'href="/dashboard/ops"' in text
-        # 产品任务排在维护者分组之前
-        assert text.index("审批队列") < text.index("维护者工具")
+        # 产品任务排在维护者分组之前（W-P1：导航名改为「审批中心」，契约 §3.2）
+        assert text.index("审批中心") < text.index("维护者工具")
 
 
 # ── 审批队列 ─────────────────────────────────────────────────────────
@@ -578,6 +578,11 @@ def test_pr_ci_marks_uncollected_checks_without_merge_record(run_dir):
 
 # ── 只读约束 ─────────────────────────────────────────────────────────
 
+# W-P1 唯一写端点：放弃运行（契约 §3.5）。这是 test_product_apis_are_get_only
+# 例外清单里唯一允许的 POST；其余 /dashboard/api/product/* 路径仍必须 405。
+_ABANDON_PATH = "/dashboard/api/product/runs/run-get-only/abandon"
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -585,9 +590,60 @@ def test_pr_ci_marks_uncollected_checks_without_merge_record(run_dir):
         "/dashboard/api/product/runs",
         "/dashboard/api/product/evidence",
         "/dashboard/api/product/pr-ci",
+        "/dashboard/api/product/ops/summary",
+        "/dashboard/api/product/ops/approvals",
     ],
 )
 def test_product_apis_are_get_only(path, run_dir, log_dir):
     with app_client(app) as client:
         assert client.get(path).status_code == 200
         assert client.post(path, json={}).status_code == 405
+
+
+def test_approval_center_error_state_is_not_empty_state(run_dir, log_dir, monkeypatch):
+    """AC9 / 契约 §3.3：未预期异常渲染独立错误区块，不冒充「未采集」。"""
+    from app.routes import product_surface as route_mod
+
+    def boom(window):
+        raise RuntimeError("aggregate exploded")
+
+    monkeypatch.setattr(route_mod.service, "build_ops_summary", boom)
+    with app_client(app) as client:
+        page = client.get("/dashboard/product/approvals")
+    assert page.status_code == 200
+    assert "读取失败" in page.text
+    assert "RuntimeError" in page.text
+    assert "aggregate exploded" in page.text
+    assert "暂无待审批运行" not in page.text
+    assert "这不是「未采集」或「窗口内无数据」" in page.text
+
+
+def test_run_list_liveness_honours_heartbeat_env(run_dir, monkeypatch):
+    """AC4：存活阈值 = 3 × DELIVERY_HEARTBEAT_S，不是写死 90s。"""
+    from datetime import timedelta
+
+    monkeypatch.setenv("DELIVERY_HEARTBEAT_S", "10")
+    _save(run_dir, _run("run-heartbeat", DeliveryRunState.WAITING_CI))
+    (run_dir / "run-heartbeat.heartbeat").write_text(
+        (datetime.now(UTC) - timedelta(seconds=45)).isoformat() + "\n",
+        encoding="utf-8",
+    )
+    with app_client(app) as client:
+        data = client.get("/dashboard/api/product/runs").json()
+    run = next(item for item in data["runs"] if item["run_id"] == "run-heartbeat")
+    # 45s > 3 × 10s → stale；若误用默认 30s（阈值 90s）会变成 live。
+    assert run["liveness"] == "stale"
+
+
+def test_abandon_is_the_only_allowed_post(run_dir, log_dir, monkeypatch):
+    """新 POST 存在且受令牌闸保护：无令牌 403、无 run 404；它不放宽其他路径。"""
+    monkeypatch.setattr(settings, "hitl_web_approver_token", "tok-get-only")
+    with app_client(app) as client:
+        # 例外清单里的这个 POST 不再是 405：
+        assert client.post(_ABANDON_PATH, json={"reason": "x"}).status_code == 403
+        # 其他既有路径仍是 405（例如 runs 列表本身）：
+        assert client.post("/dashboard/api/product/runs", json={}).status_code == 405
+        # abort 邻近路径也不被意外放行：
+        assert client.post(
+            "/dashboard/api/product/runs/other-run/abandon", json={"reason": "x"}
+        ).status_code == 403
