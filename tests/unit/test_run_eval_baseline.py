@@ -18,6 +18,8 @@ from scripts.run_eval_baseline import (
     build_command,
     build_env,
     case_arm,
+    is_recorded,
+    merge_rows,
     prepare_report,
     run_case,
 )
@@ -204,6 +206,24 @@ def test_prepare_report_survives_a_report_without_rows(tmp_path: Path) -> None:
     path.write_text(json.dumps({"protocol": "old"}), encoding="utf-8")
 
     assert prepare_report(path, "s")["rows"] == []
+
+
+def test_is_recorded_skips_exactly_what_merge_rows_would_discard() -> None:
+    """Resume must not re-run a row, and must not skip one that is missing."""
+    case = _case(id="biz-x")
+    rows = [{"case_id": "biz-x"}, {"case_id": "biz-x", "round_index": 1}]
+
+    # Round 0 and 1 are on disk; round 2 is not.
+    assert is_recorded(case, 0, rows) is True
+    assert is_recorded(case, 1, rows) is True
+    assert is_recorded(case, 2, rows) is False
+    # A row reporting the same key would be dropped by the merge...
+    assert merge_rows(rows, [{"case_id": "biz-x", "round_index": 1}]) == rows
+    # ...and a row with a new key would be appended, so it must not be skipped.
+    assert len(merge_rows(rows, [{"case_id": "biz-x", "round_index": 2}])) == 3
+
+    # A different case is never skipped just because another case is recorded.
+    assert is_recorded(_case(id="biz-y"), 0, rows) is False
 
 
 def test_runner_never_lets_the_child_see_a_tty() -> None:

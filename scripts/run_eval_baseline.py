@@ -163,6 +163,19 @@ def _parse_field(stdout: str, name: str) -> str:
     return ""
 
 
+def _stderr_tail(stderr: str, limit: int = 2000) -> str:
+    tail = (stderr or "").strip()
+    if len(tail) > limit:
+        tail = tail[-limit:]
+    return tail or "-"
+
+
+def _infra_failure(exit_code: int | None, timed_out: bool, stderr: str) -> dict:
+    """The row's failure record when the child died without reporting a state."""
+    outcome = f"exit_code={exit_code}" + (" (timeout)" if timed_out else "")
+    return {"code": "infra_error", "message": f"{outcome}; stderr tail: {_stderr_tail(stderr)}"}
+
+
 def _run_record_dir() -> Path:
     from app.config import settings
 
@@ -270,6 +283,17 @@ def merge_rows(rows: list[dict], incoming: list[dict]) -> list[dict]:
         merged.append(row)
         seen.add(key)
     return merged
+
+
+def is_recorded(case: EvalCase, round_index: int, rows: list[dict]) -> bool:
+    """True when ``merge_rows`` would discard this case/round as a duplicate.
+
+    Resuming used to be disk-safe but not compute-safe: every restart re-ran all
+    completed rows only to throw the duplicates away. Callers check this first so
+    a restart costs nothing for work already on disk. It must stay the *same*
+    key ``merge_rows`` uses, or a skip could hide a genuinely missing row.
+    """
+    return (case.id, round_index) in {row_key(row) for row in rows}
 
 
 def _gate_state_row(case: EvalCase, branch: str, round_index: int = 0) -> dict:
@@ -392,6 +416,7 @@ def run_case(
     except ValueError:
         log_ref = str(log_path)
 
+    parsed_state = _parse_field(stdout, "state")
     row = {
         "case_id": case.id,
         "class": case.class_,
@@ -399,7 +424,7 @@ def run_case(
         "base_sha": case.base_sha,
         "branch": branch,
         "run_id": run_id,
-        "state": _parse_field(stdout, "state"),
+        "state": parsed_state,
         "exit_code": exit_code,
         "wall_timeout": timed_out,
         "elapsed_s": round(elapsed, 1),
@@ -407,6 +432,13 @@ def run_case(
         "round_index": round_index,
     }
     record = _load_run_record(run_id)
+    if isinstance(record, dict) and isinstance(record.get("failure"), dict):
+        row["failure"] = dict(record["failure"])
+    if not parsed_state and (timed_out or (exit_code is not None and exit_code != 0)):
+        # The child crashed before printing a state, so this row measures
+        # nothing: record the exit code and stderr tail as the reason.
+        row["state"] = "infra_error"
+        row["failure"] = _infra_failure(exit_code, timed_out, stderr)
     attach_l0(row, case, record)
     if gate_state.is_live_gate_case(case):
         if record is None:
@@ -485,6 +517,9 @@ def main(argv: list[str] | None = None) -> int:
             label = f"[{index}/{total}] {case.id} ({case.class_})"
             if args.rounds > 1:
                 label += f" round {round_index}"
+            if is_recorded(case, round_index, report["rows"]):
+                print(f"{label} ... already recorded; skipping", flush=True)
+                continue
             print(f"{label} ...", flush=True)
             row = run_case(
                 case,

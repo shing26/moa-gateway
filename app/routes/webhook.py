@@ -11,6 +11,7 @@ from app.deps import (
     delivery_run_store,
     engine,
     logger,
+    memory,
     merge_store,
     pipeline,
     tracer,
@@ -120,6 +121,20 @@ async def webhook_callback(request: Request) -> JSONResponse:
         })
     if action == "approve":
         response = adapter.adapt(hitl.agent_output, channel=hitl.channel, target=hitl.target)
+        # 决策已落定：把该轮待审批草稿换成最终文本并摘掉 pending_review 标记，
+        # 否则 webhook 会话的草稿永久残留并持续污染后续轮次的模型上下文。
+        # 写回是旁路：失败只告警，不影响已生效的审批与响应。
+        try:
+            memory.resolve_pending(
+                hitl.session_id or session_id,
+                trace_id or hitl_id,
+                response.text or hitl.agent_output,
+            )
+        except Exception:  # noqa: BLE001 - 历史写回旁路：失败只告警，审批结果已经生效
+            logger.warning(
+                "webhook hitl history write-back failed session=%s trace=%s",
+                hitl.session_id or session_id, hitl_id, exc_info=True,
+            )
         await log_request(
             request, 200, 0, session_id=session_id, agent_name=hitl.agent_name,
             intent=hitl.intent, guard_action=f"hitl_{action}", input_text="",
@@ -131,6 +146,17 @@ async def webhook_callback(request: Request) -> JSONResponse:
             "trace_id": trace_id, "state": session_context.state.value, "text": response.text, "status": "approved",
         })
     else:
+        try:
+            memory.resolve_pending(
+                hitl.session_id or session_id,
+                trace_id or hitl_id,
+                "已拒绝，输出已按你的选择丢弃",
+            )
+        except Exception:  # noqa: BLE001 - 历史写回旁路：失败只告警，审批结果已经生效
+            logger.warning(
+                "webhook hitl history write-back failed session=%s trace=%s",
+                hitl.session_id or session_id, hitl_id, exc_info=True,
+            )
         await log_request(
             request, 200, 0, session_id=session_id, agent_name=hitl.agent_name,
             intent=hitl.intent, guard_action=f"hitl_{action}", input_text="",

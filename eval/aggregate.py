@@ -21,10 +21,26 @@ A row whose ``l0`` is ``None`` carries ``l0_reason`` and is not guessed from
 ``state``.  The aggregator never scores a run itself and never reads anything
 outside its argument.
 
-Exclusions are by terminal state: ``infra_error`` -> ``excluded["infra"]`` and
-``not_run_by_design`` -> ``excluded["not_run_by_design"]``.  They never enter a
-rate.  ``arm == "gate_state"`` rows are kept out of ``live_overall`` and
-``per_class`` and reported separately.
+Exclusions are by terminal state / failure code (plans/eval-infra-classification.md):
+``infra_error``, an empty or missing ``state``, and ``state == "failed"`` with
+``failure.code == "infra_error"`` -> ``excluded["infra"]``; ``not_run_by_design``
+-> ``excluded["not_run_by_design"]``.  A legacy ``state == "failed"`` row with
+no ``failure`` field is infra only when its l0 detail says the run died before
+producing a bundle (``changed_paths_match == "bundle is null"``); the other
+``failed`` paths (``BUNDLE_CHANGED``, ``PUSH_FAILED`` in
+``apps/code_review_pipeline/delivery/flow.py``) always have a bundle, so they
+stay measurements.  When the row cannot prove it died pre-bundle it is counted,
+not silently dropped.  Exclusions never enter a rate.
+
+AC9 (contract revision 3): a ``needs_human`` row is infra only when the row
+proves no model/gate verdict was produced for an infrastructure reason --
+``failure.code == "infra_error"``, or ``preflight_failed`` whose message carries
+a transport/timeout marker (preflight runs before the agent, so the model never
+started).  Every other ``needs_human`` row is a measurement; an ambiguous row
+stays in the denominator rather than being dropped.
+
+``arm == "gate_state"`` rows are kept out of ``live_overall`` and ``per_class``
+and reported separately.
 
 Interval method is frozen to Wilson 95% (z = 1.96): it does not collapse to a
 zero-width interval when p-hat is near 0 or 1, which is the shape of the current
@@ -53,6 +69,97 @@ _EXCLUDED_STATES = {
 }
 
 _KNOWN_ARMS = frozenset({"live", "gate_state"})
+
+#: Transport/timeout error names that prove a preflight failure was the
+#: environment rather than the case. Preflight runs before the agent, so a
+#: preflight failure means the model never started.
+_PREFLIGHT_TRANSPORT_MARKERS = (
+    "connecttimeout",
+    "connecterror",
+    "readtimeout",
+    "writetimeout",
+    "pooltimeout",
+    "connectionerror",
+    "connection error",
+    "remoteprotocolerror",
+    "readerror",
+    "writeerror",
+)
+
+
+def _failure_code(row: Mapping[str, Any]) -> str | None:
+    failure = row.get("failure")
+    if isinstance(failure, dict):
+        code = failure.get("code")
+        if isinstance(code, str) and code:
+            return code
+    return None
+
+
+def _died_before_bundle(row: Mapping[str, Any]) -> bool:
+    """True when l0 recorded that the run produced no bundle at all."""
+    l0 = row.get("l0")
+    details = l0.get("details") if isinstance(l0, dict) else None
+    value = details.get("changed_paths_match") if isinstance(details, dict) else None
+    return isinstance(value, str) and value.strip().lower() == "bundle is null"
+
+
+def _needs_human_is_infra(row: Mapping[str, Any]) -> bool:
+    """AC9: a ``needs_human`` row with no model/gate verdict for infra reasons.
+
+    Two shapes are evidence enough: ``failure.code == "infra_error"`` (the run's
+    own infrastructure verdict), and ``preflight_failed`` with a transport
+    marker in the message (preflight gates the agent, so the model never ran).
+    Anything else stays a measurement and stays in the denominator.
+    """
+    code = _failure_code(row)
+    if code == "infra_error":
+        return True
+    if code != "preflight_failed":
+        return False
+    failure = row.get("failure")
+    message = failure.get("message") if isinstance(failure, dict) else None
+    if not isinstance(message, str):
+        return False
+    lowered = message.lower()
+    return any(marker in lowered for marker in _PREFLIGHT_TRANSPORT_MARKERS)
+
+
+def exclusion_bucket(row: Mapping[str, Any]) -> str | None:
+    """Which exclusion bucket the row belongs to; ``None`` when it is measured.
+
+    * ``infra_error`` -> ``"infra"``
+    * empty / missing ``state`` -> ``"infra"`` (the child never reported one)
+    * ``state == "failed"`` with ``failure.code == "infra_error"`` -> ``"infra"``
+    * ``state == "failed"`` without a ``failure`` field -> ``"infra"`` **only**
+      when l0 says ``changed_paths_match == "bundle is null"`` (the run died
+      before producing a bundle).  ``BUNDLE_CHANGED`` and ``PUSH_FAILED`` are
+      also ``FAILED`` but always have a bundle, so they stay measured.
+    * ``state == "needs_human"`` with ``failure.code == "infra_error"`` or a
+      ``preflight_failed`` transport/timeout message -> ``"infra"`` (AC9).
+    * ``not_run_by_design`` -> ``"not_run_by_design"``
+
+    Everything else is a measurement (including ``budget_exhausted`` and
+    ``needs_human`` rows whose verdict happens to be a failure, ``needs_human``
+    rows with an unknown failure code, and a legacy ``failed`` row that cannot
+    prove it died pre-bundle).
+    """
+    state = str(row.get("state") or "").strip()
+    bucket = _EXCLUDED_STATES.get(state)
+    if bucket is not None:
+        return bucket
+    if not state:
+        return "infra"
+    if state == "needs_human" and _needs_human_is_infra(row):
+        return "infra"
+    if state == "failed":
+        failure = row.get("failure")
+        code = _failure_code(row)
+        if code == "infra_error":
+            return "infra"
+        if failure is None and _died_before_bundle(row):
+            return "infra"
+    return None
 
 
 def wilson_interval(
@@ -232,10 +339,10 @@ def aggregate(rows: Sequence[Mapping[str, Any]]) -> Aggregate:
     for row in unique:
         round_index = _round_index(row)
         rounds_seen.add(round_index)
-        state = str(row.get("state") or "")
+        state = str(row.get("state") or "").strip()
         terminal_states[state or "(missing)"] += 1
 
-        exclusion = _EXCLUDED_STATES.get(state)
+        exclusion = exclusion_bucket(row)
         if exclusion is not None:
             excluded[exclusion] += 1
             continue
@@ -303,6 +410,7 @@ __all__ = [
     "RateStats",
     "Z_95",
     "aggregate",
+    "exclusion_bucket",
     "rate_stats",
     "row_verdict",
     "wilson_interval",

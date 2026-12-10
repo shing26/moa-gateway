@@ -101,6 +101,20 @@ def test_table_state_colspans_match_headers() -> None:
     assert "rowState('error', err.message, 3)" in js
 
 
+def test_session_views_mark_pending_review_drafts() -> None:
+    """AC3/AC4/AC6b：会话列表与详情用既有 warn badge 标注待审批草稿。
+
+    标注是**追加**而非替换：普通行渲染与内容转义（``esc``）保持原样，也不
+    新增 CSS 类——复用已有的 ``badge()`` 与 ``badge-warn``。
+    """
+    js = _dashboard_js()
+    assert "h.pending_review === true" in js
+    assert "badge('待审批', 'warn')" in js
+    assert "badge('待审批草稿（未交付）', 'warn')" in js
+    # 历史渲染仍对内容调用 esc()，标注没有越过转义。
+    assert "esc(h.content)" in js
+
+
 def _chat_js() -> str:
     with TestClient(app) as client:
         return client.get("/dashboard/static/chat.js").text
@@ -133,6 +147,29 @@ def test_chat_error_paths_replace_pending_bubble() -> None:
     js = _chat_js()
     assert "响应格式异常" in js
     assert 'class="chat-error" role="alert"' in js
+
+
+def test_chat_history_rebuilds_pending_review_card() -> None:
+    """AC4/AC6c：历史渲染识别 pending_review 并用该条 trace_id 重建审批卡；
+    普通条目仍走原来的普通气泡渲染。"""
+    js = _chat_js()
+    render_history = js.split("function renderHistory", 1)[1].split(
+        "function renderHistoryError", 1
+    )[0]
+    assert "item.pending_review === true" in render_history
+    assert "item.trace_id" in render_history
+    assert "renderPendingReview(pendingBubble, item.content, item.trace_id" in (
+        render_history
+    )
+    # 普通条目渲染与现状一致（同一行 addMessage 调用仍在）。
+    assert (
+        "addMessage(item.role === 'user' ? 'user' : 'assistant', item.content);"
+        in render_history
+    )
+    # 实时审批卡结构不变：令牌输入 + 核准 / 驳回。
+    assert "chat-approval-token" in js
+    assert "chat-approve-btn" in js
+    assert "chat-reject-btn" in js
 
 
 def test_sev_badge_has_no_inline_style() -> None:
