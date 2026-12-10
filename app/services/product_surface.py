@@ -7,7 +7,8 @@
 * 推送审批侧车：``<dir>/.push-approvals/<hitl_id>.json``（``push_approval_registry``）；
 * 审计链：``settings.log_dir`` 下的 ``audit-*.jsonl``，校验复用
   ``app.audit.wal.verify_audit_dir``；
-* 门禁状态：只读 ``settings`` 上的既有配置，不在本模块读环境变量。
+* 门禁状态：只读 ``settings`` 上的既有配置；唯一例外是心跳间隔
+  ``DELIVERY_HEARTBEAT_S``（交付域用同名环境变量，``settings`` 未暴露）。
 
 缺字段一律如实返回 ``未记录`` / ``未采集``，绝不补默认值或编造指标。
 """
@@ -15,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -82,6 +84,13 @@ def _state_label(state: str) -> str:
 
 def _record_dir() -> Path:
     return Path(settings.delivery_run_record_dir)
+
+
+def heartbeat_interval_s() -> float:
+    """交付心跳间隔（秒）：``DELIVERY_HEARTBEAT_S``，非法/缺失回退 30s。"""
+    return approval_metrics.heartbeat_interval_seconds(
+        os.environ.get("DELIVERY_HEARTBEAT_S")
+    )
 
 
 def _load_payloads() -> tuple[list[dict[str, Any]], str]:
@@ -328,7 +337,9 @@ def build_run_list(
         heartbeat_path = _record_dir() / f"{run_id}.heartbeat"
         age = read_age_s(heartbeat_path)
         liveness = approval_metrics.heartbeat_liveness(
-            settings.delivery_run_record_dir, run_id
+            settings.delivery_run_record_dir,
+            run_id,
+            interval_s=heartbeat_interval_s(),
         )
         runs.append(
             {
@@ -639,6 +650,7 @@ def build_ops_summary(window: str) -> dict[str, Any]:
         settings.delivery_run_record_dir,
         settings.log_dir,
         window=window,
+        heartbeat_interval_s=heartbeat_interval_s(),
     )
 
 
@@ -684,4 +696,5 @@ __all__ = [
     "build_pr_ci",
     "build_run_detail",
     "build_run_list",
+    "heartbeat_interval_s",
 ]

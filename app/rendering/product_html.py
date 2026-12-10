@@ -680,6 +680,21 @@ def approval_center_page(
     return status_bar + kpi_band + pending_section + history_section + definitions_panel + footer
 
 
+def approval_error_page(error_type: str, message: str, *, window: str = "7d") -> str:
+    """未预期异常态（契约 §3.3）：独立错误区块，绝不渲染成空态。"""
+    return f"""
+<section class="panel panel-status" role="alert" aria-label="审批中心读取失败">
+  <div class="panel-head"><h2>读取失败</h2></div>
+  <p class="panel-note">审批中心聚合读取时发生未预期异常；本页不展示任何指标，这不是「未采集」或「窗口内无数据」。</p>
+  <dl class="config-list">
+    <div><dt>异常类型</dt><dd class="mono">{esc(error_type)}</dd></div>
+    <div><dt>消息</dt><dd class="mono mono-wrap">{esc(message)}</dd></div>
+  </dl>
+  <p class="panel-note"><a class="text-link" href="/dashboard/product/approvals?window={esc(window)}">重试</a></p>
+</section>
+"""
+
+
 def _pending_row(item: dict[str, Any]) -> str:
     liveness = item.get("liveness") or "unknown"
     liveness_label = {"live": "live", "stale": "stale", "unknown": "unknown"}.get(liveness, liveness)
@@ -712,6 +727,7 @@ def _pending_row(item: dict[str, Any]) -> str:
 
 __all__ = [
     "approval_center_page",
+    "approval_error_page",
     "approvals_page",
     "evidence_page",
     "not_found_page",

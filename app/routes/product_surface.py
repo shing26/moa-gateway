@@ -13,15 +13,18 @@
 from __future__ import annotations
 
 import hmac
+import os
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from app.config import settings
+from app.redact import redact
 from app.rendering.dashboard_html import render_shell
 from app.rendering.product_html import (
     approval_center_page,
+    approval_error_page,
     evidence_page,
     not_found_page,
     pr_ci_page,
@@ -151,7 +154,7 @@ def _build_abandon_merge_store():
     return candidate if isinstance(candidate, PostgresMergeStore) else None
 
 
-def _abandon_response(outcome, *, holder=None) -> tuple[int, dict]:
+def _abandon_response(outcome, *, holder=None, warning: str = "") -> tuple[int, dict]:
     code = outcome.exit_code
     if code == 0:
         body: dict = {"ok": True, "already": outcome.already, "state": "abandoned"}
@@ -159,6 +162,8 @@ def _abandon_response(outcome, *, holder=None) -> tuple[int, dict]:
             body["run_id"] = outcome.run.run_id
         if outcome.merge_record:
             body["merge_record"] = outcome.merge_record
+        if warning:
+            body["warning"] = warning
         return 200, body
     if code == 1:  # run 已终结、审计写入失败
         return 502, {
@@ -167,8 +172,17 @@ def _abandon_response(outcome, *, holder=None) -> tuple[int, dict]:
             "audit": "failed",
             "warning": outcome.reason,
         }
-    if code == 3:  # 活进程持锁
-        body = {"ok": False, "error": "live_run", "message": outcome.reason}
+    if code == 3:  # 锁被持有：同进程并发请求 vs 外部活进程（契约 §3.5）
+        same_process = (
+            holder is not None
+            and holder.pid is not None
+            and holder.pid == os.getpid()
+        )
+        body = {
+            "ok": False,
+            "error": "lock_held" if same_process else "live_run",
+            "message": outcome.reason,
+        }
         if holder is not None:
             body["holder"] = {
                 "pid": holder.pid,
@@ -197,17 +211,8 @@ def _abandon_response(outcome, *, holder=None) -> tuple[int, dict]:
 
 @router.post("/dashboard/api/product/runs/{run_id}/abandon")
 async def abandon_api(run_id: str, request: Request) -> JSONResponse:
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001 - 非法 JSON 一律 400
-        return _bad_request("request body must be JSON")
-    if not isinstance(body, dict):
-        return _bad_request("request body must be a JSON object")
-    reason = str(body.get("reason") or "").strip()
-    if not reason or len(reason) > 500:
-        return _bad_request("reason is required and must be 1..500 characters")
-
-    # 独立审批人令牌闸（fail-closed）：在读取/消耗任何记录之前。insecure 不绕过。
+    # 独立审批人令牌闸（fail-closed）：在解析请求体、读取或消耗任何记录之前。
+    # GATEWAY_ALLOW_INSECURE 不绕过（与 app/routes/chat.py 同一姿势）。
     expected_token = settings.hitl_web_approver_token
     if not expected_token:
         return JSONResponse(
@@ -221,6 +226,16 @@ async def abandon_api(run_id: str, request: Request) -> JSONResponse:
             status_code=403,
         )
     operator = settings.hitl_web_approver_label
+
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - 非法 JSON 一律 400
+        return _bad_request("request body must be JSON")
+    if not isinstance(body, dict):
+        return _bad_request("request body must be a JSON object")
+    reason = str(body.get("reason") or "").strip()
+    if not reason or len(reason) > 500:
+        return _bad_request("reason is required and must be 1..500 characters")
 
     store = DeliveryRunStore(settings.delivery_run_record_dir)
     try:
@@ -236,7 +251,9 @@ async def abandon_api(run_id: str, request: Request) -> JSONResponse:
             status_code=400,
         )
 
-    holder = read_holder(_lock_path(settings.delivery_run_record_dir, run.request.repo))
+    lock_path = _lock_path(settings.delivery_run_record_dir, run.request.repo)
+    lock_existed = lock_path.exists()
+    holder = read_holder(lock_path)
     merge_store = _build_abandon_merge_store()
     audit = _RouteAbandonAudit(route=f"POST /dashboard/api/product/runs/{run_id}/abandon")
     outcome = await abandon_run(
@@ -248,7 +265,15 @@ async def abandon_api(run_id: str, request: Request) -> JSONResponse:
         operator=operator,
         audit=audit,
     )
-    status_code, payload = _abandon_response(outcome, holder=holder)
+    warning = ""
+    if outcome.exit_code == 0 and not outcome.already and lock_existed:
+        warning = "replaced stale delivery lock"
+        if holder is not None:
+            warning += (
+                f" (old pid={holder.pid} started_at={holder.started_at}"
+                f" host={holder.host})"
+            )
+    status_code, payload = _abandon_response(outcome, holder=holder, warning=warning)
     return JSONResponse(payload, status_code=status_code, headers={"Cache-Control": "no-store"})
 
 
@@ -257,7 +282,9 @@ async def abandon_api(run_id: str, request: Request) -> JSONResponse:
 
 def _pending_liveness(item: dict) -> str:
     return approval_metrics.heartbeat_liveness(
-        settings.delivery_run_record_dir, item["run_id"]
+        settings.delivery_run_record_dir,
+        item["run_id"],
+        interval_s=service.heartbeat_interval_s(),
     )
 
 
@@ -265,9 +292,18 @@ def _pending_liveness(item: dict) -> str:
 async def approvals_html(window: str = "7d") -> HTMLResponse:
     if window not in _WINDOWS:
         window = "7d"
-    summary = service.build_ops_summary(window)
-    history = service.build_ops_approvals(window, 50)
-    queue = service.build_approval_queue()
+    try:
+        summary = service.build_ops_summary(window)
+        history = service.build_ops_approvals(window, 50)
+        queue = service.build_approval_queue()
+    except Exception as exc:  # noqa: BLE001 - 未预期异常渲染独立错误区块，不冒充空态
+        return render_shell(
+            "审批中心",
+            "product-approvals",
+            "审批需求、结果、时延与交付运行台账",
+            approval_error_page(type(exc).__name__, redact(str(exc)), window=window),
+            active_key="approvals",
+        )
     for item in queue["items"]:
         item["liveness"] = _pending_liveness(item)
         item["abandonable"] = item["state"] in _ABANDONABLE_STATES

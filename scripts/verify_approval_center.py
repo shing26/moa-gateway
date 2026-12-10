@@ -46,8 +46,8 @@ def _git(field: str) -> str:
 # ── fixture 判据控制 ───────────────────────────────────────────────────
 
 
-def _build_fixtures(base: Path) -> tuple[Path, Path, dict[str, str]]:
-    """构造已知 run 快照与审计事件，返回 (run_dir, log_dir, 期望读数)。"""
+def _build_fixtures(base: Path) -> tuple[Path, Path]:
+    """构造已知 run 快照与审计事件，返回 (run_dir, log_dir)。"""
     now = datetime.now(UTC)
     start = now - timedelta(days=30)
     run_dir = base / "runs"
@@ -105,21 +105,7 @@ def _build_fixtures(base: Path) -> tuple[Path, Path, dict[str, str]]:
     ]
     path = log_dir / f"audit-{now.date().isoformat()}.jsonl"
     path.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n", encoding="utf-8")
-
-    expected = {
-        "requests": "4",            # approved/rejected/stale/open（fx-abandoned 无请求事件）
-        "approved": "1",
-        "rejected": "1",
-        "expired": "1",             # stale sweep 事件
-        "abandoned": "0",           # fx-abandoned 没有 awaiting_push_approval 请求
-        "unresolved": "1",          # fx-open
-        "pass_rate": "0.5",
-        "samples": "1",             # 只有 approved+rejected 两条人工决定里 1 条在（approved 100s, rejected 50s）
-        "runs_in_window": "6",      # fx-outside 在窗外
-        "success_rate": "0.75",     # merged(3, 含 retry)/ (merged3 + rejected1)
-        "retries_total": "1",
-    }
-    return run_dir, log_dir, expected
+    return run_dir, log_dir
 
 
 def _criterion_control() -> dict:
@@ -135,7 +121,7 @@ def _criterion_control() -> dict:
 
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
-        run_dir, log_dir, expected = _build_fixtures(base)
+        run_dir, log_dir = _build_fixtures(base)
         old_run = settings.delivery_run_record_dir
         old_log = settings.log_dir
         settings.delivery_run_record_dir = str(run_dir)
@@ -170,7 +156,9 @@ def _criterion_control() -> dict:
           approval["latency_seconds"]["p50"] == 50.0 and approval["latency_seconds"]["p90"] == 100.0,
           approval["latency_seconds"], {"p50": 50.0, "p90": 100.0})
     check("AC4_runs_in_window", summary["runs"]["total_in_window"] == 8,
-          summary["runs"]["total_in_window"], 7)
+          summary["runs"]["total_in_window"], 8)
+    check("AC4_success_rate_denominator", summary["runs"]["success_rate"] == 0.5,
+          summary["runs"]["success_rate"], 0.5)
     check("AC4_unknown_not_live",
           summary["runs"]["in_flight"]["unknown"] >= 1
           and summary["runs"]["in_flight"]["live"] == 1

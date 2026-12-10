@@ -1,21 +1,8 @@
 # W-P1 审批与交付运营中心 · 证据卡
 
-- 生成时刻：2026-12-09T19:54:23.993722+00:00
-- git.head：`d2d7394df7310842611addc9170946c40976176c`
-- git.status_short：`M app/rendering/dashboard_html.py
- M app/rendering/product_html.py
- M app/routes/product_surface.py
- M app/schemas/product_surface.py
- M app/services/product_surface.py
- M app/static/dashboard.css
- M app/static/dashboard.js
- M tests/unit/test_dashboard_product_surface.py
-?? app/services/approval_metrics.py
-?? docs/acceptance/w-p1-approval-center-live.md
-?? docs/adr/adr-045-approval-operations-center.md
-?? scripts/verify_approval_center.py
-?? tests/unit/test_approval_abandon_api.py
-?? tests/unit/test_approval_metrics.py`
+- 生成时刻：2026-12-09T20:00:20.218122+00:00
+- git.head：`1f40fd53a18a6f9f8438afcd5e2df2f2a621ea81`
+- git.status_short：`M scripts/verify_approval_center.py`
 - 判定：**pass**
 
 ## 判据级对照
@@ -28,7 +15,7 @@
 | AC2_pass_rate_denominator | criterion-control | ✅ | 0.5 | 0.5 |
 | AC3_samples_only_decisions | criterion-control | ✅ | 2 | 2 |
 | AC3_latency_excludes_sweep | criterion-control | ✅ | {'p50': 50.0, 'p90': 100.0, 'samples': 2} | {'p50': 50.0, 'p90': 100.0} |
-| AC4_runs_in_window | criterion-control | ✅ | 8 | 7 |
+| AC4_runs_in_window | criterion-control | ✅ | 8 | 8 |
 | AC4_unknown_not_live | criterion-control | ✅ | {'live': 1, 'stale': 1, 'unknown': 1, 'total': 3} | live=1 stale=1 unknown>=1 |
 | AC4_retries | criterion-control | ✅ | 1 | 1 |
 | AC5_approvals_desc | criterion-control | ✅ | 7 | descending |

@@ -1,3 +1,0 @@
-verdict: pass
-checks: 13/13 passed
-git.head: d2d7394df7310842611addc9170946c40976176c

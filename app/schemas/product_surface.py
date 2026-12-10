@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class GateState(BaseModel):
@@ -164,9 +164,10 @@ class PrCiResponse(BaseModel):
 class OpsSummaryResponse(BaseModel):
     """审批与交付运营中心聚合（§3.5）。嵌套结构以 dict 承载，缺失语义用 null。"""
 
-    model_config = {"protected_namespaces": ()}
+    # ``schema`` 是契约字段名；用别名避免与 BaseModel.schema 同名触发 Pydantic 警告。
+    model_config = {"populate_by_name": True}
 
-    schema: int = 1
+    schema_version: int = Field(1, alias="schema")
     generated_at: str
     data_as_of: str | None = None
     window: dict[str, Any]

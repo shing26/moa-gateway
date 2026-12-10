@@ -600,6 +600,41 @@ def test_product_apis_are_get_only(path, run_dir, log_dir):
         assert client.post(path, json={}).status_code == 405
 
 
+def test_approval_center_error_state_is_not_empty_state(run_dir, log_dir, monkeypatch):
+    """AC9 / 契约 §3.3：未预期异常渲染独立错误区块，不冒充「未采集」。"""
+    from app.routes import product_surface as route_mod
+
+    def boom(window):
+        raise RuntimeError("aggregate exploded")
+
+    monkeypatch.setattr(route_mod.service, "build_ops_summary", boom)
+    with app_client(app) as client:
+        page = client.get("/dashboard/product/approvals")
+    assert page.status_code == 200
+    assert "读取失败" in page.text
+    assert "RuntimeError" in page.text
+    assert "aggregate exploded" in page.text
+    assert "暂无待审批运行" not in page.text
+    assert "这不是「未采集」或「窗口内无数据」" in page.text
+
+
+def test_run_list_liveness_honours_heartbeat_env(run_dir, monkeypatch):
+    """AC4：存活阈值 = 3 × DELIVERY_HEARTBEAT_S，不是写死 90s。"""
+    from datetime import timedelta
+
+    monkeypatch.setenv("DELIVERY_HEARTBEAT_S", "10")
+    _save(run_dir, _run("run-heartbeat", DeliveryRunState.WAITING_CI))
+    (run_dir / "run-heartbeat.heartbeat").write_text(
+        (datetime.now(UTC) - timedelta(seconds=45)).isoformat() + "\n",
+        encoding="utf-8",
+    )
+    with app_client(app) as client:
+        data = client.get("/dashboard/api/product/runs").json()
+    run = next(item for item in data["runs"] if item["run_id"] == "run-heartbeat")
+    # 45s > 3 × 10s → stale；若误用默认 30s（阈值 90s）会变成 live。
+    assert run["liveness"] == "stale"
+
+
 def test_abandon_is_the_only_allowed_post(run_dir, log_dir, monkeypatch):
     """新 POST 存在且受令牌闸保护：无令牌 403、无 run 404；它不放宽其他路径。"""
     monkeypatch.setattr(settings, "hitl_web_approver_token", "tok-get-only")

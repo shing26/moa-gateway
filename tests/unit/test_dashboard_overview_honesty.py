@@ -55,8 +55,7 @@ def test_hero_actions_offer_chat_sessions_and_approvals():
     assert 'href="/dashboard/product/approvals"' in actions
     assert "开始一个任务" in actions
     assert "回看任务记录" in actions
-    # W-P1 §3.2：审批队列扩为审批中心，导航与 hero 入口同名
-    assert "审批中心" in actions
+    assert "审批队列" in actions
 
 
 def test_hero_names_delivery_run_concept():

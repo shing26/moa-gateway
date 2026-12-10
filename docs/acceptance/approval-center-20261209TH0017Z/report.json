@@ -1,9 +1,9 @@
 {
   "script": "scripts/verify_approval_center.py",
-  "generated_at": "2026-12-09T19:54:23.993722+00:00",
+  "generated_at": "2026-12-09T20:00:20.218122+00:00",
   "git": {
-    "head": "d2d7394df7310842611addc9170946c40976176c",
-    "status_short": "M app/rendering/dashboard_html.py\n M app/rendering/product_html.py\n M app/routes/product_surface.py\n M app/schemas/product_surface.py\n M app/services/product_surface.py\n M app/static/dashboard.css\n M app/static/dashboard.js\n M tests/unit/test_dashboard_product_surface.py\n?? app/services/approval_metrics.py\n?? docs/acceptance/w-p1-approval-center-live.md\n?? docs/adr/adr-045-approval-operations-center.md\n?? scripts/verify_approval_center.py\n?? tests/unit/test_approval_abandon_api.py\n?? tests/unit/test_approval_metrics.py"
+    "head": "1f40fd53a18a6f9f8438afcd5e2df2f2a621ea81",
+    "status_short": "M scripts/verify_approval_center.py"
   },
   "environment": {
     "python": "3.13.14",
@@ -172,7 +172,7 @@
         "criterion": "AC4_runs_in_window",
         "ok": true,
         "got": 8,
-        "expected": 7
+        "expected": 8
       },
       {
         "criterion": "AC4_unknown_not_live",

@@ -307,10 +307,21 @@ def push_approval_cohort(
     latencies: list[float] = []
     for run_id, request_at in requests.items():
         events = events_by_run.get(run_id, [])
-        decision: tuple[datetime, str] | None = None
-        for parsed, action, _entry in events:
-            if action in ("approved", "approval_rejected") and decision is None:
-                decision = (parsed, action)
+        # 契约 §3.4 C 的结果优先级：approved 先于 approval_rejected。
+        # 每个动作取窗口内最早一条，避免同一 run 多次进入审批时用后一次决定。
+        approved_event = next(
+            ((parsed, action) for parsed, action, _entry in events if action == "approved"),
+            None,
+        )
+        rejected_event = next(
+            (
+                (parsed, action)
+                for parsed, action, _entry in events
+                if action == "approval_rejected"
+            ),
+            None,
+        )
+        decision = approved_event or rejected_event
         has_stale = any(action == "stale_push_approval_expired" for _t, action, _e in events)
         run = runs_by_id.get(run_id)
 
@@ -414,6 +425,21 @@ def merge_approval_cohort(
 # ── 心跳存活（§3.4 F）──────────────────────────────────────────────────
 
 
+def heartbeat_interval_seconds(raw: str | None) -> float:
+    """把 ``DELIVERY_HEARTBEAT_S`` 的原始值解析成秒；非法/非正数回退默认 30s。
+
+    与 ``apps.code_review_pipeline.delivery.heartbeat._default_interval_s`` 的
+    回退语义一致，但本函数不读环境变量：调用方负责传入原始字符串。
+    """
+    if raw is None or not str(raw).strip():
+        return DEFAULT_HEARTBEAT_INTERVAL_S
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return DEFAULT_HEARTBEAT_INTERVAL_S
+    return value if value > 0 else DEFAULT_HEARTBEAT_INTERVAL_S
+
+
 def heartbeat_liveness(
     run_dir: str | Path,
     run_id: str,
@@ -441,6 +467,7 @@ def run_ledger(
     start: datetime | None,
     end: datetime,
     now: datetime,
+    heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
 ) -> dict[str, Any]:
     """窗口内运行台账：按状态计数、成功率、失败码、在途存活、重试。"""
     in_window: list[dict[str, Any]] = []
@@ -463,7 +490,12 @@ def run_ledger(
         if code is not None:
             failure_codes[code] = failure_codes.get(code, 0) + 1
         if state in IN_FLIGHT_STATES:
-            liveness = heartbeat_liveness(run_dir, str(payload.get("run_id")), now=now)
+            liveness = heartbeat_liveness(
+                run_dir,
+                str(payload.get("run_id")),
+                now=now,
+                interval_s=heartbeat_interval_s,
+            )
             if liveness == "live":
                 live += 1
             elif liveness == "stale":
@@ -549,6 +581,7 @@ def compute_ops_summary(
     *,
     window: str,
     now: datetime | None = None,
+    heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
 ) -> dict[str, Any]:
     """按 §3.5 的响应形状产出审批与交付运营中心的全量聚合。"""
     parse_window(window)
@@ -628,7 +661,14 @@ def compute_ops_summary(
             "latency_seconds": {"p50": None, "p90": None, "samples": None},
         }
     else:
-        runs = run_ledger(run_payloads, run_dir=run_dir, start=start, end=end, now=moment)
+        runs = run_ledger(
+            run_payloads,
+            run_dir=run_dir,
+            start=start,
+            end=end,
+            now=moment,
+            heartbeat_interval_s=heartbeat_interval_s,
+        )
         merge_approval = merge_approval_cohort(run_payloads, start=start, end=end)
 
     coverage = audit_coverage(
@@ -808,6 +848,7 @@ __all__ = [
     "approval_history",
     "audit_coverage",
     "compute_ops_summary",
+    "heartbeat_interval_seconds",
     "heartbeat_liveness",
     "latency_summary",
     "merge_approval_cohort",

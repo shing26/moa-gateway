@@ -237,6 +237,20 @@ def test_cohort_all_expired_pass_rate_is_null(tmp_path: Path) -> None:
     assert cohort["expiry_rate"] == pytest.approx(1.0)
 
 
+def test_cohort_approved_takes_priority_over_rejected(tmp_path: Path) -> None:
+    """契约 §3.4 C：结果优先级 approved > approval_rejected。"""
+    start = NOW - timedelta(days=30)
+    events = [
+        _event("r-both", "awaiting_push_approval", start + timedelta(days=1)),
+        _event("r-both", "approval_rejected", start + timedelta(days=1, seconds=10)),
+        _event("r-both", "approved", start + timedelta(days=1, seconds=20), approver="alice"),
+    ]
+    cohort = m.push_approval_cohort(events, [], start=start, end=NOW)
+    assert cohort["requests"] == 1
+    assert cohort["approved"] == 1
+    assert cohort["rejected"] == 0
+
+
 def test_cohort_repeated_request_counts_once(tmp_path: Path) -> None:
     start = NOW - timedelta(days=7)
     events = [
@@ -367,6 +381,23 @@ def test_heartbeat_liveness_missing_or_corrupt_is_unknown(tmp_path: Path) -> Non
     assert m.heartbeat_liveness(tmp_path, "r-none", now=NOW) == "unknown"
     (tmp_path / "r-bad.heartbeat").write_text("not-a-timestamp", encoding="utf-8")
     assert m.heartbeat_liveness(tmp_path, "r-bad", now=NOW) == "unknown"
+
+
+def test_heartbeat_liveness_honours_interval(tmp_path: Path) -> None:
+    """存活阈值是 3 × 心跳间隔（契约 §3.4 F 的 DELIVERY_HEARTBEAT_S）。"""
+    _write_heartbeat(tmp_path, "r-45s", NOW - timedelta(seconds=45))
+    # 默认 30s → 阈值 90s：45s 仍算 live
+    assert m.heartbeat_liveness(tmp_path, "r-45s", now=NOW) == "live"
+    # 显式 10s → 阈值 30s：45s 已 stale
+    assert m.heartbeat_liveness(tmp_path, "r-45s", now=NOW, interval_s=10) == "stale"
+
+
+def test_heartbeat_interval_seconds_falls_back() -> None:
+    assert m.heartbeat_interval_seconds(None) == 30.0
+    assert m.heartbeat_interval_seconds("") == 30.0
+    assert m.heartbeat_interval_seconds("15") == 15.0
+    assert m.heartbeat_interval_seconds("not-a-number") == 30.0
+    assert m.heartbeat_interval_seconds("-3") == 30.0
 
 
 # ── 交付运行台账 ─────────────────────────────────────────────────────

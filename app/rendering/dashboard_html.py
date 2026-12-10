@@ -341,7 +341,7 @@ def overview_page() -> str:
   <div class="hero-actions">
     <a class="btn btn-primary" href="/dashboard/chat">开始一个任务</a>
     <a class="btn btn-ghost" href="/dashboard/sessions">回看任务记录</a>
-    <a class="btn btn-ghost" href="/dashboard/product/approvals">审批中心</a>
+    <a class="btn btn-ghost" href="/dashboard/product/approvals">审批队列</a>
   </div>
   <p class="hero-note">Web 只展示任务执行与处理过程；创建 DeliveryRun、推送与合并需在命令行完成人工审批。</p>
 </section>

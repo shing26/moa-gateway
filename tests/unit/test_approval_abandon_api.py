@@ -413,10 +413,50 @@ def test_abandon_replaces_stale_lock_with_warning(run_dir, log_dir, approver_tok
             json={"reason": "cleanup"},
         )
     assert response.status_code == 200
-    assert response.json()["ok"] is True
+    body = response.json()
+    assert body["ok"] is True
+    # AC7：陈旧锁替换要在响应里给出 warning（不能只打到 stderr）
+    assert "replaced stale delivery lock" in body["warning"]
+    assert "pid=999999" in body["warning"]
     assert DeliveryRunStore(run_dir).load("run-stale").state is DeliveryRunState.ABANDONED
     # 锁文件已被释放（finally release）
     assert not (run_dir / ".locks" / "delivery-owner-name.lock").exists()
+
+
+def test_abandon_in_process_lock_reports_lock_held(run_dir, log_dir, approver_token, monkeypatch):
+    """同进程内的并发请求（锁 pid == 当前进程）→ 409 lock_held（契约 §3.5）。"""
+    import os
+
+    _save(run_dir, _run("run-busy", DeliveryRunState.NEEDS_HUMAN))
+    _write_lock(run_dir, "owner/name", pid=os.getpid(), alive=True)
+    from apps.code_review_pipeline.delivery import abandon as abandon_mod
+
+    monkeypatch.setattr(abandon_mod, "acquire", lambda path, **kwargs: None)
+    with app_client(app) as client:
+        response = client.post(
+            "/dashboard/api/product/runs/run-busy/abandon",
+            headers=_abandon_headers(),
+            json={"reason": "cleanup"},
+        )
+    assert response.status_code == 409
+    body = response.json()
+    assert body["error"] == "lock_held"
+    assert body["holder"]["pid"] == os.getpid()
+    assert DeliveryRunStore(run_dir).load("run-busy").state is DeliveryRunState.NEEDS_HUMAN
+    assert _audit_lines(log_dir) == []
+
+
+def test_token_gate_runs_before_body_validation(run_dir, log_dir, approver_token):
+    """AC6：无令牌时即使请求体非法也先 403，不泄露后续校验行为。"""
+    _seed_abandonable(run_dir)
+    with app_client(app) as client:
+        response = client.post(
+            "/dashboard/api/product/runs/run-open/abandon",
+            content=b"{not-json",
+            headers={"Content-Type": "application/json"},
+        )
+    assert response.status_code == 403
+    assert _audit_lines(log_dir) == []
 
 
 # ── 有 PR 的 run：MergeStore 语义（AC7/AC8）──────────────────────────
