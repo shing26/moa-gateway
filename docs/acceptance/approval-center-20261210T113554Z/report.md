@@ -1,8 +1,8 @@
 # W-P1 审批与交付运营中心 · 证据卡
 
-- 生成时刻：2026-12-10T04:27:46.862867+00:00
-- git.head：`d9e0d0ca5229c177c42251b392492067f15b8c86`
-- git.status_short：`M docs/acceptance/w-p1-approval-center-live.md`
+- 生成时刻：2026-12-10T11:36:15.296310+00:00
+- git.head：`0a9f3c5b7f0289bfa8807700c4ccf3155d4564a7`
+- git.status_short：`(clean)`
 - 判定：**pass**
 
 ## 判据级对照

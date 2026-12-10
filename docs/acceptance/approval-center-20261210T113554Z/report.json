@@ -1,9 +1,9 @@
 {
   "script": "scripts/verify_approval_center.py",
-  "generated_at": "2026-12-10T04:27:46.862867+00:00",
+  "generated_at": "2026-12-10T11:36:15.296310+00:00",
   "git": {
-    "head": "d9e0d0ca5229c177c42251b392492067f15b8c86",
-    "status_short": "M docs/acceptance/w-p1-approval-center-live.md"
+    "head": "0a9f3c5b7f0289bfa8807700c4ccf3155d4564a7",
+    "status_short": ""
   },
   "environment": {
     "python": "3.13.14",
