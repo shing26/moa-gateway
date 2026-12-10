@@ -2,7 +2,7 @@
 
 - 契约：`plans/w-p1-approval-center.md`（v1.0，冻结）
 - 证据卡：`scripts/verify_approval_center.py`；本次证据目录
-  `docs/acceptance/approval-center-20261209TH5421Z/`（13/13 checks pass，
+  `docs/acceptance/approval-center-20261210T043000Z/`（14/14 checks pass，
   含 4 张截图：live 1280/390、空态、台账筛选）
 - ADR：`docs/adr/adr-045-approval-operations-center.md`
 
