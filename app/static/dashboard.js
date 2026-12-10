@@ -1009,6 +1009,86 @@
     });
   }
 
+  // ── 审批中心：关闭并放弃（本期唯一写操作）────────────────────────
+  // 令牌只存内存变量，请求后立即清空；不写 localStorage、不打日志。
+  function initAbandon() {
+    var dialog = document.getElementById('abandon-dialog');
+    if (!dialog) return;
+    var runIdInput = document.getElementById('abandon-run-id');
+    var reasonInput = document.getElementById('abandon-reason');
+    var tokenInput = document.getElementById('abandon-token');
+    var statusEl = document.getElementById('abandon-status');
+    var cancelBtn = document.getElementById('abandon-cancel');
+    var form = document.getElementById('abandon-form');
+    var currentRunId = '';
+
+    function openDialog(runId) {
+      currentRunId = runId;
+      runIdInput.textContent = runId;
+      reasonInput.value = '';
+      tokenInput.value = '';
+      statusEl.textContent = '';
+      if (typeof dialog.showModal === 'function') dialog.showModal();
+      else dialog.setAttribute('open', '');
+      reasonInput.focus();
+    }
+
+    function closeDialog() {
+      if (typeof dialog.close === 'function') dialog.close();
+      else dialog.removeAttribute('open');
+      tokenInput.value = '';
+    }
+
+    $$('[data-abandon-run]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        openDialog(btn.getAttribute('data-abandon-run') || '');
+      });
+    });
+    if (cancelBtn) cancelBtn.addEventListener('click', closeDialog);
+
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      var reason = (reasonInput.value || '').trim();
+      var token = tokenInput.value || '';
+      if (!reason) {
+        statusEl.textContent = '放弃原因必填（1–500 字）。';
+        return;
+      }
+      if (!token) {
+        statusEl.textContent = '请输入审批令牌（X-HITL-Approver-Token）。';
+        return;
+      }
+      statusEl.textContent = '提交中…';
+      fetch('/dashboard/api/product/runs/' + encodeURIComponent(currentRunId) + '/abandon', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-HITL-Approver-Token': token },
+        body: JSON.stringify({ reason: reason })
+      }).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (res.ok) {
+            closeDialog();
+            toast(data.already ? '该运行已是 abandoned，无需重复操作' : '已放弃并写入审计', 'success');
+            window.setTimeout(function () { window.location.reload(); }, 600);
+          } else if (res.status === 503) {
+            statusEl.textContent = data.message || 'Web 审批未配置（web_approver_not_configured）。';
+          } else if (res.status === 403) {
+            statusEl.textContent = data.message || '审批令牌无效（403）。';
+          } else if (res.status === 409) {
+            statusEl.textContent = data.message || '运行被拒绝或锁被占用（409）。';
+          } else if (res.status === 502) {
+            statusEl.textContent = '运行已终结但审计写入失败（502），请按运行手册补写审计。';
+          } else {
+            statusEl.textContent = data.message || ('请求失败: ' + res.status);
+          }
+        });
+      }).catch(function (err) {
+        statusEl.textContent = '请求失败：' + err.message;
+      }).finally(function () {
+        tokenInput.value = '';
+      });
+    });
+  }
+
   document.addEventListener('DOMContentLoaded', function () {
     initHealthChip();
     var page = document.body.dataset.page;
@@ -1020,6 +1100,7 @@
     if (page === 'test') initTest();
     if (page === 'logs') initLogs();
     if (page === 'ops') initOps();
+    if (page === 'product-approvals') initAbandon();
     var refresh = document.getElementById('refresh-btn');
     if (refresh) {
       refresh.addEventListener('click', function () {

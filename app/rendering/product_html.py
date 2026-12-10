@@ -120,7 +120,8 @@ def approvals_page(data: dict[str, Any]) -> str:
 """
 
 
-def runs_page(data: dict[str, Any]) -> str:
+def runs_page(data: dict[str, Any], *, filters: dict[str, Any] | None = None) -> str:
+    filters = filters or {}
     runs = data.get("runs") or []
     if runs:
         rows = "\n".join(
@@ -130,7 +131,11 @@ def runs_page(data: dict[str, Any]) -> str:
             f'<td data-label="Repo" class="mono">{esc(run["repo"])}</td>'
             f'<td data-label="标题">{esc(run["title"]) or "—"}</td>'
             f'<td data-label="状态">{_pill(run["state_label"], "info")}</td>'
+            f'<td data-label="失败码" class="mono">{esc(run["failure_code"]) or "—"}</td>'
+            f'<td data-label="重试自" class="mono">{esc(run["retry_of"]) or "—"}</td>'
             f'<td data-label="Bundle hash" class="mono mono-wrap">{esc(run["bundle_hash"])}</td>'
+            f'<td data-label="存活">{_liveness_cell(run)}</td>'
+            f'<td data-label="审计">{"有" if run["has_audit"] else "无"}</td>'
             f'<td data-label="更新时间" class="mono">{esc(run["updated_at"]) or "未记录"}</td>'
             f'<td data-label="PR">{_pr_link(run["pr_url"], "PR")}</td>'
             "</tr>"
@@ -140,12 +145,14 @@ def runs_page(data: dict[str, Any]) -> str:
   <div class="table-wrap table-wrap-responsive">
     <table class="data-table responsive-stack">
       <thead><tr><th>Run ID</th><th>Repo</th><th>标题</th><th>状态</th>
-      <th>Bundle hash</th><th>更新时间</th><th>PR</th></tr></thead>
+      <th>失败码</th><th>重试自</th><th>Bundle hash</th><th>存活</th><th>审计</th>
+      <th>更新时间</th><th>PR</th></tr></thead>
       <tbody>{rows}</tbody>
     </table>
   </div>"""
     else:
-        body = _empty("暂无 Run Record（未采集）")
+        has_filters = bool(filters.get("state") or filters.get("failure_code") or filters.get("retry_only"))
+        body = _empty("没有匹配的 Run Record" if has_filters else "暂无 Run Record（未采集）")
     return f"""
 <section class="stat-band" aria-label="Run Record 概览">
   {_stat("Run 总数", data.get("count", 0))}
@@ -156,10 +163,43 @@ def runs_page(data: dict[str, Any]) -> str:
     <h2>DeliveryRun 列表</h2>
     <span class="muted">点击 Run ID 查看验证命令、退出码与审批时间线</span>
   </div>
+  <form class="filter-bar" method="get" action="/dashboard/product/runs">
+    <label class="inline-field">状态
+      <input class="input input-sm" name="state" value="{esc(filters.get("state", ""))}" placeholder="逗号分隔，如 needs_human,failed" autocomplete="off">
+    </label>
+    <label class="inline-field">失败码
+      <input class="input input-sm" name="failure_code" value="{esc(filters.get("failure_code", ""))}" placeholder="如 approval_timed_out" autocomplete="off">
+    </label>
+    <label class="inline-field">窗口
+      <select class="input input-sm" name="window">
+        {_window_options(filters.get("window", "all"))}
+      </select>
+    </label>
+    <label class="inline-field checkbox-field">
+      <input type="checkbox" name="retry_only" value="true"{" checked" if filters.get("retry_only") else ""}>
+      仅重试
+    </label>
+    <button class="btn btn-ghost btn-sm" type="submit">筛选</button>
+  </form>
   {body}
   {_source_note(data.get("source_note", ""))}
 </section>
 """
+
+
+def _window_options(current: str) -> str:
+    return "".join(
+        f'<option value="{key}"{" selected" if key == current else ""}>{key}</option>'
+        for key in ("all", "7d", "30d")
+    )
+
+
+def _liveness_cell(run: dict[str, Any]) -> str:
+    liveness = run.get("liveness") or "unknown"
+    age = run.get("heartbeat_age_s")
+    age_text = f" · {age}s" if isinstance(age, (int, float)) else ""
+    label = {"live": "live", "stale": "stale", "unknown": "unknown"}.get(liveness, liveness)
+    return _pill(f"{label}{age_text}", {"live": "good", "stale": "warn", "unknown": "neutral"}[label])
 
 
 def not_found_page(run_id: str) -> str:
@@ -453,7 +493,241 @@ def pr_ci_page(data: dict[str, Any]) -> str:
 """
 
 
+def _fmt_null(value: Any) -> str:
+    return "—" if value is None else str(value)
+
+
+def _fmt_rate(value: Any) -> str:
+    return "—" if value is None else f"{float(value) * 100:.1f}%"
+
+
+def _fmt_seconds(value: Any) -> str:
+    return "—" if value is None else f"{float(value):.1f} s"
+
+
+def _kpi_card(label: str, value: Any, *, definition: str, source: str, sample: str) -> str:
+    return (
+        '<details class="kpi-card"><summary>'
+        f'<span class="stat-label">{esc(label)}</span>'
+        f'<strong class="stat-value">{esc(value)}</strong></summary>'
+        '<div class="kpi-def">'
+        f'<p>{esc(definition)}</p>'
+        f'<p class="muted">来源：{esc(source)}</p>'
+        f'<p class="muted">样本：{esc(sample)}</p>'
+        "</div></details>"
+    )
+
+
+def approval_center_page(
+    summary: dict[str, Any],
+    history: dict[str, Any],
+    queue: dict[str, Any],
+    *,
+    window: str = "7d",
+) -> str:
+    """审批与交付运营中心：数据状态条 + KPI 带 + 待审批列表 + 审批历史 + 口径。"""
+    source = summary.get("source") or {}
+    approval = summary.get("approval") or {}
+    runs = summary.get("runs") or {}
+    merge_approval = summary.get("merge_approval") or {}
+    definitions = approval.get("definitions") or {}
+
+    run_status = source.get("run_status") or "uncollected"
+    audit_status = source.get("audit_status") or "uncollected"
+    run_status_label = {"ok": "正常", "partial": "部分", "uncollected": "未采集"}.get(run_status, run_status)
+    audit_status_label = {"ok": "正常", "partial": "部分", "uncollected": "未采集"}.get(audit_status, audit_status)
+    status_tone = {"ok": "good", "partial": "warn", "uncollected": "neutral"}.get(audit_status, "neutral")
+
+    status_bar = f"""
+<section class="panel panel-status" aria-label="数据状态">
+  <div class="panel-head"><h2>数据状态</h2></div>
+  <dl class="config-list">
+    <div><dt>生成时刻</dt><dd class="mono">{esc(summary.get("generated_at") or "—")}</dd></div>
+    <div><dt>窗口</dt><dd class="mono">{esc(summary.get("window", {}).get("key", "—"))}（{esc(summary.get("window", {}).get("start") or "∞")} → {esc(summary.get("window", {}).get("end") or "—")}，UTC）</dd></div>
+    <div><dt>数据截止</dt><dd class="mono">{esc(summary.get("data_as_of") or "未采集")}</dd></div>
+    <div><dt>Run 来源</dt><dd>{_pill(f"{run_status_label}（{source.get('run_records', '—')} 条）", "good" if run_status == "ok" else ("warn" if run_status == "partial" else "neutral"))}</dd></div>
+    <div><dt>审计来源</dt><dd>{_pill(f"{audit_status_label}（{source.get('audit_files', '—')} 文件）", status_tone)}</dd></div>
+    <div><dt>数据目录</dt><dd class="mono mono-wrap">{esc(str(source.get("run_dir") or ""))}<br>{esc(str(source.get("log_dir") or ""))}</dd></div>
+  </dl>
+  <p class="panel-note">刷新链接：<a class="text-link" href="/dashboard/product/approvals?window={esc(window)}">重新读取</a> · 窗口切换：<a class="text-link" href="/dashboard/product/approvals?window=7d">7d</a> / <a class="text-link" href="/dashboard/product/approvals?window=30d">30d</a> / <a class="text-link" href="/dashboard/product/approvals?window=all">all</a></p>
+</section>
+"""
+
+    pending = summary.get("pending") or {}
+    latency = approval.get("latency_seconds") or {}
+    merge_latency = merge_approval.get("latency_seconds") or {}
+    in_flight = runs.get("in_flight") or {}
+    retries = runs.get("retries") or {}
+
+    kpi_band = f"""
+<section class="stat-band kpi-band" aria-label="关键指标">
+  {_kpi_card("待推送审批", _fmt_null(pending.get("push")), definition="当前 state=ready_for_push_approval 的 run 数（瞬时）", source="Run 快照", sample=f"窗口 {window}")}
+  {_kpi_card("待合并审批", _fmt_null(pending.get("merge")), definition="当前 state=awaiting_merge_approval 的 run 数（瞬时）", source="Run 快照", sample=f"窗口 {window}")}
+  {_kpi_card("在途 live/stale/unknown", f"{_fmt_null(in_flight.get('live'))}/{_fmt_null(in_flight.get('stale'))}/{_fmt_null(in_flight.get('unknown'))}", definition="非终态且非挂起态的 run 按心跳年龄判定存活", source="心跳文件 <run_id>.heartbeat", sample=f"窗口 {window}")}
+  {_kpi_card("窗口内审批请求", _fmt_null(approval.get("requests")), definition=str(definitions.get("requests", "")), source="审计 delivery_lifecycle", sample=f"窗口 {window}")}
+  {_kpi_card("人工批准 / 拒绝", f"{_fmt_null(approval.get('approved'))} / {_fmt_null(approval.get('rejected'))}", definition="推送审批的人工决定（approved / approval_rejected）", source="审计 delivery_lifecycle", sample=f"窗口 {window}")}
+  {_kpi_card("过期清理 / 未决", f"{_fmt_null(approval.get('expired'))} / {_fmt_null(approval.get('unresolved'))}", definition="过期清理为清扫事件或 approval_timed_out；未决为截止时仍无结果", source="审计 + Run 快照", sample=f"窗口 {window}")}
+  {_kpi_card("放行率", _fmt_rate(approval.get("pass_rate")), definition=str(definitions.get("pass_rate", "")), source="approved/(approved+rejected)", sample=f"{_fmt_null(approval.get('approved'))}+{_fmt_null(approval.get('rejected'))} 条人工决定")}
+  {_kpi_card("审批时延 p50/p90", f"{_fmt_seconds(latency.get('p50'))} / {_fmt_seconds(latency.get('p90'))}", definition=str(definitions.get("latency_seconds", "")), source="request→decision（仅人工决定）", sample=f"样本 {_fmt_null(latency.get('samples'))}")}
+  {_kpi_card("交付成功率", _fmt_rate(runs.get("success_rate")), definition="merged/(merged+failed+budget_exhausted+rejected+needs_human)；abandoned 与在途不进分母", source="Run 快照", sample=f"窗口 {window}")}
+  {_kpi_card("失败运行 / 重试", f"{_fmt_null(runs.get('by_state', {}).get('failed'))} / {_fmt_null(retries.get('total'))}", definition="失败运行数与 retry: 前缀重试数", source="Run 快照 request.source_ref", sample=f"窗口 {window}")}
+</section>
+"""
+
+    # 待审批列表
+    items = queue.get("items") or []
+    if items:
+        pending_rows = "\n".join(_pending_row(item) for item in items)
+        pending_body = f"""
+  <div class="table-wrap table-wrap-responsive">
+    <table class="data-table responsive-stack">
+      <thead><tr><th>Run ID</th><th>Repo</th><th>状态</th><th>Bundle hash</th>
+      <th>审批类型</th><th>过期</th><th>白名单</th><th>自审批</th><th>PR</th><th>存活</th><th>操作</th></tr></thead>
+      <tbody>{pending_rows}</tbody>
+    </table>
+  </div>"""
+    else:
+        pending_body = _empty("暂无待审批运行")
+    pending_section = f"""
+<section class="panel">
+  <div class="panel-head">
+    <h2>待审批列表</h2>
+    <span class="muted">live 表示审批在终端/飞书进行，Web 不可代批；stale/unknown 可关闭并放弃</span>
+  </div>
+  {pending_body}
+  {_source_note(queue.get("source_note", ""))}
+</section>
+"""
+
+    # 审批历史
+    history_items = history.get("items") or []
+    if history_items:
+        history_rows = "\n".join(
+            "<tr>"
+            f'<td data-label="时间" class="mono mono-wrap">{esc(item.get("at") or "未记录")}</td>'
+            f'<td data-label="Run ID" class="mono mono-wrap">{_run_detail_link(item.get("run_id"))}</td>'
+            f'<td data-label="类型">{_pill(item.get("type") or "", "accent")}</td>'
+            f'<td data-label="事件">{_pill(item.get("event") or "", "info")}</td>'
+            f'<td data-label="操作者">{esc(item.get("operator") or "未记录")}</td>'
+            f'<td data-label="门禁">{esc(item.get("gate") or "未记录")}</td>'
+            f'<td data-label="来源">{esc(item.get("source") or "")}</td>'
+            "</tr>"
+            for item in history_items
+        )
+        history_body = f"""
+  <div class="table-wrap table-wrap-responsive">
+    <table class="data-table responsive-stack">
+      <thead><tr><th>时间</th><th>Run ID</th><th>类型</th><th>事件</th><th>操作者</th><th>门禁</th><th>来源</th></tr></thead>
+      <tbody>{history_rows}</tbody>
+    </table>
+  </div>"""
+    else:
+        history_body = _empty("窗口内无审批事件")
+    history_section = f"""
+<section class="panel">
+  <div class="panel-head">
+    <h2>审批历史</h2>
+    <span class="muted">窗口内最近 {esc(history.get("limit", 50))} 条审批相关事件，按时间降序</span>
+  </div>
+  {history_body}
+  {_source_note(history.get("source_note", ""))}
+</section>
+"""
+
+    notes = "".join(f"<li>{esc(note)}</li>" for note in (summary.get("notes") or []))
+    definitions_panel = f"""
+<details class="fold-panel">
+  <summary>口径与边界（展开查看定义）</summary>
+  <div class="panel">
+    <ul class="demo-steps">
+      <li>过期（expired）是过期巡检/批量清理的清扫时间或 approval_timed_out，不是审批截止时间，绝不进入审批时延。</li>
+      <li>旧审计事件可能没有操作者（approver/operator 缺失），如实显示「未记录」，不从 run_id/session_id 推断。</li>
+      <li>审计可能缺文件；合并审批来自 run 快照的 merge.transitions 同步副本，可能滞后于 Postgres。</li>
+      <li>默认 7d 窗口在数据陈旧的部署里可能为 0，这是真实事实而非故障。</li>
+      <li>Web 只提供「关闭并放弃（abandon）」这一种写动作；批准/拒绝/合并仍在终端/飞书/GitHub 评论完成。</li>
+      {notes}
+    </ul>
+  </div>
+</details>
+"""
+
+    footer = f"""
+<section class="panel">
+  <div class="panel-head"><h2>证据与复核</h2></div>
+  <dl class="config-list">
+    <div><dt>证据卡</dt><dd><pre class="code-block">{esc('uv run python scripts/verify_approval_center.py --run-dir <dir> --log-dir <dir> --window 30d --out docs/acceptance/approval-center-<ts>')}</pre></dd></div>
+    <div><dt>运行手册</dt><dd>契约 plans/w-p1-approval-center.md；live 边界 docs/acceptance/w-p1-approval-center-live.md</dd></div>
+  </dl>
+</section>
+<dialog id="abandon-dialog" class="abandon-dialog" aria-labelledby="abandon-title">
+  <form id="abandon-form">
+    <h3 id="abandon-title">关闭并放弃运行 <span class="mono mono-wrap" id="abandon-run-id"></span></h3>
+    <label class="form-stack-label">放弃原因（必填，1–500 字）
+      <textarea id="abandon-reason" maxlength="500" rows="3" required></textarea>
+    </label>
+    <label class="form-stack-label">审批令牌 <span class="muted">（仅本次请求使用，不落盘）</span>
+      <input id="abandon-token" type="password" autocomplete="off" required>
+    </label>
+    <div class="form-row">
+      <button type="button" class="btn btn-ghost" id="abandon-cancel">取消</button>
+      <button type="submit" class="btn btn-danger" id="abandon-confirm">确认放弃</button>
+    </div>
+    <p class="form-hint" id="abandon-status" role="status"></p>
+  </form>
+</dialog>
+"""
+
+    return status_bar + kpi_band + pending_section + history_section + definitions_panel + footer
+
+
+def approval_error_page(error_type: str, message: str, *, window: str = "7d") -> str:
+    """未预期异常态（契约 §3.3）：独立错误区块，绝不渲染成空态。"""
+    return f"""
+<section class="panel panel-status" role="alert" aria-label="审批中心读取失败">
+  <div class="panel-head"><h2>读取失败</h2></div>
+  <p class="panel-note">审批中心聚合读取时发生未预期异常；本页不展示任何指标，这不是「未采集」或「窗口内无数据」。</p>
+  <dl class="config-list">
+    <div><dt>异常类型</dt><dd class="mono">{esc(error_type)}</dd></div>
+    <div><dt>消息</dt><dd class="mono mono-wrap">{esc(message)}</dd></div>
+  </dl>
+  <p class="panel-note"><a class="text-link" href="/dashboard/product/approvals?window={esc(window)}">重试</a></p>
+</section>
+"""
+
+
+def _pending_row(item: dict[str, Any]) -> str:
+    liveness = item.get("liveness") or "unknown"
+    liveness_label = {"live": "live", "stale": "stale", "unknown": "unknown"}.get(liveness, liveness)
+    liveness_tone = {"live": "good", "stale": "warn", "unknown": "neutral"}[liveness_label]
+    if liveness == "live":
+        action = '<span class="muted">审批在终端/飞书进行，Web 不可代批</span>'
+    elif item.get("abandonable"):
+        action = (
+            f'<button class="btn btn-danger btn-sm" type="button" data-abandon-run="{esc(item["run_id"])}">'
+            "关闭并放弃</button>"
+        )
+    else:
+        action = '<span class="muted">该状态不可放弃</span>'
+    return (
+        "<tr>"
+        f'<td data-label="Run ID" class="mono mono-wrap">{_run_detail_link(item["run_id"])}</td>'
+        f'<td data-label="Repo" class="mono">{esc(item["repo"])}</td>'
+        f'<td data-label="状态">{_pill(item["state_label"], "info")}</td>'
+        f'<td data-label="Bundle hash" class="mono mono-wrap">{esc(item["bundle_hash"])}</td>'
+        f'<td data-label="审批类型">{_pill(item["approval_type_label"], "accent")}</td>'
+        f'<td data-label="过期">{_gate_cell(item["gate"]["expiry"])}</td>'
+        f'<td data-label="白名单">{_gate_cell(item["gate"]["allowlist"])}</td>'
+        f'<td data-label="自审批">{_gate_cell(item["gate"]["self_approval"])}</td>'
+        f'<td data-label="PR">{_pr_link(item["pr_url"], "PR")}</td>'
+        f'<td data-label="存活">{_pill(liveness_label, liveness_tone)}</td>'
+        f'<td data-label="操作">{action}</td>'
+        "</tr>"
+    )
+
+
 __all__ = [
+    "approval_center_page",
+    "approval_error_page",
     "approvals_page",
     "evidence_page",
     "not_found_page",

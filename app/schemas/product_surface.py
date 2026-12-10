@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class GateState(BaseModel):
@@ -53,6 +53,11 @@ class RunSummary(BaseModel):
     bundle_hash: str = ""
     pr_url: str = ""
     updated_at: str = ""
+    failure_code: str = ""
+    retry_of: str = ""
+    heartbeat_age_s: float | None = None
+    liveness: str = "unknown"
+    has_audit: bool = False
 
 
 class RunListResponse(BaseModel):
@@ -156,7 +161,57 @@ class PrCiResponse(BaseModel):
     source_note: str = ""
 
 
+class OpsSummaryResponse(BaseModel):
+    """审批与交付运营中心聚合（§3.5）。嵌套结构以 dict 承载，缺失语义用 null。"""
+
+    # ``schema`` 是契约字段名；用别名避免与 BaseModel.schema 同名触发 Pydantic 警告。
+    model_config = {"populate_by_name": True}
+
+    schema_version: int = Field(1, alias="schema")
+    generated_at: str
+    data_as_of: str | None = None
+    window: dict[str, Any]
+    source: dict[str, Any]
+    pending: dict[str, Any]
+    approval: dict[str, Any]
+    runs: dict[str, Any]
+    merge_approval: dict[str, Any]
+    notes: list[str] = []
+    bounds: dict[str, Any]
+
+
+class OpsApprovalsResponse(BaseModel):
+    """窗口内审批历史事件列表（§3.5 /approvals）。"""
+
+    items: list[dict[str, Any]]
+    count: int
+    limit: int
+    window: dict[str, Any]
+    source_note: str = ""
+
+
+class AbandonRequest(BaseModel):
+    """放弃运行的请求体。操作者身份从请求头取，绝不从请求体取。"""
+
+    reason: str
+
+
+class AbandonResponse(BaseModel):
+    """放弃运行的响应；不同 HTTP 状态对应不同字段组合。"""
+
+    ok: bool
+    already: bool = False
+    state: str = ""
+    run_id: str = ""
+    merge_record: str = ""
+    error: str = ""
+    warning: str = ""
+    message: str = ""
+
+
 __all__ = [
+    "AbandonRequest",
+    "AbandonResponse",
     "ApprovalItem",
     "ApprovalQueueResponse",
     "EvidenceChainResponse",
@@ -165,6 +220,8 @@ __all__ = [
     "EvidenceRunLink",
     "GateSet",
     "GateState",
+    "OpsApprovalsResponse",
+    "OpsSummaryResponse",
     "PrCiItem",
     "PrCiResponse",
     "RunDetailResponse",
