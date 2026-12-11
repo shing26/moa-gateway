@@ -317,14 +317,14 @@ uv run python scripts/doctor.py # 环境诊断：Python / .env / 端口 / Redis 
 - 持久化依赖用仓库 Compose 起：`docker compose -f docker-compose.dev.yml up -d redis postgres`（Redis `6380` / pgvector `5433` / 应用 `8081`，避开常用端口）。
 - ⚠️ **别在 `.worktrees\*` 里直接 `docker compose up`**：项目名按当前目录推导，会新建 `<目录名>-postgres-1` 和一个空数据卷，连到的不是同一套数据。要手动起就显式带 `-p moa-gateway`，否则用下面的一键脚本（它固定从仓库根调用）。
 - 演示前一键起停：`powershell -ExecutionPolicy Bypass -File scripts\start_stack.ps1`（按序拉起容器 → Ollama → 应用，等 `/healthz` 通过）。
-- 访问入口：`/dashboard`（管理后台）、`/dashboard/chat`（自主任务对话）、`/health` 与 `/healthz`（健康检查）。
+- 访问入口：`/dashboard`（管理后台；只读产品视图见 `/dashboard/product/approvals`、`/runs`、`/evidence`、`/pr-ci`）、`/dashboard/chat`（自主任务对话）、`/health` 与 `/healthz`（健康检查）。
 
 > [!TIP]
 > **换目标仓库不改主配置**：`config/repos/<owner>/<repo>.toml` 保存单个目标仓库的知识配置（ADR-041）。
 
 ---
 
-> **Dashboard 重设计预览**：`design-preview/` 下有 3 视图草案与 HANDOFF（2026-11-21 staged），仅设计稿，实现未开始，不代表当前可用能力。
+> **Dashboard 现状**：`/dashboard` 已提供只读产品界面——审批队列、DeliveryRun 详情、证据链、PR/CI 状态（`/dashboard/product/approvals`、`/runs`、`/evidence`、`/pr-ci`），原有维护页折叠在「维护者工具」中。`design-preview/` 保留 2026-11 的 3 视图重设计草案（可信度总览 / 事件台 / 状态库）与 `HANDOFF.md`，这 3 个视图本身仍未实现；目录里的 `ui-screenshots/` 则是 2026-12-01 已实现产品界面的真实截图（含改前/改后对照）。
 
 ## 📂 项目结构概览
 
