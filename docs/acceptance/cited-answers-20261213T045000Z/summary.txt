@@ -1,4 +1,4 @@
 B14-WD cited answers verification
 result=PASS
-head=ba31312b8d7b041ce87674aee77a42e1a9024e53
+head=9d5b8a2cca2e2a2d502346b388a75e739a8f92cb
 checks=3/3

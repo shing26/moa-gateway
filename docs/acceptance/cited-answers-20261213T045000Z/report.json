@@ -1,11 +1,11 @@
 {
   "criterion-control": "plans/b14-wd-cited-answers.md (frozen v1.0.3)",
-  "generated_at_utc": "2026-12-12T20:08:18.830245Z",
-  "duration_ms": 4824.2,
+  "generated_at_utc": "2026-12-12T20:49:22.748899Z",
+  "duration_ms": 3815.3,
   "git": {
-    "head": "ba31312b8d7b041ce87674aee77a42e1a9024e53",
+    "head": "9d5b8a2cca2e2a2d502346b388a75e739a8f92cb",
     "branch": "shing26/b14-wd",
-    "status_short": "D  docs/acceptance/cited-answers-20261213T034500Z/report.json\nD  docs/acceptance/cited-answers-20261213T034500Z/report.md\nD  docs/acceptance/cited-answers-20261213T034500Z/summary.txt",
+    "status_short": "",
     "diff_name_only": ""
   },
   "checks": [
@@ -25,7 +25,7 @@
       "detail": "grep EventSource|text/event-stream|StreamingResponse 无命中（exit 1 为预期）"
     }
   ],
-  "pytest_tail": ".............                                                            [100%]\n13 passed in 1.35s",
+  "pytest_tail": "................                                                         [100%]\n16 passed in 0.91s",
   "offline_deterministic": true,
   "reads_production_corpus": false,
   "assertions_covered": [
