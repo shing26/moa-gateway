@@ -1,9 +1,9 @@
 # B14-WD 契约：有出处的回答——检索元数据贯穿到助手气泡
 
-> **状态：已冻结 v1.0（2026-12-13）。** §10 Q1–Q4 已由 Cc 裁决（全部取推荐 A），Cc 复核 + item 200 冻结声明；Implementer 按本契约实现，未经 Cc/owner 重新冻结不得改口径、路径或 AC。冻结后任何变更必须追加 §11 修订行。
+> **状态：已冻结 v1.0（2026-12-13）。** §10 Q1–Q3 由 Cc 裁决（取推荐 A），Q4 由 owner 2026-12-13 裁决为「改示例措辞」；Cc 复核 + item 200 冻结声明；Implementer 按本契约实现，未经 Cc/owner 重新冻结不得改口径、路径或 AC。冻结后任何变更必须追加 §11 修订行。
 > **基线（实测，2026-12-13 rebase 后）：** 冻结代码基线 = `origin/main` `85deaa96ed6b4db3306c770068a7635654079a95`。worktree `D:/orca/workspaces/moa-gateway/b14-wd` 分支 `shing26/b14-wd` 已执行 `git rebase origin/main`，本契约是该基线之上的**唯一提交**，**无冲突、无强推**，`git status --short` 为空。起草阶段 HEAD 为 `571f4a0`（落后 `85deaa9` 13 提交）；rebase 后所有 `path:line` 与计数均在该基线之上逐项重测（测量时分支 HEAD 为契约单提交 `deadc924...`，其后仅 amend 提交信息、代码树不变；最终 commit SHA 见 worker_done 报告，不写入本文件以避免自指）。本文档援引的行号**全部未变**；`app/rendering/dashboard_html.py`、`app/static/dashboard.css`、`tests/unit/test_dashboard_product_surface.py` 虽在 571f4a0..85deaa9 间有 W-P1 变更，但改动位置（导航名、新增审批测试、CSS 尾部）**不触及本文任何引用行**，内容无实质变化（§8.1 记录逐项复核）。`plans/w-p1-approval-center.md` 与 `docs/adr/adr-045-approval-operations-center.md` 现已存在于基线，仅作格式/边界参考，不在本契约 Allowed paths。
 > **判定：** 必走验收链路（改内部 API 响应形状 + 前端展示 + 检索元数据链路，按高一档处理）。
-> **冻结权：** Cc/owner 已冻结 §10 Q1–Q4（全部取 A）与 §3–§7 技术口径；Implementer 不得改本契约。
+> **冻结权：** Cc/owner 已冻结 §10 Q1–Q3（取 A）、Q4（owner 裁决改示例措辞）与 §3–§7 技术口径；Implementer 不得改本契约。
 > **证据边界：** 本文所有「有/没有」均给出 `path:line` 或实测命令；查不到的写「未核实」。不含密钥、口令、token 或 `.env` 内容。本文的「已复核 / 已修正 / 已不存在」针对任务书 5 条审计线索，全部在当前 HEAD 逐条核对。
 
 ---
@@ -153,7 +153,7 @@ VectorDocument(id, metadata{doc_id,title,chunk})   app/vectordb/__init__.py:12-1
 
 - `app/static/chat.js`（来源面板渲染、链接、无锚点警示；不改 HITL 审批卡与既有文本切分逻辑）
 - `app/static/dashboard.css`（仅新增 `.chat-sources` 相关样式在 chat 块；复用 tokens，不新增外部资源）
-- `app/rendering/dashboard_html.py`（**Q4 裁决 A：不改空状态承诺，本次不动该文件**；仅列此路径用于说明边界，Implementer 不得改 `:669`）
+- `app/rendering/dashboard_html.py`（**Q4 裁决：改示例措辞**；仅改 `:669` 的示例句为「帮我检索关于报销流程的文档，并给出引用出处」，其余不动）
 
 ### 4.4 测试（新增，离线确定性）
 
@@ -162,7 +162,7 @@ VectorDocument(id, metadata{doc_id,title,chunk})   app/vectordb/__init__.py:12-1
 - `tests/unit/test_retriever.py`（**仅扩展**：新增 sources 字段断言；既有断言不弱化）
 - `tests/unit/test_web_chat_api.py`（**仅扩展**：新增响应 `sources` 字段断言；`test_web_session_id_prefixes`/`test_chat_requires_text_and_session` 等既有断言不弱化）
 - `tests/unit/test_dashboard_static_js.py`（**仅扩展**：新增来源面板/无锚点警示断言；既有断言不弱化）
-- `tests/unit/test_dashboard_product_surface.py`（**Q4 裁决 A：空状态承诺不改，本次不动该文件**；`:170,:176` 两处断言保持原样，全文件零改动）
+- `tests/unit/test_dashboard_product_surface.py`（**Q4 裁决：改示例措辞**；`:170,:176` 两处断言同步为新示例句；其余断言零改动）
 
 ### 4.5 证据脚本与证据目录（CI 真值门禁强制，预先列入）
 
@@ -178,7 +178,7 @@ VectorDocument(id, metadata{doc_id,title,chunk})   app/vectordb/__init__.py:12-1
 | `docs/adr/*.md` 数量 | **44**（含 rebase 带入的 `adr-045`） | `ls docs/adr/*.md \| wc -l` | 本契约**不新增 ADR**；Implementer 后仍须为 44；若改为要写 ADR，须追加 §11 并把该 ADR 列入 §4.1 |
 | `plans/*.md` 数量 | **67**（含本契约 + rebase 带入的 `w-p1-approval-center.md`） | `ls plans/*.md \| wc -l` | 冻结基线 67，Implementer 后仍须为 67；不得新增其他 plan |
 | 受保护证据路径模式 | **3 条**（`docs/acceptance/dogfood-ledger.md`、`eval/cases/**`、`docs/acceptance/**`） | `grep -n 'PROTECTED_PATHS' apps/code_review_pipeline/change/gates.py` 与 `tests/unit/test_change_protected_paths.py:92-95` | 新增 §4.5 证据目录命中 `docs/acceptance/**`；CI 门禁只拦**管线 agent 的改动**，人工落盘证据须签收 |
-| 空状态承诺断言数 | **2 处**（`test_dashboard_product_surface.py:170,176`） | `grep -n '给出引用出处' tests/unit/test_dashboard_product_surface.py` | Q4 裁决 A：四处（含 `dashboard_html.py:669`、`chat.js:302`）全部不改，Implementer 后仍为 2 处 |
+| 空状态承诺断言数 | **2 处**（`test_dashboard_product_surface.py:170,176`） | `grep -n '给出引用出处' tests/unit/test_dashboard_product_surface.py` | Q4 裁决：四处同步为新示例句「帮我检索关于报销流程的文档，并给出引用出处」，仍为 2 处断言 |
 | 既有 tools 人读断言 | **2 处**（`test_agent_tools_loop.py:64,68`；`test_tools.py:104-107`） | `grep -rn '来源文档数\|chunk one' tests/unit/test_agent_tools_loop.py tests/unit/test_tools.py` | 人读尾段必须保留，否则这些断言失败 |
 
 ### 4.7 明确不在 Allowed paths（本次不得改）
@@ -217,7 +217,7 @@ VectorDocument(id, metadata{doc_id,title,chunk})   app/vectordb/__init__.py:12-1
 - `chat.js` 对 `sources` 非空生成链接 `href="/dashboard/knowledge/" + encodeURIComponent(s.doc_id)`；显示 `title`、chunk 短标、`retrieved_at`、`verified` 状态；所有动态文本经 `esc()`（`app/static/chat.js:9-13`）。
 - `sources=[]` 不渲染面板；无锚点渲染警示（`role="alert"` 或 `data-tone="warn"`）。键盘可达、链接有可见焦点；1280 与 390 无横向溢出（DOM 断言；环境无浏览器时按 §7 说明用 DOM/渲染片段替代截图）。
 - Q3 裁决 A：history 重建的 assistant 气泡也带来源面板；`resolve_pending` 替换文本后 sources 被清空，前端不再渲染旧引用。
-- Q4 裁决 A：不渲染/不修改空状态承诺句（`:302` 保持原样）。
+- Q4 裁决：空状态示例句同步改为「帮我检索关于报销流程的文档，并给出引用出处」（`chat.js:302` 与 `dashboard_html.py:669` 两处），承诺保留。
 - 证据：`tests/unit/test_dashboard_static_js.py` 新增断言 + `node --check app/static/chat.js`。
 
 **AC6 — HITL 与审批边界零回归**
@@ -239,7 +239,7 @@ VectorDocument(id, metadata{doc_id,title,chunk})   app/vectordb/__init__.py:12-1
 
 **AC10 — 文档计数与承诺一致性**
 - §4.6 的表格值已在冻结代码基线 `85deaa9` 之上由 Cc 重测确认（ADR 44、plan 67、承诺 2 处、tools 人读 2 处）；Implementer 不得新增 ADR/plan。
-- Q4 裁决 A：空状态承诺四处（`dashboard_html.py:669`、`chat.js:302`、`test_dashboard_product_surface.py:170,176`）**全部保持原样**，Implementer 后逐字不变。
+- Q4 裁决：空状态示例句四处（`dashboard_html.py:669`、`chat.js:302`、`test_dashboard_product_surface.py:170,176`）同步为「帮我检索关于报销流程的文档，并给出引用出处」；承诺保留，四处逐字一致。
 - 证据：`ls docs/adr/*.md | wc -l`、`ls plans/*.md | wc -l`、`grep -rn '给出引用出处' app tests`。
 
 **AC11 — 文本仍可读**
@@ -288,7 +288,7 @@ grep -rn "EventSource\|text/event-stream\|StreamingResponse" app/static/chat.js 
 # 4) 文档计数真值门禁（冻结时由 Cc 在 85deaa9 基线之上重测；Implementation 不得新增）
 (Get-ChildItem docs/adr/*.md).Count    # 冻结基线 44；Implementer 后仍 44
 (Get-ChildItem plans/*.md).Count       # 冻结基线 67（含本契约）；Implementer 后仍 67
-Select-String -Path tests/unit/test_dashboard_product_surface.py -Pattern "给出引用出处" | Measure-Object | Select-Object -ExpandProperty Count   # 2（Q4 裁决 A：四处保持原样）
+Select-String -Path tests/unit/test_dashboard_product_surface.py -Pattern "给出引用出处" | Measure-Object | Select-Object -ExpandProperty Count   # 2（Q4 裁决：四处同步为新示例句）
 
 # 5) 证据卡（离线；不读生产数据、不起服务）
 $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
@@ -365,7 +365,7 @@ Linux/macOS 等价：把 PowerShell 反引号换成 `\`，`(Get-ChildItem ...).C
 
 ## 10. 决策记录（已裁决，全部取 A）
 
-> **冻结决定（2026-12-13，Cc 裁决）：Q1=A、Q2=A、Q3=A、Q4=A。** 下列选项保留作为决策依据；Implementer 不得自行改口径。
+> **冻结决定（2026-12-13）：Q1=A、Q2=A、Q3=A（Cc 裁决）；Q4 由 owner 裁决改为「改示例措辞」。** 下列选项保留作为决策依据；Implementer 不得自行改口径。
 
 ### Q1 版本/digest 字段怎么处理？→ **裁决 A**
 
@@ -382,10 +382,10 @@ Linux/macOS 等价：把 PowerShell 反引号换成 `\`，`(Get-ChildItem ...).C
 - **A（已裁决）**：带。history 的 assistant 条目加 `sources`，刷新后来源面板可重建；`resolve_pending`（`app/memory.py:340-363`）替换文本时**清空 sources**——未审草稿的出处不得冒充已批准输出的出处。
 - B（不带）不采纳：刷新丢信息。C（审批后保留）不采纳：会冒充出处。
 
-### Q4 空状态承诺句是否改？→ **裁决 A**
+### Q4 空状态承诺句是否改？→ **owner 裁决：改示例措辞**
 
-- **A（已裁决）**：不改。`dashboard_html.py:669`、`chat.js:302`、`test_dashboard_product_surface.py:170,176` 四处保持原样；`app/rendering/dashboard_html.py` 与 `tests/unit/test_dashboard_product_surface.py` **不进入实现改动**（§4.3/§4.4 条件项已改为「Q4 裁决不改，本次不动」）。
-- B（去出处承诺）/C（换示例）不采纳：本批正是让承诺成真，无谓改测试会增加变更面。
+- **已裁决（owner 2026-12-13）**：保留「给出引用出处」承诺，把示例句改为会走 task 的措辞「帮我检索关于报销流程的文档，并给出引用出处」（已实测：`IntentRouter` 路由 `task`，`MockTaskLLM` 调用 `knowledge_search`）。四处同步：`dashboard_html.py:669`、`chat.js:302`、`test_dashboard_product_surface.py:170,176`。
+- 原 A（不改）作废：实测默认路由把原示例「从知识库里找出…」送到 `assistant/general`，不调用 `knowledge_search`，该示例在本轮不会产生来源面板；B（去掉承诺）不采纳。
 
 ---
 
@@ -393,6 +393,7 @@ Linux/macOS 等价：把 PowerShell 反引号换成 `\`，`(Get-ChildItem ...).C
 
 | 日期 | 版本 | 变更 | 依据 |
 | --- | --- | --- | --- |
+| 2026-12-13 | v1.0.3（owner 裁决） | Q4 由「不改」改为「改示例措辞」：四处同步为「帮我检索关于报销流程的文档，并给出引用出处」；`dashboard_html.py` 与 `test_dashboard_product_surface.py` 相应进入 Allowed paths；其余 AC/路径不变 | owner 2026-12-13 item 200 快速回复「改示例措辞（推荐）」；实测原示例路由 assistant/general 不调工具，新示例路由 task 并调用 knowledge_search |
 | 2026-12-13 | v1.0.2（冻结后澄清） | §3.2/AC2 明确 `[SOURCES_JSON]` 尾段**仅在 `sources` 非空时追加**：保持 `tests/unit/test_tools.py:120` 的 `endswith("x"*2000)` 逐字成立，无锚点由「存在 `knowledge_search` 步骤但无尾段」判定 | 实现 worker 提问（`ctx_fae4b17c1d0a`）；Cc 复核既有断言与契约 §3.2/AC2；口径/路径不变 |
 | 2026-12-13 | v1.0.1（冻结后澄清） | §3.2 增加 `PipelineResult.sources` 数据通道：从 `envelope.agent_local_slot["task_results"]` 的 `knowledge_search` observation 尾段透传（`app/pipeline.py:493`、`:563-578`；`app/agent_core/task_agent.py:131-149`），`retrieve()` 不落 sources、不二次检索；无锚点 `unverified` 仅在 guard ALLOW 交付路径生效，REVIEW/DENY 优先、不得绕过 | 实现 worker 提问（`ctx_fae4b17c1d0a`）；Cc 复核代码与契约 §3.2；口径/路径/AC 不变 |
 | 2026-12-13 | **v1.0（冻结）** | Cc 复核 + item 200 冻结声明：Q1–Q4 全部取 A 并入 §3/§4/§5/§10；§10 改为「决策记录（已裁决）」；新增 `ENGINE=langgraph` 范围边界（§2.2/§3.3/§3.5，graph.py 不在 Allowed paths）；冻结基线 rebase 至 `origin/main` `85deaa9`，行号全部复核未变、计数更新为 ADR 44 / plans 67；§4.3/§4.4 的 Q4 条件项改为「不改、不动」 | Cc 2026-12-13 裁决 + item 200 冻结声明 |
