@@ -16,10 +16,11 @@ from app.agents.tools import tool_registry
 from app.pipeline import (
     UNVERIFIED_ANSWER_TEXT,
     _extract_sources_from_slot,
+    _strip_sources_tail,
     PipelineResult,
 )
 from app.vectordb import VectorDBClient, VectorDocument
-from app.vectordb.retriever import ContextRetriever, RetrievalResult
+from app.vectordb.retriever import ContextRetriever, RetrievalResult, RetrievalSource
 from tests.unit.test_pipeline import make_event
 
 # —— AC1：retriever 保留元数据且顺序确定 ——
@@ -590,3 +591,56 @@ async def test_synonym_query_empty_result_downgrades(monkeypatch) -> None:
         result = await p.run(event, channel="web", target="s-syn")
         assert result.status == "unverified", question
         assert UNVERIFIED_ANSWER_TEXT in result.text
+
+
+# —— AC11 补充：多尾段（一次任务多个 knowledge_search 步骤）——
+
+
+def test_strip_sources_tail_removes_all_blocks() -> None:
+    """§3.3/Forbidden #2：多个尾段必须全部剥掉，且保留块间的人读文本。"""
+    raw = (
+        "步骤 1\n\n第一段\n[SOURCES_JSON][{\"doc_id\": \"d1\"}][/SOURCES_JSON]\n\n"
+        "步骤 2\n\n第二段\n[SOURCES_JSON][{\"doc_id\": \"d2\"}][/SOURCES_JSON]"
+    )
+    assert _strip_sources_tail(raw) == "步骤 1\n\n第一段\n\n步骤 2\n\n第二段"
+
+
+def test_strip_sources_tail_leaves_unpaired_marker() -> None:
+    """用户文本里孤立的 [SOURCES_JSON] 不构成尾段，不得误删。"""
+    raw = "用户提到 [SOURCES_JSON] 但没有闭合标记"
+    assert _strip_sources_tail(raw) == raw
+
+
+@pytest.mark.asyncio
+async def test_text_readable_with_multiple_sources_tails(monkeypatch) -> None:
+    """AC11：真实 TaskAgent + MockTaskLLM 一次跑两个 knowledge_search 步骤，
+    汇总会把两个带尾段的 observation 都回显；交付 text 不得残留任何机读块。"""
+    from unittest.mock import AsyncMock
+
+    anchor = RetrievalSource(
+        doc_id="d1", title="报销流程", chunk_id="d1:chunk:0",
+        created_at="2026-12-01T00:00:00Z", content_digest=None,
+        unverified_reason="no_digest", retrieved_at="2026-12-13T00:00:00Z",
+        verified=True,
+    )
+    retrieved = RetrievalResult(
+        chunks=["报销流程第一步：提交发票"], context="报销流程第一步：提交发票",
+        doc_count=1, sources=(anchor,),
+    )
+    retriever = SimpleNamespace(
+        retrieve_knowledge=AsyncMock(side_effect=[retrieved, retrieved])
+    )
+    monkeypatch.setattr("app.knowledge_access.get_retriever", lambda: retriever)
+
+    p = _make_cited_pipeline(_MemoryStub())
+    _patch_real_task_agent(monkeypatch)
+    event = make_event(
+        text="搜索报销流程，然后检索发票要求", session_id="s-multi-tail",
+    )
+    result = await p.run(event, channel="web", target="s-multi-tail")
+
+    assert result.status == "ok"
+    assert "[SOURCES_JSON]" not in result.text
+    assert "[/SOURCES_JSON]" not in result.text
+    # 两段人读上下文都在
+    assert result.text.count("报销流程第一步：提交发票") == 2

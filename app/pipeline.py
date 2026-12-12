@@ -44,20 +44,26 @@ _KNOWLEDGE_DEPENDENT_TERMS = ("搜索", "查一下", "查询", "检索", "找找
 
 
 def _strip_sources_tail(text: str) -> str:
-    """剥离用户可见文本中的机读 [SOURCES_JSON]...[/SOURCES_JSON] 块。
+    """剥离用户可见文本中的全部机读 [SOURCES_JSON]...[/SOURCES_JSON] 块。
 
     MockTaskLLM 的汇总会把 observation（含尾段）原样回显进 final answer
     （app/agent_core/mock_llm.py:121-124），交付前必须剥掉，否则机器尾段泄漏进
     用户可见 text（§3.3「不把来源塞进 text」、§7 Forbidden #2）。剥离含尾段
-    的前导换行；sources 仍从 slot 的原始 observation 提取，不受影响。
+    的前导换行；一次任务可能有多个 knowledge_search 步骤，故循环剥到没有成对
+    标记为止。sources 仍从 slot 的原始 observation 提取，不受影响。
     """
-    start = text.rfind(_SOURCES_BEGIN)
-    if start < 0:
-        return text
-    end = text.rfind(_SOURCES_END)
-    if end < start + len(_SOURCES_BEGIN):
-        return text
-    stripped = text[:start] + text[end + len(_SOURCES_END):]
+    stripped = text
+    while True:
+        # 先找最后一个结束标记，再找它之前最近的开始标记：既处理多尾段，
+        # 也不会把用户文本里孤立的开始标记误当成尾段。
+        end = stripped.rfind(_SOURCES_END)
+        if end < 0:
+            break
+        start = stripped.rfind(_SOURCES_BEGIN, 0, end)
+        if start < 0:
+            break
+        before = stripped[:start].removesuffix("\n")
+        stripped = before + stripped[end + len(_SOURCES_END):]
     return stripped.rstrip("\n")
 
 
