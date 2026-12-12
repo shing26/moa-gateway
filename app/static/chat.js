@@ -69,22 +69,63 @@
       '<pre class="chat-text">' + esc(process) + '</pre></details>';
   }
 
-  function bubbleHtml(role, text, time) {
+  // 来源面板（B14-WD 有出处的回答）：每条 source 可点回知识库详情页。
+  // 动态文本一律经 esc() 转义；链接复用 dashboard.js 的 encodeURIComponent 姿势。
+  function sourcesHtml(sources) {
+    var items = Array.isArray(sources) ? sources : [];
+    if (!items.length) return '';
+    var rows = '';
+    for (var i = 0; i < items.length; i++) {
+      var s = items[i] || {};
+      if (!s.doc_id) continue;
+      var chunkShort = String(s.chunk_id || '').length > 28
+        ? String(s.chunk_id).slice(0, 28) + '…' : String(s.chunk_id || '');
+      var tone = s.verified ? 'ok' : 'warn';
+      var label = s.verified ? '已验证' : '未验证';
+      rows += '<li class="chat-source-item">' +
+        '<a href="/dashboard/knowledge/' + encodeURIComponent(String(s.doc_id)) + '">' +
+        esc(s.title || '(无标题)') + '</a>' +
+        '<span class="chat-source-meta">' + esc(chunkShort) + '</span>' +
+        (s.retrieved_at ? '<span class="chat-source-meta">' + esc(String(s.retrieved_at)) + '</span>' : '') +
+        '<span class="chat-source-pill" data-tone="' + tone + '">' + label + '</span>' +
+        '</li>';
+    }
+    if (!rows) return '';
+    return '<div class="chat-sources" aria-label="回答来源"><div class="chat-sources-title">来源</div>' +
+      '<ul class="chat-source-list">' + rows + '</ul></div>';
+  }
+
+  // 无锚点警示：检索跑过但没有可核对的出处时，服务端返回 status="unverified"
+  // 与拒答文本；这里渲染显式「未验证」警示，不渲染引用列表，也不冒充出处。
+  function unverifiedHtml() {
+    return '<div class="chat-sources chat-sources-unverified" data-tone="warn" role="alert">' +
+      '未找到可核对的出处，本次回答未经验证。</div>';
+  }
+
+  function bubbleHtml(role, text, time, sources, opts) {
     var isUser = role === 'user';
+    var options = opts || {};
+    var extra = '';
+    if (isUser) {
+      extra = '<pre class="chat-text">' + esc(text) + '</pre>';
+    } else {
+      extra = renderAssistantHtml(text) + sourcesHtml(sources);
+      if (options.unverified) extra += unverifiedHtml();
+    }
     return '<div class="chat-avatar">' + (isUser ? '我' : 'm') + '</div>' +
       '<div class="chat-bubble"><div class="chat-meta">' +
       (isUser ? '我' : 'moa-gateway') + ' · ' + esc(time || fmtTime(Date.now())) +
-      '</div>' + (isUser ? '<pre class="chat-text">' + esc(text) + '</pre>' : renderAssistantHtml(text)) +
+      '</div>' + extra +
       '</div>';
   }
 
-  function addMessage(role, text, time) {
+  function addMessage(role, text, time, sources, opts) {
     var list = document.getElementById('chat-messages');
     if (!list) return;
     var isUser = role === 'user';
     var bubble = document.createElement('div');
     bubble.className = 'chat-row chat-' + (isUser ? 'user' : 'assistant');
-    bubble.innerHTML = bubbleHtml(role, text, time);
+    bubble.innerHTML = bubbleHtml(role, text, time, sources, opts);
     list.appendChild(bubble);
     list.scrollTop = list.scrollHeight;
     return bubble;
@@ -116,14 +157,14 @@
     return bubble;
   }
 
-  function replaceMessage(bubble, text) {
+  function replaceMessage(bubble, text, sources, opts) {
     if (!bubble || !bubble.parentNode) {
-      addMessage('assistant', text);
+      addMessage('assistant', text, null, sources, opts);
       return;
     }
     bubble.className = 'chat-row chat-assistant';
     bubble.removeAttribute('aria-busy');
-    bubble.innerHTML = bubbleHtml('assistant', text);
+    bubble.innerHTML = bubbleHtml('assistant', text, null, sources, opts);
     var list = document.getElementById('chat-messages');
     if (list) list.scrollTop = list.scrollHeight;
   }
@@ -299,7 +340,7 @@
     if (!list) return;
     list.innerHTML = '';
     if (!history || !history.length) {
-      list.innerHTML = '<div class="empty-state">描述任务开始吧（例如：从知识库里找出关于报销流程的文档，并给出引用出处）<br>输入后按 Enter 发送，处理过程可按需展开</div>';
+      list.innerHTML = '<div class="empty-state">描述任务开始吧（例如：帮我检索关于报销流程的文档，并给出引用出处）<br>输入后按 Enter 发送，处理过程可按需展开</div>';
       return;
     }
     history.forEach(function (item) {
@@ -311,7 +352,14 @@
         renderPendingReview(pendingBubble, item.content, item.trace_id || '');
         return;
       }
-      addMessage(item.role === 'user' ? 'user' : 'assistant', item.content);
+      // Q3 裁决 A：历史 assistant 条目带 sources，刷新后来源面板可重建；
+      // resolve_pending 替换后的条目没有 sources，旧引用不再渲染。
+      // 普通条目渲染保持既有调用形状；assistant 条目追加 sources 参数。
+      if (item.role === 'user') {
+        addMessage(item.role === 'user' ? 'user' : 'assistant', item.content);
+      } else {
+        addMessage('assistant', item.content, null, item.sources || [], null);
+      }
     });
   }
 
@@ -410,7 +458,11 @@
         renderPendingReview(pending, result.data.text || '（待审批）', result.data.trace_id);
         return;
       }
-      replaceMessage(pending, result.data.text || '（空回复）');
+      // 有出处的回答：status=unverified 时渲染「未验证」警示而非引用列表；
+      // 正常回答带 sources 时在文本之后渲染来源面板。
+      var unverified = result.data.status === 'unverified';
+      var liveSources = unverified ? [] : (result.data.sources || []);
+      replaceMessage(pending, result.data.text || '（空回复）', liveSources, { unverified: unverified });
     }).catch(function (err) {
       if (stopReason || (err && err.name === 'AbortError')) {
         replaceMessageWithStopped(pending, stopNotice());

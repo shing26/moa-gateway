@@ -2,6 +2,7 @@
 
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 from app.vectordb import VectorDBClient, VectorDocument
@@ -24,11 +25,40 @@ def _effective_reranker(reranker: Reranker | None) -> Reranker | None:
     return reranker
 
 
+@dataclass(frozen=True)
+class RetrievalSource:
+    """一条知识出处的最小锚点；顺序 = 检索排名（与 chunks 同序）。"""
+
+    doc_id: str
+    title: str
+    chunk_id: str
+    created_at: str | None = None
+    content_digest: str | None = None
+    unverified_reason: str | None = None
+    retrieved_at: str = ""
+    verified: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "doc_id": self.doc_id,
+            "title": self.title,
+            "chunk_id": self.chunk_id,
+            "created_at": self.created_at,
+            "content_digest": self.content_digest,
+            "unverified_reason": self.unverified_reason,
+            "retrieved_at": self.retrieved_at,
+            "verified": self.verified,
+        }
+
+
 @dataclass
 class RetrievalResult:
     chunks: list[str]
     context: str  # concatenated chunks for injection into prompts
     doc_count: int
+    # 检索元数据锚点：只对 retrieve_knowledge() 填充；retrieve() 保持空，
+    # 因为会话片段不是知识出处（契约 §3.2）。带默认值不破既有位置参数构造。
+    sources: tuple[RetrievalSource, ...] = ()
 
 
 class ContextRetriever:
@@ -96,7 +126,34 @@ class ContextRetriever:
         docs = docs[:top_k]
         chunks = [doc.content for doc in docs]
         context = "\n\n---\n\n".join(chunks)
-        return RetrievalResult(chunks=chunks, context=context, doc_count=len(chunks))
+        retrieved_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        sources = tuple(self._source_for(doc, retrieved_at) for doc in docs)
+        return RetrievalResult(
+            chunks=chunks, context=context, doc_count=len(chunks), sources=sources
+        )
+
+    @staticmethod
+    def _source_for(doc: VectorDocument, retrieved_at: str) -> RetrievalSource:
+        """从 chunk 身份与 metadata 提取最小锚点；缺字段不编造。"""
+        metadata = doc.metadata or {}
+        doc_id = str(metadata.get("doc_id") or "").strip()
+        chunk_id = str(doc.id or "").strip()
+        if not chunk_id:
+            chunk_index = metadata.get("chunk")
+            chunk_id = f"{doc_id}:chunk:{chunk_index}" if doc_id and chunk_index is not None else ""
+        title = str(metadata.get("title") or "").strip()
+        verified = bool(doc_id and chunk_id and title)
+        created_at = metadata.get("created_at")
+        return RetrievalSource(
+            doc_id=doc_id,
+            title=title or "(无标题)",
+            chunk_id=chunk_id,
+            created_at=str(created_at) if created_at else None,
+            content_digest=None,  # 当前 chunk metadata 无 digest 字段（Q1 裁决 A）
+            unverified_reason="no_digest",
+            retrieved_at=retrieved_at,
+            verified=verified,
+        )
 
     async def store_session_context(
         self,
@@ -116,4 +173,4 @@ class ContextRetriever:
         logger.debug("stored session context session=%s", session_id)
 
 
-__all__ = ["ContextRetriever", "RetrievalResult"]
+__all__ = ["ContextRetriever", "RetrievalResult", "RetrievalSource"]

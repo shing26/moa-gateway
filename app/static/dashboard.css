@@ -1357,6 +1357,70 @@ textarea:disabled {
 .chat-approval-notice[hidden] {
   display: none;
 }
+/* 来源面板（B14-WD 有出处的回答）：气泡下的追加区块，复用既有 token。 */
+.chat-sources {
+  margin-top: 8px;
+  border-top: 1px solid var(--color-line);
+  padding-top: 8px;
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+}
+.chat-sources-title {
+  font-weight: 600;
+  color: var(--color-ink-3);
+  margin-bottom: 4px;
+}
+.chat-source-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.chat-source-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.chat-source-item a {
+  color: var(--color-accent-strong);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.chat-source-item a:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.chat-source-meta {
+  color: var(--color-ink-3);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.chat-source-pill {
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+}
+.chat-source-pill[data-tone="ok"] {
+  color: var(--color-success);
+  background: var(--color-success-soft);
+}
+.chat-source-pill[data-tone="warn"] {
+  color: var(--color-warn);
+  background: var(--color-warn-soft);
+}
+.chat-sources-unverified {
+  border-top: none;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--color-warn-soft);
+  color: var(--color-warn);
+  font-weight: 600;
+}
 @media (max-width: 640px) {
   .chat-root {
     flex-direction: column;

@@ -1,0 +1,40 @@
+{
+  "criterion-control": "plans/b14-wd-cited-answers.md (frozen v1.0.3)",
+  "generated_at_utc": "2026-12-12T20:08:18.830245Z",
+  "duration_ms": 4824.2,
+  "git": {
+    "head": "ba31312b8d7b041ce87674aee77a42e1a9024e53",
+    "branch": "shing26/b14-wd",
+    "status_short": "D  docs/acceptance/cited-answers-20261213T034500Z/report.json\nD  docs/acceptance/cited-answers-20261213T034500Z/report.md\nD  docs/acceptance/cited-answers-20261213T034500Z/summary.txt",
+    "diff_name_only": ""
+  },
+  "checks": [
+    {
+      "name": "pytest_cited_answers",
+      "ok": true,
+      "detail": "pytest tests/unit/test_cited_answers_sources.py exit=0"
+    },
+    {
+      "name": "node_check_chat_js",
+      "ok": true,
+      "detail": "node --check app/static/chat.js"
+    },
+    {
+      "name": "no_new_sse_stream",
+      "ok": true,
+      "detail": "grep EventSource|text/event-stream|StreamingResponse 无命中（exit 1 为预期）"
+    }
+  ],
+  "pytest_tail": ".............                                                            [100%]\n13 passed in 1.35s",
+  "offline_deterministic": true,
+  "reads_production_corpus": false,
+  "assertions_covered": [
+    "AC1 retriever sources 字段与顺序（test_retriever_sources_fields_and_order）",
+    "AC2 工具输出人读文本 + [SOURCES_JSON] 尾段，sources 为空不追加（test_tool_output_sources_tail / test_tool_output_no_tail_when_sources_empty）",
+    "AC3 PipelineResult slot 通道解析与默认值协议兼容（test_extract_sources_from_slot_parses_tail / test_pipeline_result_sources_default_tuple）",
+    "AC3/AC11 聊天交付带 sources、text 不含尾段、history 条目带 sources（test_chat_response_sources_and_compat）",
+    "AC4 无锚点 → status=unverified + 拒答文本，非知识型 sources=[]（test_no_anchor_is_not_disguised / test_chat_non_knowledge_has_empty_sources）",
+    "AC4 REVIEW 优先，unverified 不绕 guard（test_unverified_does_not_bypass_guard_review）",
+    "AC5 前端来源面板/警示 JS 源断言（test_chat_js_sources_panel_and_unverified_warning）"
+  ]
+}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from unittest.mock import AsyncMock
 
@@ -123,3 +124,36 @@ async def test_knowledge_search_handler_truncates_context(monkeypatch) -> None:
 
 def test_execute_code_tool_removed_from_registry() -> None:
     assert tool_registry.get("execute_code") is None
+
+
+@pytest.mark.asyncio
+async def test_knowledge_search_handler_appends_sources_tail(monkeypatch) -> None:
+    """B14-WD AC2：sources 非空时人读文本后追加 [SOURCES_JSON] 尾段。"""
+    from unittest.mock import AsyncMock
+
+    from app.vectordb.retriever import RetrievalSource
+
+    source = RetrievalSource(
+        doc_id="d1", title="报销流程", chunk_id="d1:chunk:0",
+        retrieved_at="2026-12-13T00:00:00Z", verified=True,
+    )
+    fake_retriever = AsyncMock()
+    fake_retriever.retrieve_knowledge = AsyncMock(
+        return_value=RetrievalResult(
+            chunks=["chunk one"], context="chunk one", doc_count=1,
+            sources=(source,),
+        )
+    )
+    monkeypatch.setattr("app.knowledge_access.get_retriever", lambda: fake_retriever)
+
+    tool = tool_registry.get("knowledge_search")
+    result = await tool.handler("redis config")
+    # 人读部分原样保留（既有断言形态不变）
+    assert result.startswith("来源文档数: 1\n\nchunk one")
+    # 尾段固定格式且可解析
+    payload = json.loads(
+        result.split("[SOURCES_JSON]", 1)[1].rsplit("[/SOURCES_JSON]", 1)[0]
+    )
+    assert payload[0]["doc_id"] == "d1"
+    assert payload[0]["chunk_id"] == "d1:chunk:0"
+    fake_retriever.retrieve_knowledge.assert_awaited_once_with("redis config")

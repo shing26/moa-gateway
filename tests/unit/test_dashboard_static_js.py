@@ -195,3 +195,37 @@ def test_warn_toast_and_real_tokens_in_css() -> None:
     assert "var(--color-border" not in css
     assert "var(--color-muted" not in css
     assert "var(--color-surface-muted" not in css
+
+
+def test_chat_sources_panel_links_and_escapes() -> None:
+    """B14-WD AC5：来源面板可点回知识库详情页，动态文本经 esc()。"""
+    js = _chat_js()
+    assert "chat-sources" in js
+    assert 'href="/dashboard/knowledge/' in js
+    assert "encodeURIComponent(String(s.doc_id))" in js
+    assert "esc(s.title || '(无标题)')" in js
+    assert "chat-source-pill" in js
+    # sources=[] 不渲染面板（空列表短路）
+    assert "if (!items.length) return '';" in js
+    # 实时响应与历史重建都传 sources（Q3 裁决 A）
+    assert "result.data.sources || []" in js
+    assert "item.sources || []" in js
+
+
+def test_chat_unverified_warning_not_disguised() -> None:
+    """B14-WD AC4/AC5：无锚点时渲染「未验证」警示，带 role="alert"。"""
+    js = _chat_js()
+    assert "chat-sources-unverified" in js
+    assert 'role="alert"' in js
+    assert "未找到可核对的出处，本次回答未经验证" in js
+    assert "result.data.status === 'unverified'" in js
+
+
+def test_chat_sources_styles_use_real_tokens() -> None:
+    """B14-WD AC5：来源面板样式只引用已定义 token。"""
+    css = _dashboard_css()
+    assert ".chat-sources" in css
+    assert ".chat-sources-unverified" in css
+    assert "var(--color-warn)" in css
+    assert "var(--color-success)" in css
+    assert "var(--color-accent-strong)" in css

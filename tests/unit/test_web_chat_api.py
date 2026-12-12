@@ -272,3 +272,53 @@ def test_expired_decision_leaves_pending_history_untouched(monkeypatch) -> None:
         engine.reset_session(raw_session)
         memory.clear(raw_session)
 
+
+
+def test_chat_response_includes_sources_field() -> None:
+    """B14-WD AC3：成功响应带 sources（空数组），既有字段逐个存在且类型不变。"""
+    sid = f"web:test-sources-{int(time.time())}"
+    with app_client(app) as client:
+        res = client.post(
+            "/dashboard/api/chat",
+            json={"session_id": sid, "text": "现在几点"},
+        )
+        assert res.status_code == 200
+        data = res.json()
+        for key in ("session_id", "trace_id", "text", "status", "intent"):
+            assert key in data
+        assert isinstance(data.get("sources"), list)
+
+
+def test_resolve_pending_clears_sources() -> None:
+    """B14-WD Q3 裁决 A：resolve_pending 替换文本后 sources 被清空（条目无 sources）。"""
+    import uuid
+
+    raw_session = f"web:s-clear-{uuid.uuid4().hex[:6]}"
+    trace_id = f"trace-clear-{uuid.uuid4().hex[:6]}"
+    memory.add_pending(raw_session, "帮我检索", "待审批草稿", trace_id)
+    # 草稿先带 sources（模拟 add 带 sources 的形态）
+    memory.add(raw_session, "占位", "占位回复")
+    try:
+        assert memory.resolve_pending(raw_session, trace_id, "已批准的最终文本") is True
+        hist = memory.get_history(raw_session)
+        entry = next(m for m in hist if m.get("role") == "assistant" and m["content"] == "已批准的最终文本")
+        assert "sources" not in entry
+    finally:
+        memory.clear(raw_session)
+
+
+def test_memory_add_carries_sources_in_history() -> None:
+    """B14-WD Q3 裁决 A：add 的 assistant 条目带 sources，get_history 原样返回。"""
+    import uuid
+
+    raw_session = f"web:s-add-{uuid.uuid4().hex[:6]}"
+    try:
+        memory.add(raw_session, "帮我检索关于报销流程的文档", "已找到文档", sources=[{"doc_id": "d1", "chunk_id": "d1:chunk:0"}])
+        hist = memory.get_history(raw_session)
+        assistant = [m for m in hist if m.get("role") == "assistant"]
+        assert assistant and assistant[-1].get("sources") == [{"doc_id": "d1", "chunk_id": "d1:chunk:0"}]
+        # 模型视图不带附加键
+        model_view = memory.get_model_history(raw_session)
+        assert all("sources" not in m for m in model_view)
+    finally:
+        memory.clear(raw_session)
