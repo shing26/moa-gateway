@@ -103,7 +103,7 @@ VectorDocument(id, metadata{doc_id,title,chunk})   app/vectordb/__init__.py:12-1
 - `retrieve()`（会话上下文路径，`app/vectordb/retriever.py:59-84`）本期**不改语义**：它带 session/user 过滤，返回的是会话上下文而非知识出处；只在 `retrieve_knowledge()` 上落 sources，避免把会话片段误标成知识来源。
 - `PipelineResult.sources` 的数据通道（实现口径，不改变 AC）：pipeline 在 `execute_with_retry` 后可读 `envelope.agent_local_slot["task_results"]`（`app/pipeline.py:493`、`:563-578` 既有 slot 通道；`app/agent_core/task_agent.py:131-149` 写入每步 `tool`/`observation`），从 `knowledge_search` 步骤的 `[SOURCES_JSON]` 尾段 `json.loads` 得到 sources；**不得为取 sources 二次检索**，`retrieve()` 不落 sources。
 - 无锚点收口与 guard 的次序：`status="unverified"` 与拒答文本只在 guard 判定 ALLOW 的交付路径生效；REVIEW/DENY 保持 `pending_review`/`blocked`，**不得为交付 unverified 绕过 guard**。
-- 工具输出保留现有 `来源文档数: N\n\n{context}` 的**人读部分原样**（兼容 `tests/unit/test_agent_tools_loop.py:64,68`、`tests/unit/test_tools.py:104-107` 的既有断言）；其后追加**固定格式** `\n[SOURCES_JSON]{...}[/SOURCES_JSON]`（§10 Q2 裁决 A，标之间内容可 `json.loads`），不得删除既有文本导致老断言失败。
+- 工具输出保留现有 `来源文档数: N\n\n{context}` 的**人读部分原样**（兼容 `tests/unit/test_agent_tools_loop.py:64,68`、`tests/unit/test_tools.py:104-107` 的既有断言）；其后追加**固定格式** `\n[SOURCES_JSON]{...}[/SOURCES_JSON]`（§10 Q2 裁决 A，标之间内容可 `json.loads`），不得删除既有文本导致老断言失败。**仅当 `sources` 非空时追加尾段**；`sources` 为空时不追加（保持 `tests/unit/test_tools.py:120` 的 `endswith("x"*2000)` 逐字成立），pipeline 以「存在 `knowledge_search` 步骤但无尾段」判定无锚点。
 
 ### 3.3 兼容性（不破坏现有 SSE/JSON 事件序列与消费方）
 
@@ -197,7 +197,7 @@ VectorDocument(id, metadata{doc_id,title,chunk})   app/vectordb/__init__.py:12-1
 - 证据：`tests/unit/test_cited_answers_sources.py::test_retriever_sources_fields_and_order`。
 
 **AC2 — 工具输出人读文本 + 机读 sources 尾段**
-- `knowledge_search` handler 返回文本**原样保留** `来源文档数: N\n\n{context}`（`tests/unit/test_agent_tools_loop.py:64,68`、`tests/unit/test_tools.py:104-107` 不失败）；其后追加**固定格式** `\n[SOURCES_JSON]{...}[/SOURCES_JSON]`（Q2 裁决 A；标记之间可 `json.loads`），解析后字段与 AC1 一致；非此格式的尾段视为违规。
+- `knowledge_search` handler 返回文本**原样保留** `来源文档数: N\n\n{context}`（`tests/unit/test_agent_tools_loop.py:64,68`、`tests/unit/test_tools.py:104-107` 不失败）；其后追加**固定格式** `\n[SOURCES_JSON]{...}[/SOURCES_JSON]`（Q2 裁决 A；标记之间可 `json.loads`），解析后字段与 AC1 一致；非此格式的尾段视为违规。**仅当 `sources` 非空时追加**；`sources` 为空时不追加，保持 `tests/unit/test_tools.py:120` 的 `endswith("x"*2000)` 逐字成立；无锚点由「存在 `knowledge_search` 步骤但无尾段」判定。
 - `context[:2000]` 截断语义不变（`tests/unit/test_tools.py:111-121` 继续通过）。
 - 证据：`tests/unit/test_cited_answers_sources.py::test_tool_output_sources_tail`。
 
@@ -393,6 +393,7 @@ Linux/macOS 等价：把 PowerShell 反引号换成 `\`，`(Get-ChildItem ...).C
 
 | 日期 | 版本 | 变更 | 依据 |
 | --- | --- | --- | --- |
+| 2026-12-13 | v1.0.2（冻结后澄清） | §3.2/AC2 明确 `[SOURCES_JSON]` 尾段**仅在 `sources` 非空时追加**：保持 `tests/unit/test_tools.py:120` 的 `endswith("x"*2000)` 逐字成立，无锚点由「存在 `knowledge_search` 步骤但无尾段」判定 | 实现 worker 提问（`ctx_fae4b17c1d0a`）；Cc 复核既有断言与契约 §3.2/AC2；口径/路径不变 |
 | 2026-12-13 | v1.0.1（冻结后澄清） | §3.2 增加 `PipelineResult.sources` 数据通道：从 `envelope.agent_local_slot["task_results"]` 的 `knowledge_search` observation 尾段透传（`app/pipeline.py:493`、`:563-578`；`app/agent_core/task_agent.py:131-149`），`retrieve()` 不落 sources、不二次检索；无锚点 `unverified` 仅在 guard ALLOW 交付路径生效，REVIEW/DENY 优先、不得绕过 | 实现 worker 提问（`ctx_fae4b17c1d0a`）；Cc 复核代码与契约 §3.2；口径/路径/AC 不变 |
 | 2026-12-13 | **v1.0（冻结）** | Cc 复核 + item 200 冻结声明：Q1–Q4 全部取 A 并入 §3/§4/§5/§10；§10 改为「决策记录（已裁决）」；新增 `ENGINE=langgraph` 范围边界（§2.2/§3.3/§3.5，graph.py 不在 Allowed paths）；冻结基线 rebase 至 `origin/main` `85deaa9`，行号全部复核未变、计数更新为 ADR 44 / plans 67；§4.3/§4.4 的 Q4 条件项改为「不改、不动」 | Cc 2026-12-13 裁决 + item 200 冻结声明 |
 | 2026-12-13 | 草案 v2（Cc 复核） | 在 `shing26/b14-wd` 上 `git rebase origin/main`（无冲突、无强推），落到冻结代码基线 `85deaa9`；逐项重测所有 `path:line`（全部未变）与计数（ADR 43→44、plans 65→67）；修正 §4.6/§6 plans 计数自相矛盾表述；写入 Q1–Q4 全部取 A 的裁决依据与 langgraph 范围边界 | Cc 2026-12-13 冻结前复核 |
