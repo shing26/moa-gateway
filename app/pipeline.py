@@ -37,9 +37,28 @@ UNVERIFIED_ANSWER_TEXT = "未找到可核对的出处，无法给出有依据的
 # 工具输出里机读 sources 块的固定标记（Q2 裁决 A）。
 _SOURCES_BEGIN = "[SOURCES_JSON]"
 _SOURCES_END = "[/SOURCES_JSON]"
-# mock LLM 的知识依赖关键词（与 app/agent_core/mock_llm.py:9-16 的规则同源）；
-# 仅用于失败路径的降级判定，不改工具注册与模型输出。
-_KNOWLEDGE_DEPENDENT_TERMS = ("搜索", "检索", "知识库")
+# mock LLM 的知识依赖关键词（与 app/agent_core/mock_llm.py:9-16 的规则同源完整
+# 词集：搜索|查一下|查询|检索|找找|知识库）；仅用于失败路径的降级判定，不改工具
+# 注册与模型输出。
+_KNOWLEDGE_DEPENDENT_TERMS = ("搜索", "查一下", "查询", "检索", "找找", "知识库")
+
+
+def _strip_sources_tail(text: str) -> str:
+    """剥离用户可见文本中的机读 [SOURCES_JSON]...[/SOURCES_JSON] 块。
+
+    MockTaskLLM 的汇总会把 observation（含尾段）原样回显进 final answer
+    （app/agent_core/mock_llm.py:121-124），交付前必须剥掉，否则机器尾段泄漏进
+    用户可见 text（§3.3「不把来源塞进 text」、§7 Forbidden #2）。剥离含尾段
+    的前导换行；sources 仍从 slot 的原始 observation 提取，不受影响。
+    """
+    start = text.rfind(_SOURCES_BEGIN)
+    if start < 0:
+        return text
+    end = text.rfind(_SOURCES_END)
+    if end < start + len(_SOURCES_BEGIN):
+        return text
+    stripped = text[:start] + text[end + len(_SOURCES_END):]
+    return stripped.rstrip("\n")
 
 
 def _extract_sources_from_slot(slot: dict[str, Any]) -> tuple[dict[str, Any], ...]:
@@ -827,7 +846,11 @@ class MoAPipeline:
             # 非知识型提问或锚点缺失但非知识依赖：不降级，sources 保持为空。
             sources = ()
 
-        response = self.adapter.adapt(raw_output, channel=channel, target=target)
+        # AC11（文本仍可读）：交付前剥离 raw_output 里回显的机读尾段；sources
+        # 已在上文从 slot 原始 observation 提取，两者互不影响。
+        response = self.adapter.adapt(
+            _strip_sources_tail(raw_output), channel=channel, target=target,
+        )
         # sources 用关键词传参（None = 无出处），协作方缺省签名时按旧形状调用。
         memory_add = getattr(self.memory, "add", None)
         if memory_add is not None:

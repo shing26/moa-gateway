@@ -20,6 +20,7 @@ from app.pipeline import (
 )
 from app.vectordb import VectorDBClient, VectorDocument
 from app.vectordb.retriever import ContextRetriever, RetrievalResult
+from tests.unit.test_pipeline import make_event
 
 # —— AC1：retriever 保留元数据且顺序确定 ——
 
@@ -65,8 +66,12 @@ async def test_retriever_sources_fields_and_order() -> None:
 
 
 @pytest.mark.asyncio
-async def test_retriever_sources_without_doc_id_is_unverified() -> None:
-    """metadata 无 doc_id/title 的候选仍产出条目但 verified=False（不编造）。"""
+async def test_retriever_sources_without_doc_id_is_filtered() -> None:
+    """§3.1：doc_id/chunk_id 缺失的候选不进 sources（该条不进，缺字段不编造）。
+
+    全部候选缺失 → sources 为空 → 工具不追加尾段 → pipeline 判定无锚点走
+    unverified 降级（见 test_no_anchor_pipeline_level_with_metadata_present）。
+    """
     client = VectorDBClient()
     await client.upsert(
         VectorDocument(
@@ -76,10 +81,10 @@ async def test_retriever_sources_without_doc_id_is_unverified() -> None:
     )
     retriever = ContextRetriever(client)
     result = await retriever.retrieve_knowledge("匿名片段")
-    assert result.doc_count == 1
-    source = result.sources[0]
-    assert source.doc_id == ""
-    assert source.verified is False
+    assert result.doc_count == 1  # 检索命中（chunks 不受影响）
+    assert result.chunks == ["匿名片段"]
+    # 无锚点候选被过滤：sources 为空，不产出 doc_id="" 的假条目
+    assert result.sources == ()
 
 
 # —— AC2：工具输出人读文本 + 机读 sources 尾段 ——
@@ -255,6 +260,23 @@ def _patch_agents(monkeypatch, agent):
     patch_agents(monkeypatch, agent)
 
 
+def _patch_real_task_agent(monkeypatch):
+    """用真实 TaskAgent + MockTaskLLM 替换 agent 选择（含 canary stub）。"""
+    import app.pipeline as pipeline_module
+
+    from app.agent_core.mock_llm import MockTaskLLM
+    from app.agent_core.task_agent import TaskAgent
+
+    monkeypatch.setattr(
+        pipeline_module, "select_canary_version",
+        lambda *a, **k: (SimpleNamespace(system_prompt="sys"), "stable"),
+    )
+    monkeypatch.setattr(
+        pipeline_module, "get_agent",
+        lambda name: TaskAgent(llm=MockTaskLLM(), max_steps=2),
+    )
+
+
 @pytest.mark.asyncio
 async def test_chat_response_sources_and_compat(monkeypatch) -> None:
     """AC3：deliver 路径 PipelineResult 带 sources；text 不含尾段污染（AC11）。"""
@@ -375,3 +397,196 @@ def test_chat_css_has_sources_styles() -> None:
     assert "var(--color-warn)" in css
     assert "var(--color-success)" in css
     assert "var(--color-accent-strong)" in css
+
+
+# —— AC4 补充：pipeline 级无锚点（检索命中但候选无 doc_id，真实链路注入）——
+
+
+@pytest.mark.asyncio
+async def test_no_anchor_pipeline_level_with_metadata_present(monkeypatch) -> None:
+    """§3.1/AC4：检索命中但全部候选无 doc_id → sources 被过滤 → unverified 降级。
+
+    用真实 TaskAgent + 真实 MockTaskLLM + 真实 retriever（内存库注入无 doc_id
+    的候选），覆盖 Verifier 探针指出的静默正常回答路径。
+    """
+    from app.vectordb.retriever import ContextRetriever
+
+    client = VectorDBClient()
+    await client.upsert(
+        VectorDocument(
+            id="anon:chunk:0", content="报销流程：提交发票",
+            metadata={"source": "knowledge"},  # 缺 doc_id/title
+        )
+    )
+    retriever = ContextRetriever(client)
+    monkeypatch.setattr("app.knowledge_access.get_retriever", lambda: retriever)
+
+    memory = _MemoryStub()
+    p = _make_cited_pipeline(memory)
+    _patch_real_task_agent(monkeypatch)
+    event = make_event(text="帮我检索关于报销流程的文档，并给出引用出处", session_id="s-anon")
+    result = await p.run(event, channel="web", target="s-anon")
+    assert result.status == "unverified"
+    assert UNVERIFIED_ANSWER_TEXT in result.text
+    assert "来源文档数" not in result.text
+    assert result.sources == ()
+    # 拒答入历史（无 sources 冒充）
+    assert memory.added and memory.added[0][2] == UNVERIFIED_ANSWER_TEXT
+
+
+# —— AC11：契约点名 test_text_readable_with_sources（真实 TaskAgent + MockTaskLLM）——
+
+
+@pytest.mark.asyncio
+async def test_text_readable_with_sources(monkeypatch) -> None:
+    """AC11：真实 mock 链路（observation 会被回显进 final answer）下，交付的
+    text 不含 [SOURCES_JSON] 尾段；同一 fixture 有无 sources 时 text 逐字相同。
+    """
+    from unittest.mock import AsyncMock
+
+    from app.agent_core.mock_llm import MockTaskLLM
+    from app.agent_core.task_agent import TaskAgent
+
+    from app.vectordb.retriever import RetrievalResult, RetrievalSource, ContextRetriever as _CR  # noqa: F401
+
+    anchor = RetrievalSource(
+        doc_id="d1", title="报销流程", chunk_id="d1:chunk:0",
+        created_at="2026-12-01T00:00:00Z", content_digest=None,
+        unverified_reason="no_digest", retrieved_at="2026-12-13T00:00:00Z",
+        verified=True,
+    )
+    with_sources = RetrievalResult(
+        chunks=["报销流程第一步：提交发票"], context="报销流程第一步：提交发票",
+        doc_count=1, sources=(anchor,),
+    )
+    without_sources = RetrievalResult(
+        chunks=["报销流程第一步：提交发票"], context="报销流程第一步：提交发票",
+        doc_count=1, sources=(),
+    )
+    retriever = SimpleNamespace(
+        retrieve_knowledge=AsyncMock(side_effect=[with_sources, without_sources])
+    )
+    monkeypatch.setattr("app.knowledge_access.get_retriever", lambda: retriever)
+
+    memory = _MemoryStub()
+    p = _make_cited_pipeline(memory)
+
+    # 抓取 agent 原始汇总（含回显的尾段），用于逐字对比
+    captured: dict = {}
+
+    async def run_once(session_id: str):
+        event = make_event(
+            text="帮我检索关于报销流程的文档，并给出引用出处", session_id=session_id,
+        )
+        result = await p.run(event, channel="web", target=session_id)
+        return result
+
+    # 拦在 get_agent 层记录 raw_output；pipeline 对 raw_output 剥尾段后交付
+    from app.agent_core.mock_llm import MockTaskLLM
+
+    class _CapturingAgent:
+        def __init__(self) -> None:
+            self._inner = TaskAgent(llm=MockTaskLLM(), max_steps=2)
+
+        async def execute(self, envelope):
+            raw = await self._inner.execute(envelope)
+            captured["raw"] = raw
+            return raw
+
+    import app.pipeline as pipeline_module
+
+    monkeypatch.setattr(
+        pipeline_module, "select_canary_version",
+        lambda *a, **k: (SimpleNamespace(system_prompt="sys"), "stable"),
+    )
+    monkeypatch.setattr(pipeline_module, "get_agent", lambda name: _CapturingAgent())
+
+    cited = await run_once("s-readable-a")
+
+    assert cited.status == "ok"
+    assert len(cited.sources) == 1 and cited.sources[0]["doc_id"] == "d1"
+    # 机器尾段不泄漏进用户可见 text（Forbidden #2）
+    assert "[SOURCES_JSON]" not in cited.text
+    assert "[/SOURCES_JSON]" not in cited.text
+    # 剥离后 text 与「原始汇总减去尾段」逐字相同（AC11：人读部分逐字保留）
+    from app.pipeline import _strip_sources_tail
+
+    assert cited.text == _strip_sources_tail(captured["raw"])
+    assert captured["raw"] != cited.text  # 原始汇总确实含尾段，被剥离了
+    # 人读文本仍在
+    assert "报销流程第一步：提交发票" in cited.text
+
+    # pipeline 层不因 sources 存在而改写 text：同一干净 raw_output，仅 slot 里
+    # 的 sources 不同 → 两次交付 text 逐字相同（Verifier 探针级断言的管线版）。
+    from tests.unit.test_pipeline import FakeCommandMode, FakeEvaluator, FakeFlagClient, FakeRetriever, FakeRouter
+
+    from app.engine import Engine
+    from app.guard.guard_service import GuardService
+    from app.outbound.adapter import ResponseAdapter
+    from app.pipeline import MoAPipeline
+
+    clean_raw = "任务完成报告：已检索知识库"
+    tail_obs = "来源文档数: 1\n\nctx\n[SOURCES_JSON]" + json.dumps([_anchor_item()]) + "[/SOURCES_JSON]"
+
+    class _CleanAgent:
+        def __init__(self, tool: str, obs: str) -> None:
+            self._tool = tool
+            self._obs = obs
+
+        async def execute(self, envelope):
+            envelope.agent_local_slot["task_results"] = [
+                [{"index": 0, "action": "call_tool", "tool": self._tool,
+                  "observation": self._obs}]
+            ]
+            return clean_raw
+
+    text_with: dict = {}
+    # 同一 raw_output（clean_raw），仅 slot 形态不同：
+    #   with    → knowledge_search 步骤带尾段（sources 从 slot 提取）
+    #   without → current_time 步骤（无 knowledge_search → sources 为空、不降级）
+    cases = (
+        ("with", _CleanAgent("knowledge_search", tail_obs), "帮我检索关于报销流程的文档"),
+        ("without", _CleanAgent("current_time", "时间: 2026"), "现在几点"),
+    )
+    for label, agent2, question in cases:
+        p2 = MoAPipeline(
+            engine=Engine(),
+            router=FakeRouter(intent="task"),
+            memory=_MemoryStub(),
+            adapter=ResponseAdapter(),
+            evaluator=FakeEvaluator(),
+            retriever=FakeRetriever(),
+            prompt_registry=object(),
+            flag_client=FakeFlagClient(),
+            guard_service=GuardService(),
+            command_mode=FakeCommandMode(),
+            card_sender=None,
+        )
+        monkeypatch.setattr(
+            pipeline_module, "select_canary_version",
+            lambda *a, **k: (SimpleNamespace(system_prompt="sys"), "stable"),
+        )
+        monkeypatch.setattr(pipeline_module, "get_agent", lambda name, a=agent2: a)
+        event = make_event(text=question, session_id=f"s-compat-{label}")
+        r = await p2.run(event, channel="web", target="s-compat")
+        text_with[label] = r.text
+
+    # 两次交付 text 逐字相同且等于 raw_output（pipeline 不因 sources 改写 text）
+    assert text_with["with"] == clean_raw
+    assert text_with["without"] == clean_raw
+
+
+@pytest.mark.asyncio
+async def test_synonym_query_empty_result_downgrades(monkeypatch) -> None:
+    """§3.1/修复 3：同义问法（查一下/查询/找找）触发 knowledge_search 但空结果
+    时同样走 unverified 降级（mock 规则完整词集对齐）。"""
+    retriever = ContextRetriever(VectorDBClient())  # 空库：检索结果为空
+    monkeypatch.setattr("app.knowledge_access.get_retriever", lambda: retriever)
+
+    for question in ("帮我查一下报销流程", "查询报销流程文档", "找找报销流程的文档"):
+        p = _make_cited_pipeline(_MemoryStub())
+        _patch_real_task_agent(monkeypatch)
+        event = make_event(text=question, session_id=f"s-syn-{abs(hash(question)) % 1000}")
+        result = await p.run(event, channel="web", target="s-syn")
+        assert result.status == "unverified", question
+        assert UNVERIFIED_ANSWER_TEXT in result.text

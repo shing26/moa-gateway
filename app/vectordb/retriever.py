@@ -127,7 +127,14 @@ class ContextRetriever:
         chunks = [doc.content for doc in docs]
         context = "\n\n---\n\n".join(chunks)
         retrieved_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        sources = tuple(self._source_for(doc, retrieved_at) for doc in docs)
+        # §3.1 最低引用契约：doc_id / chunk_id 缺失的候选不进 sources（缺字段
+        # 不编造）；全部缺失时 sources 为空 → 工具不追加尾段 → pipeline 按
+        # 「有 knowledge_search 步骤但无尾段」判定无锚点并走 unverified 降级。
+        sources = tuple(
+            source
+            for source in (self._source_for(doc, retrieved_at) for doc in docs)
+            if source.doc_id and source.chunk_id
+        )
         return RetrievalResult(
             chunks=chunks, context=context, doc_count=len(chunks), sources=sources
         )
