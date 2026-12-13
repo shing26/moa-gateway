@@ -167,13 +167,13 @@ def test_product_pages_render_empty_states(run_dir, log_dir):
         chat = client.get("/dashboard/chat")
         assert chat.status_code == 200
         assert "检查当前仓库" not in chat.text
-        assert "从知识库里找出关于报销流程的文档，并给出引用出处" in chat.text
+        assert "帮我检索关于报销流程的文档，并给出引用出处" in chat.text
 
     chat_js = (
         Path(__file__).resolve().parents[2] / "app" / "static" / "chat.js"
     ).read_text(encoding="utf-8")
     assert "检查当前仓库" not in chat_js
-    assert "从知识库里找出关于报销流程的文档，并给出引用出处" in chat_js
+    assert "帮我检索关于报销流程的文档，并给出引用出处" in chat_js
 
     # 删除接口对不存在的文档返回 200 + {"ok": false}；两个删除入口都必须
     # 先读 ok，失败时如实提示，不能无条件提示「已删除文档」。

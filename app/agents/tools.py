@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -71,7 +72,15 @@ async def _knowledge_search_handler(query: str) -> str:
     result = await get_retriever().retrieve_knowledge(query)
     context = result.context[:2000]
     logger.debug("knowledge_search: query=%s docs=%d", query[:50], result.doc_count)
-    return f"\u6765\u6e90\u6587\u6863\u6570: {result.doc_count}\n\n{context}"
+    human = f"\u6765\u6e90\u6587\u6863\u6570: {result.doc_count}\n\n{context}"
+    # \u53ea\u5728\u6709\u68c0\u7d22\u951a\u70b9\u65f6\u8ffd\u52a0\u673a\u8bfb\u5c3e\u6bb5\uff1a\u6ca1\u6709 sources \u65f6\u4fdd\u6301\u65e7\u8f93\u51fa\u9010\u5b57\u4e0d\u53d8
+    # \uff08\u65e2\u6709 endswith(context[:2000]) \u65ad\u8a00\u9489\u4f4f\u8be5\u5f62\u6001\uff09\u3002sources \u7531 retriever
+    # \u4ea7\u751f\u4e00\u6b21\uff0c\u8fd9\u91cc\u53ea\u5e8f\u5217\u5316\u3001\u4e0d\u91cd\u65b0\u68c0\u7d22\u3001\u4e0d\u63a8\u65ad\uff08\u5951\u7ea6 \u00a73.2\uff09\u3002
+    sources = getattr(result, "sources", ()) or ()
+    if not sources:
+        return human
+    payload = [s.as_dict() if hasattr(s, "as_dict") else dict(s) for s in sources]
+    return f"{human}\n[SOURCES_JSON]{json.dumps(payload, ensure_ascii=False)}[/SOURCES_JSON]"
 
 
 async def _current_time_handler() -> str:

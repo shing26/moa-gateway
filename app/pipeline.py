@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -30,6 +31,99 @@ logger = logging.getLogger("moa.pipeline")
 # 重试预算耗尽后用户看到的话。两条引擎共用同一个字面量——图路径的 _to_result
 # 会按 hitl_kind 分支取它，否则失败升级会被硬编码成"待审批的输出"的文案。
 FAILURE_ESCALATION_TEXT = "自动处理失败，已转人工处理"
+
+# 知识依赖型回答无锚点时的唯一字面量（Q2 裁决 A）。
+UNVERIFIED_ANSWER_TEXT = "未找到可核对的出处，无法给出有依据的回答"
+# 工具输出里机读 sources 块的固定标记（Q2 裁决 A）。
+_SOURCES_BEGIN = "[SOURCES_JSON]"
+_SOURCES_END = "[/SOURCES_JSON]"
+# mock LLM 的知识依赖关键词（与 app/agent_core/mock_llm.py:9-16 的规则同源完整
+# 词集：搜索|查一下|查询|检索|找找|知识库）；仅用于失败路径的降级判定，不改工具
+# 注册与模型输出。
+_KNOWLEDGE_DEPENDENT_TERMS = ("搜索", "查一下", "查询", "检索", "找找", "知识库")
+
+
+def _strip_sources_tail(text: str) -> str:
+    """剥离用户可见文本中的全部机读 [SOURCES_JSON]...[/SOURCES_JSON] 块。
+
+    MockTaskLLM 的汇总会把 observation（含尾段）原样回显进 final answer
+    （app/agent_core/mock_llm.py:121-124），交付前必须剥掉，否则机器尾段泄漏进
+    用户可见 text（§3.3「不把来源塞进 text」、§7 Forbidden #2）。剥离含尾段
+    的前导换行；一次任务可能有多个 knowledge_search 步骤，故循环剥到没有成对
+    标记为止。sources 仍从 slot 的原始 observation 提取，不受影响。
+    """
+    stripped = text
+    while True:
+        # 先找最后一个结束标记，再找它之前最近的开始标记：既处理多尾段，
+        # 也不会把用户文本里孤立的开始标记误当成尾段。
+        end = stripped.rfind(_SOURCES_END)
+        if end < 0:
+            break
+        start = stripped.rfind(_SOURCES_BEGIN, 0, end)
+        if start < 0:
+            break
+        before = stripped[:start].removesuffix("\n")
+        stripped = before + stripped[end + len(_SOURCES_END):]
+    return stripped.rstrip("\n")
+
+
+def _extract_sources_from_slot(slot: dict[str, Any]) -> tuple[dict[str, Any], ...]:
+    """从最后一次成功的 knowledge_search observation 透传 sources。
+
+    agent 的 task_results 是既有 slot（app/agent_core/task_agent.py:131-149），
+    这里只读它、不重新检索、不推断；没有该工具步骤时返回空元组。
+    """
+    raw_steps = slot.get("task_results") or ()
+    if not isinstance(raw_steps, (list, tuple)):
+        return ()
+    found: tuple[dict[str, Any], ...] = ()
+    for subtask in raw_steps:
+        if not isinstance(subtask, (list, tuple)):
+            continue
+        for step in subtask:
+            if not isinstance(step, dict):
+                continue
+            if step.get("tool") != "knowledge_search" or step.get("observation", "").startswith("[错误]"):
+                continue
+            observation = str(step.get("observation") or "")
+            start = observation.rfind(_SOURCES_BEGIN)
+            end = observation.rfind(_SOURCES_END)
+            if start < 0 or end <= start + len(_SOURCES_BEGIN):
+                continue
+            try:
+                payload = json.loads(observation[start + len(_SOURCES_BEGIN):end])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(payload, list):
+                found = tuple(item for item in payload if isinstance(item, dict))
+    return found
+
+
+def _is_knowledge_dependent(text: str) -> bool:
+    """提问是否依赖知识库（mock LLM 的「搜索/检索/知识库」规则同源关键词）。
+
+    只用于失败路径的降级判定：无锚点且知识依赖 → unverified 拒答；非知识型
+    提问（如 current_time）sources 为空、正常回答。
+    """
+    return any(term in (text or "") for term in _KNOWLEDGE_DEPENDENT_TERMS)
+
+
+def _knowledge_search_ran(slot: dict[str, Any]) -> bool:
+    """这轮执行里有没有发起过 knowledge_search 步骤（无论结果有无尾段）。
+
+    无锚点的判定形态：有 knowledge_search 步骤但 observation 无 [SOURCES_JSON]
+    尾段 = 检索无锚点；没有该步骤 = 回答不涉及知识检索，不算无锚点。
+    """
+    raw_steps = slot.get("task_results") or ()
+    if not isinstance(raw_steps, (list, tuple)):
+        return False
+    for subtask in raw_steps:
+        if not isinstance(subtask, (list, tuple)):
+            continue
+        for step in subtask:
+            if isinstance(step, dict) and step.get("tool") == "knowledge_search":
+                return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -70,6 +164,10 @@ class PipelineResult:
     tool_errors: int = 0
     # 参数被拒：与 tool_errors 分开记，用来区分"模型填错参数"与"环境挂了"（ADR-018）。
     tool_arg_rejections: int = 0
+    # 有出处的回答（B14-WD）：知识检索锚点，来自 knowledge_search 步骤 observation
+    # 的 [SOURCES_JSON] 尾段（retriever 产生一次，各层只透传）。默认空元组不破
+    # 既有位置参数构造。
+    sources: tuple[dict[str, Any], ...] = ()
 
 
 def _merge_guard(
@@ -714,8 +812,58 @@ class MoAPipeline:
                 tool_arg_rejections=tool_arg_rejections,
             )
 
-        response = self.adapter.adapt(raw_output, channel=channel, target=target)
-        self.memory.add(event.session_id, event.text, response.text)
+        # 有出处的回答（B14-WD）：从既有 slot 透传 sources（不二次检索）。
+        # 无锚点收口只在 guard 判定 ALLOW 的交付路径生效；REVIEW/DENY 优先，
+        # 不得绕过 guard 交付 unverified。
+        sources = _extract_sources_from_slot(envelope.agent_local_slot)
+        if not sources and _knowledge_search_ran(envelope.agent_local_slot):
+            # 有 knowledge_search 步骤但无尾段（或尾段全无锚点）= 检索无锚点。
+            if verdict.action == GuardianAction.ALLOW and _is_knowledge_dependent(event.text):
+                response = self.adapter.adapt(
+                    UNVERIFIED_ANSWER_TEXT, channel=channel, target=target,
+                )
+                self.memory.add(event.session_id, event.text, response.text)
+                state = await self._advance_execute_state(event, FsmEvent.DELIVERED)
+                if request is not None:
+                    await log_request(
+                        request, 200, (time.monotonic() - start) * 1000,
+                        event.session_id, agent_name, intent, "unverified", event.text,
+                        response.text,
+                        llm_model=llm_model, cost_usd=cost_usd,
+                        llm_latency_ms=llm_latency_ms, fallback_used=fallback_used,
+                        eval_score=eval_result.score, eval_issues=eval_result.issues,
+                        retry_count=retry_count,
+                        tool_calls=tool_calls, tool_errors=tool_errors,
+                        tool_arg_rejections=tool_arg_rejections,
+                        route_fallback=fallback,
+                    )
+                return PipelineResult(
+                    trace_id=event.trace_id, state=state, intent=intent,
+                    text=response.text, status="unverified",
+                    fallback=fallback,
+                    llm_model=llm_model, cost_usd=cost_usd,
+                    llm_latency_ms=llm_latency_ms, fallback_used=fallback_used,
+                    agent_name=agent_name, guard_action=verdict.action.value,
+                    retry_count=retry_count,
+                    eval_score=eval_result.score, eval_issues=eval_result.issues,
+                    tool_calls=tool_calls, tool_errors=tool_errors,
+                    tool_arg_rejections=tool_arg_rejections,
+                )
+            # 非知识型提问或锚点缺失但非知识依赖：不降级，sources 保持为空。
+            sources = ()
+
+        # AC11（文本仍可读）：交付前剥离 raw_output 里回显的机读尾段；sources
+        # 已在上文从 slot 原始 observation 提取，两者互不影响。
+        response = self.adapter.adapt(
+            _strip_sources_tail(raw_output), channel=channel, target=target,
+        )
+        # sources 用关键词传参（None = 无出处），协作方缺省签名时按旧形状调用。
+        memory_add = getattr(self.memory, "add", None)
+        if memory_add is not None:
+            try:
+                memory_add(event.session_id, event.text, response.text, sources=sources)
+            except TypeError:
+                memory_add(event.session_id, event.text, response.text)
         # 交付完成 → COMPLETED（此前该状态没有任何入边，是彻底的死状态）。
         state = await self._advance_execute_state(event, FsmEvent.DELIVERED)
         # 记忆写入放在成功路径之后：被 guard 拦截或需要审批的输出不入长期记忆。
@@ -757,4 +905,5 @@ class MoAPipeline:
             eval_score=eval_result.score, eval_issues=eval_result.issues,
             tool_calls=tool_calls, tool_errors=tool_errors,
             tool_arg_rejections=tool_arg_rejections,
+            sources=sources,
         )
