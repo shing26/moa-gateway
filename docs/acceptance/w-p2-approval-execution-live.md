@@ -23,10 +23,25 @@ uv run python scripts/verify_approval_execution.py `
 
 ## live 读数（只读）
 
-本次证据目录的 `report.json` 记录真实部署目录的 `pending`、队列计数、侧车数、
-`source`、`data_as_of` 与前后文件快照对照结果；读数以报告为准，不在文档中复制可能
-过期的瞬时数值。写路径验证全部在临时目录 + 假存储 / fake PostgresMergeStore /
-fake GitHub 上完成（fixture 段），真实目录只用于只读对照。
+本次证据目录 `docs/acceptance/approval-execution-20261214T190731Z/` 的
+`report.json` / `summary.txt` 绑定 `git.head=1ebc441cb84278725a1bd10d0b4df892f1e7744c`
+与 `git.status_short=''`（clean），判定 `pass`（fixture 30/30 + live 1/1 = 31/31）：
+
+| 项 | 读数 |
+| --- | --- |
+| `run_dir` | `D:/HermesData/moa-gateway/data/delivery-runs` |
+| `log_dir` | `D:/HermesData/moa-gateway/logs` |
+| `pending` | `{push: 0, merge: 0, total: 0}` |
+| `queue` | `{count: 0, push_count: 0, merge_count: 0}` |
+| `sidecar_count` | `0` |
+| `source` | `run_status=ok`, `audit_status=partial`, `run_records=242`, `run_unreadable=0`, `runs_without_audit=30`, `audit_files=41`, `audit_last_event_at=2026-11-27T19:34:22.677223+00:00` |
+| `data_as_of` | `2026-11-28T16:36:29.357346+00:00` |
+| `files_compared` | `{run_dir: 278, log_dir: 85}`（前后文件集合 + size + mtime_ns 对照，零写） |
+| `AC13_live_zero_writes` | `got == expected`（前后快照一致，真实目录零写） |
+| `secret_leak_check` | `{ok: true, expected: true}` |
+
+写路径验证全部在临时目录 + 假存储 / fake PostgresMergeStore / fake GitHub 上完成
+（fixture 段，标 `criterion-control`），真实目录只用于只读对照；读数以报告为准。
 
 ## 边界（务必与页面口径说明一起读）
 
