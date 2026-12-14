@@ -24,7 +24,7 @@ uv run python scripts/verify_approval_execution.py `
 ## live 读数（只读）
 
 本次证据目录 `docs/acceptance/approval-execution-20261214T190731Z/` 的
-`report.json` / `summary.txt` 绑定 `git.head=1ebc441cb84278725a1bd10d0b4df892f1e7744c`
+`report.json` / `summary.txt` 绑定 `git.head=136a33c8d71a884708d30432e1c8bb69539c151e`
 与 `git.status_short=''`（clean），判定 `pass`（fixture 30/30 + live 1/1 = 31/31）：
 
 | 项 | 读数 |
