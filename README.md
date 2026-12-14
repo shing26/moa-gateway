@@ -14,7 +14,7 @@ Agent 在隔离工作区里改代码、跑验证、产出可审批的 PR；推�
 
 [![CI](https://github.com/shing26/moa-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/shing26/moa-gateway/actions/workflows/ci.yml) [![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff) [![Security: Bandit](https://img.shields.io/badge/security-bandit-yellow.svg)](https://github.com/PyCQA/bandit)
 
-<sub><b>43</b> 份 ADR · <b>23</b> 条 gold set · <b>10</b> 节点拓扑 · <b>4</b> 条零网络演示 · <b>6</b> 维离线评测 · 自动化测试门禁</sub>
+<sub><b>44</b> 份 ADR · <b>23</b> 条 gold set · <b>10</b> 节点拓扑 · <b>4</b> 条零网络演示 · <b>6</b> 维离线评测 · 自动化测试门禁</sub>
 
 <p align="center">
   <a href="#-60-秒上手"><b>60 秒上手</b></a> •
@@ -317,14 +317,18 @@ uv run python scripts/doctor.py # 环境诊断：Python / .env / 端口 / Redis 
 - 持久化依赖用仓库 Compose 起：`docker compose -f docker-compose.dev.yml up -d redis postgres`（Redis `6380` / pgvector `5433` / 应用 `8081`，避开常用端口）。
 - ⚠️ **别在 `.worktrees\*` 里直接 `docker compose up`**：项目名按当前目录推导，会新建 `<目录名>-postgres-1` 和一个空数据卷，连到的不是同一套数据。要手动起就显式带 `-p moa-gateway`，否则用下面的一键脚本（它固定从仓库根调用）。
 - 演示前一键起停：`powershell -ExecutionPolicy Bypass -File scripts\start_stack.ps1`（按序拉起容器 → Ollama → 应用，等 `/healthz` 通过）。
-- 访问入口：`/dashboard`（管理后台；只读产品视图见 `/dashboard/product/approvals`、`/runs`、`/evidence`、`/pr-ci`）、`/dashboard/chat`（自主任务对话）、`/health` 与 `/healthz`（健康检查）。
+- 访问入口：`/dashboard`（管理后台；产品视图见 `/dashboard/product/approvals`（审批与交付运营中心，ADR-045，含唯一写动作 abandon，其余视图仍只读）、`/runs`、`/evidence`、`/pr-ci`）、`/dashboard/chat`（自主任务对话）、`/health` 与 `/healthz`（健康检查）。
 
 > [!TIP]
 > **换目标仓库不改主配置**：`config/repos/<owner>/<repo>.toml` 保存单个目标仓库的知识配置（ADR-041）。
 
 ---
 
-> **Dashboard 现状**：`/dashboard` 已提供只读产品界面——审批队列、DeliveryRun 详情、证据链、PR/CI 状态（`/dashboard/product/approvals`、`/runs`、`/evidence`、`/pr-ci`），原有维护页折叠在「维护者工具」中。`design-preview/` 保留 2026-11 的 3 视图重设计草案（可信度总览 / 事件台 / 状态库）与 `HANDOFF.md`，这 3 个视图本身仍未实现；目录里的 `ui-screenshots/` 则是 2026-12-01 已实现产品界面的真实截图（含改前/改后对照）。
+> **Dashboard 现状**：`/dashboard` 已提供只读产品界面——审批队列、DeliveryRun 详情、证据链、PR/CI 状态（`/dashboard/product/approvals`、`/runs`、`/evidence`、`/pr-ci`），原有维护页折叠在「维护者工具」中。
+>
+> 审批中心已落地（12-10 冻结契约，证据 `docs/acceptance/approval-center-20261210T113554Z/report.md` pass）：`/dashboard/product/approvals` 为审批与交付运营中心（ADR-045），含唯一写动作 abandon，其余视图仍只读。
+>
+> `design-preview/` 保留 2026-11 的 3 视图重设计草案（可信度总览 / 事件台 / 状态库）与 `HANDOFF.md`，这 3 个视图本身仍未实现；目录里的 `ui-screenshots/` 则是 2026-12-01 已实现产品界面的真实截图（含改前/改后对照）。
 
 ## 📂 项目结构概览
 
@@ -351,7 +355,7 @@ moa-gateway/
 ├── bench/       # 已冻结：agent 原语、harness、预算与 L0–L3 剂量实验（历史证据，不再扩场景）
 ├── delivery/    # 定位与减法清单（对外口径的单一来源）+ 交付材料摘要
 ├── docs/
-│   ├── adr/                           # ADR-002 ~ ADR-044
+│   ├── adr/                           # ADR-002 ~ ADR-045
 │   ├── archive/                       # 历史文档 9 份（未按此实施，见 archive/README.md）
 │   ├── multi-agent-collaboration.md # 协作链路架构与并发写治理说明
 │   ├── multi-agent-experiment-bench.md # Experiment/Trial/Run Record 契约与复跑语义
@@ -386,6 +390,7 @@ moa-gateway/
 | **ADR-031** | 受治理仓库交付 Agent | `DeliveryRequest -> DeliveryRun`；默认单 Implementer，Verifier 仅作预注册实验 |
 | **ADR-032** | CI 失败只读诊断 | 只收集、脱敏并归类失败证据；不修复、不重跑、不写回 GitHub |
 | **ADR-044** | 受保护证据路径的运行时硬阻断 | 交付管线出口拦截对验收记录、评测用例与基线证据的改写，把「事后会判」升级为「出口会拦」 |
+| **ADR-045** | 审批与交付运营中心 | 只读聚合 `app/services/approval_metrics.py` + 唯一写动作 abandon（仅无活进程持有的运行，本地终态、不碰远端）；冻结契约 `plans/w-p1-approval-center.md`，两轮 live 验收 pass |
 
 ---
 
@@ -467,5 +472,5 @@ GitHub Actions CI（Python 3.12）主链依次执行：pytest → ruff → 防�
 <div align="center">
 <sub><b>Python 3.12 · FastAPI · LangGraph · Redis · pgvector · Elasticsearch · uv</b></sub>
 <br>
-<sub>本 README 的每个定量声明都可用上文命令在本地复现（bench 曲线那条真花钱） · 架构决策归档于 docs/adr/（43 份）</sub>
+<sub>本 README 的每个定量声明都可用上文命令在本地复现（bench 曲线那条真花钱） · 架构决策归档于 docs/adr/（44 份）</sub>
 </div>
