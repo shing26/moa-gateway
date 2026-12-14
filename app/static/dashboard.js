@@ -1089,6 +1089,188 @@
     });
   }
 
+  function initApprovalExecution() {
+    var pushDialog = document.getElementById('push-dialog');
+    var mergeDialog = document.getElementById('merge-dialog');
+    if (!pushDialog && !mergeDialog) return;
+    var currentPush = null;
+    var currentMerge = null;
+
+    function show(dialog) {
+      if (typeof dialog.showModal === 'function') dialog.showModal();
+      else dialog.setAttribute('open', '');
+    }
+    function hide(dialog) {
+      if (typeof dialog.close === 'function') dialog.close();
+      else dialog.removeAttribute('open');
+    }
+    function statusText(code) {
+      return ({
+        403: '令牌无效或审批人不在白名单（403）。',
+        503: '服务前置条件不满足（503）：共享存储、MergeStore 或 GitHub 未配置。',
+        409: '该审批已失效/已处理（409），请刷新页面。',
+        410: '审批已过期（410）。',
+        400: '请求字段不合法（400）。',
+        502: '上游执行或审计失败（502）。'
+      })[code] || ('请求失败：' + code);
+    }
+
+    if (pushDialog) {
+      var pushForm = document.getElementById('push-form');
+      var reason = document.getElementById('push-reason');
+      var token = document.getElementById('push-token');
+      var statusEl = document.getElementById('push-status');
+      var choice = document.getElementById('push-choice');
+      $$('[data-push-approve], [data-push-reject]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          currentRunId = btn.getAttribute('data-push-approve') || btn.getAttribute('data-push-reject') || '';
+          var pushDecision = btn.getAttribute('data-push-kind') === 'approve' ? 'approve' : 'reject';
+          currentPush = {
+            run_id: currentRunId,
+            hitl_id: btn.getAttribute('data-push-hitl') || '',
+            decision: pushDecision
+          };
+          document.getElementById('push-hitl-id').textContent = currentPush.hitl_id;
+          document.getElementById('push-repo').textContent = btn.getAttribute('data-push-repo') || '—';
+          document.getElementById('push-type').textContent = btn.getAttribute('data-push-type') || '—';
+          choice.textContent = pushDecision === 'approve' ? '批准推送' : '拒绝';
+          document.getElementById('push-bundle').textContent = btn.getAttribute('data-push-bundle') || '—';
+          document.getElementById('push-expires').textContent = btn.getAttribute('data-push-expires') || '未记录';
+          document.getElementById('push-run-id').textContent = currentRunId;
+          reason.value = '';
+          token.value = '';
+          statusEl.textContent = '';
+          show(pushDialog);
+          reason.focus();
+        });
+      });
+      var currentRunId = '';
+      document.getElementById('push-cancel').addEventListener('click', function () {
+        hide(pushDialog);
+        token.value = '';
+      });
+      pushForm.addEventListener('submit', function (event) {
+        event.preventDefault();
+        var reasonText = (reason.value || '').trim();
+        var tokenValue = token.value || '';
+        if (!reasonText || reasonText.length > 500) {
+          statusEl.textContent = '决定原因必填（1–500 字）。';
+          return;
+        }
+        if (!tokenValue) {
+          statusEl.textContent = '请输入审批令牌。';
+          return;
+        }
+        statusEl.textContent = '提交中…';
+        fetch('/dashboard/api/product/runs/' + encodeURIComponent(currentRunId) + '/push-decision', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-HITL-Approver-Token': tokenValue },
+          body: JSON.stringify({
+            hitl_id: currentPush && currentPush.hitl_id || document.getElementById('push-hitl-id').textContent,
+            decision: currentPush && currentPush.decision || (choice.textContent === '批准推送' ? 'approve' : 'reject'),
+            reason: reasonText
+          })
+        }).then(function (res) {
+          return res.json().catch(function () { return {}; }).then(function (data) {
+            if (res.ok) {
+              hide(pushDialog);
+              toast('决定已写入，等待 CLI 消费', 'success');
+              window.setTimeout(function () { window.location.reload(); }, 600);
+            } else {
+              statusEl.textContent = data.message || statusText(res.status);
+            }
+          });
+        }).catch(function (err) {
+          statusEl.textContent = '请求失败：' + err.message;
+        }).finally(function () {
+          token.value = '';
+        });
+      });
+    }
+
+    if (mergeDialog) {
+      var mergeForm = document.getElementById('merge-form');
+      var mergeReason = document.getElementById('merge-reason');
+      var mergeToken = document.getElementById('merge-token');
+      var mergeStatus = document.getElementById('merge-status');
+      var mergeChoice = document.getElementById('merge-choice');
+      var confirmCheck = document.getElementById('merge-confirm-check');
+      var confirmBtn = document.getElementById('merge-confirm');
+      var currentMergeRunId = '';
+      confirmCheck.addEventListener('change', function () {
+        confirmBtn.disabled = !confirmCheck.checked;
+      });
+      $$('[data-merge-approve], [data-merge-reject]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          currentMergeRunId = btn.getAttribute('data-merge-approve') || btn.getAttribute('data-merge-reject') || '';
+          var decision = btn.getAttribute('data-merge-kind') || 'reject';
+          currentMerge = { run_id: currentMergeRunId, decision: decision, head_sha: btn.getAttribute('data-merge-sha') || '' };
+          mergeChoice.textContent = decision === 'approve' ? '批准合并' : '拒绝';
+          document.getElementById('merge-run-id').textContent = currentMergeRunId;
+          document.getElementById('merge-repo').textContent = btn.getAttribute('data-merge-repo') || '—';
+          document.getElementById('merge-pr').textContent = btn.getAttribute('data-merge-pr') || '—';
+          document.getElementById('merge-head-sha').textContent = currentMerge.head_sha || '—';
+          document.getElementById('merge-confirm-sha').textContent = currentMerge.head_sha || '—';
+          document.getElementById('merge-bundle').textContent = btn.getAttribute('data-merge-bundle') || '—';
+          document.getElementById('merge-ci').textContent = btn.getAttribute('data-merge-ci') || '未记录';
+          document.getElementById('merge-state').textContent = btn.getAttribute('data-merge-state') || 'awaiting_approval';
+          mergeReason.value = '';
+          mergeToken.value = '';
+          confirmCheck.checked = false;
+          confirmBtn.disabled = true;
+          mergeStatus.textContent = '';
+          show(mergeDialog);
+          mergeReason.focus();
+        });
+      });
+      document.getElementById('merge-cancel').addEventListener('click', function () {
+        hide(mergeDialog);
+        mergeToken.value = '';
+      });
+      mergeForm.addEventListener('submit', function (event) {
+        event.preventDefault();
+        var reasonText = (mergeReason.value || '').trim();
+        var tokenValue = mergeToken.value || '';
+        if (!reasonText || reasonText.length > 500) {
+          mergeStatus.textContent = '决定原因必填（1–500 字）。';
+          return;
+        }
+        if (!confirmCheck.checked || !currentMerge || !currentMerge.head_sha) {
+          mergeStatus.textContent = '请勾选对当前 head_sha 执行该动作的确认。';
+          return;
+        }
+        if (!tokenValue) {
+          mergeStatus.textContent = '请输入审批令牌。';
+          return;
+        }
+        mergeStatus.textContent = '提交中…';
+        fetch('/dashboard/api/product/runs/' + encodeURIComponent(currentMergeRunId) + '/merge-decision', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-HITL-Approver-Token': tokenValue },
+          body: JSON.stringify({
+            decision: currentMerge.decision,
+            reason: reasonText,
+            head_sha: currentMerge.head_sha
+          })
+        }).then(function (res) {
+          return res.json().catch(function () { return {}; }).then(function (data) {
+            if (res.ok) {
+              hide(mergeDialog);
+              toast(data.status === 'merged' ? 'PR 已合并' : '已拒绝合并', 'success');
+              window.setTimeout(function () { window.location.reload(); }, 600);
+            } else {
+              mergeStatus.textContent = data.message || statusText(res.status);
+            }
+          });
+        }).catch(function (err) {
+          mergeStatus.textContent = '请求失败：' + err.message;
+        }).finally(function () {
+          mergeToken.value = '';
+        });
+      });
+    }
+  }
+
   document.addEventListener('DOMContentLoaded', function () {
     initHealthChip();
     var page = document.body.dataset.page;
@@ -1100,7 +1282,10 @@
     if (page === 'test') initTest();
     if (page === 'logs') initLogs();
     if (page === 'ops') initOps();
-    if (page === 'product-approvals') initAbandon();
+    if (page === 'product-approvals') {
+      initAbandon();
+      initApprovalExecution();
+    }
     var refresh = document.getElementById('refresh-btn');
     if (refresh) {
       refresh.addEventListener('click', function () {

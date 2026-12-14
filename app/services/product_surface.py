@@ -260,6 +260,28 @@ def _expiry_gate(
     return {"status": "not_recorded", "label": MISSING, "source": source}
 
 
+def _merge_summary(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Run 快照中的 merge 只读摘要（缺字段为 null 或空串，不编造）。"""
+    merge = payload.get("merge")
+    if not isinstance(merge, dict):
+        return None
+    return {
+        "pr_number": merge.get("pr_number"),
+        "head_sha": str(merge.get("head_sha") or ""),
+        "state": str(merge.get("state") or ""),
+        "ci_state": str(merge.get("ci_state") or ""),
+        "ci_failing": [
+            {"name": str(item.get("name") or "")}
+            for item in (merge.get("ci_failing") or [])
+            if isinstance(item, dict)
+        ],
+        "bundle_hash": str(merge.get("bundle_hash") or ""),
+        "approver": str(merge.get("approver") or ""),
+        "merged_sha": str(merge.get("merged_sha") or ""),
+        "failure_reason": str(merge.get("failure_reason") or ""),
+    }
+
+
 def build_approval_queue(*, now: float | None = None) -> dict[str, Any]:
     """待推送 / 待合并审批队列，全部字段来自 run 快照与门禁配置。"""
     moment = time.time() if now is None else float(now)
@@ -285,6 +307,14 @@ def build_approval_queue(*, now: float | None = None) -> dict[str, Any]:
                 "bundle_hash": _bundle_hash(payload) or MISSING,
                 "pr_url": _pr_url(payload),
                 "updated_at": _updated_at(payload),
+                "push_hitl_id": str(
+                    (sidecars.get(run_id) or {}).get("hitl_id") or ""
+                ),
+                "expires_at": str(
+                    (sidecars.get(run_id) or {}).get("expires_at") or ""
+                ),
+                "has_push_sidecar": run_id in sidecars,
+                "merge": _merge_summary(payload),
                 "gate": {
                     "expiry": _expiry_gate(
                         approval_type, sidecars.get(run_id), now=moment

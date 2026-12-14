@@ -23,6 +23,18 @@ class GateSet(BaseModel):
     self_approval: GateState
 
 
+class MergeApprovalSummary(BaseModel):
+    pr_number: int | None = None
+    head_sha: str = ""
+    state: str = ""
+    ci_state: str = ""
+    ci_failing: list[dict[str, Any]] = []
+    bundle_hash: str = ""
+    approver: str = ""
+    merged_sha: str = ""
+    failure_reason: str = ""
+
+
 class ApprovalItem(BaseModel):
     run_id: str
     repo: str = ""
@@ -33,6 +45,10 @@ class ApprovalItem(BaseModel):
     bundle_hash: str
     pr_url: str = ""
     updated_at: str = ""
+    push_hitl_id: str = ""
+    expires_at: str = ""
+    has_push_sidecar: bool = False
+    merge: MergeApprovalSummary | None = None
     gate: GateSet
 
 
@@ -213,6 +229,7 @@ __all__ = [
     "AbandonRequest",
     "AbandonResponse",
     "ApprovalItem",
+    "MergeApprovalSummary",
     "ApprovalQueueResponse",
     "EvidenceChainResponse",
     "EvidenceEvent",
