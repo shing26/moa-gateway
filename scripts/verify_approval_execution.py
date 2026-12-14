@@ -1733,12 +1733,13 @@ def main() -> int:
     }
 
     # 自检：报告绝不包含 fixture 审批令牌或 Basic 口令。
-    serialized = json.dumps(report, ensure_ascii=False, indent=2)
-    secret_leak = GATE_VALUE in serialized or os.environ["DASHBOARD_PASSWORD"] in serialized
+    probe_serialized = json.dumps(report, ensure_ascii=False, indent=2)
+    secret_leak = GATE_VALUE in probe_serialized or os.environ["DASHBOARD_PASSWORD"] in probe_serialized
     report["secret_leak_check"] = {"ok": not secret_leak, "expected": True}
     if secret_leak:
         report["verdict"] = "fail"
         passed = False
+    serialized = json.dumps(report, ensure_ascii=False, indent=2)
 
     report_path = out_dir / "report.json"
     report_path.write_text(serialized + "\n", encoding="utf-8")
@@ -1751,6 +1752,7 @@ def main() -> int:
         f"- git.status_short：`{status_short or '(clean)'}`",
         f"- 判定：**{report['verdict']}**",
         f"- 判据：{sum(1 for c in all_checks if c['ok'])}/{len(all_checks)} passed",
+        f"- secret_leak_check：`{json.dumps(report['secret_leak_check'], ensure_ascii=False)}`",
         "",
         "## 判据级对照",
         "",
