@@ -41,7 +41,7 @@ PAGES = [
 # 产品任务入口：真实反映 README 主流程（审批 → 交付 → 证据 → PR/CI）。
 # 维护者工具（PAGES）在导航里折叠，但仍可展开直达。
 PRODUCT_PAGES = [
-    ("approvals", "审批队列", "待推送 / 待合并审批与门禁状态", "/dashboard/product/approvals"),
+    ("approvals", "审批中心", "审批需求、结果、时延与交付运行台账", "/dashboard/product/approvals"),
     ("runs", "DeliveryRun", "运行详情、验证命令与审批时间线", "/dashboard/product/runs"),
     ("evidence", "证据链", "审计链校验、关键事件与 Run Record", "/dashboard/product/evidence"),
     ("pr-ci", "PR/CI 状态", "PR 链接、checks 与合并就绪度", "/dashboard/product/pr-ci"),
@@ -666,7 +666,7 @@ def chat_page() -> str:
   </div>
   <div class="chat-main">
     <div class="chat-messages" id="chat-messages">
-      <div class="empty-state">描述你要完成的任务，例如：从知识库里找出关于报销流程的文档，并给出引用出处<br>输入后按 Enter 发送，处理过程可按需展开</div>
+      <div class="empty-state">描述你要完成的任务，例如：帮我检索关于报销流程的文档，并给出引用出处<br>输入后按 Enter 发送，处理过程可按需展开</div>
     </div>
     <form class="chat-form" id="chat-form">
       <input id="chat-input" class="input chat-input" placeholder="输入任务…" autocomplete="off" autofocus aria-label="任务内容">

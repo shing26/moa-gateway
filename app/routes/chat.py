@@ -99,6 +99,8 @@ async def dashboard_chat(body: ChatRequest, request: Request) -> JSONResponse:
         "text": result.text,
         "status": result.status,
         "intent": result.intent,
+        # 有出处的回答（B14-WD）：只增字段，既有消费方忽略新字段不受影响。
+        "sources": list(result.sources or ()),
     })
 
 

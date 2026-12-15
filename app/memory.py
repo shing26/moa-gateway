@@ -275,23 +275,35 @@ class ConversationMemory:
                 logger.warning("conversation storage unavailable, using in-memory: %s", exc)
                 self._storage = None
 
-    def add(self, session_id: str, user_msg: str, assistant_msg: str) -> None:
+    def add(
+        self,
+        session_id: str,
+        user_msg: str,
+        assistant_msg: str,
+        sources: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    ) -> None:
+        assistant_entry: dict[str, Any] = {"role": "assistant", "content": assistant_msg}
+        if sources:
+            # 有出处的回答（B14-WD）：assistant 条目带 sources，刷新后前端来源
+            # 面板可重建。模型视图（get_model_history）只投影 role/content，
+            # 附加键不会进入 LLM 请求体。
+            assistant_entry["sources"] = list(sources)
         if self._storage is None:
             history = self._store[session_id]
             history.append({"role": "user", "content": user_msg})
-            history.append({"role": "assistant", "content": assistant_msg})
+            history.append(assistant_entry)
             while len(history) > self._max * 2:
                 history.pop(0)
                 history.pop(0)
             return
         key = self._storage.key(session_id)
         self._storage.rpush(key, json.dumps({"role": "user", "content": user_msg}))
-        self._storage.rpush(key, json.dumps({"role": "assistant", "content": assistant_msg}))
+        self._storage.rpush(key, json.dumps(assistant_entry))
         self._storage.ltrim(key, -(self._max * 2), -1)
         self._storage.expire(key, self._storage.ttl)
         history = self._store[session_id]
         history.append({"role": "user", "content": user_msg})
-        history.append({"role": "assistant", "content": assistant_msg})
+        history.append(assistant_entry)
         while len(history) > self._max * 2:
             history.pop(0)
             history.pop(0)
@@ -345,7 +357,9 @@ class ConversationMemory:
         返回是否真的找到了待审批条目。找不到（记录已被裁剪、过期或本就不属于
         本会话）时**什么都不改**——重复 / 过期决策因此不会污染历史。
         """
-        replacement = {"role": "assistant", "content": assistant_msg}
+        # Q3 裁决 A：替换条目不带 sources——未审草稿的出处不得冒充已批准
+        # 输出的出处，审批落定后前端不再渲染旧引用。
+        replacement: dict[str, Any] = {"role": "assistant", "content": assistant_msg}
         if self._storage is None:
             return _replace_pending_entry(
                 self._store.get(session_id, []), trace_id, replacement
@@ -395,7 +409,8 @@ class ConversationMemory:
           待审批条目整条剔除，但同一轮的 **user 条目保留**——用户确实问过，
           连问题一起丢会让会话语义断裂。
 
-        正常历史（不含待审批条目）投影后与 ``get_history`` 逐条相等；顺序和
+        正常历史（不含待审批条目）投影后与 ``get_history`` 逐条相等（只留
+        ``role`` / ``content``，附加键如 ``sources`` 不会进入模型上下文）；顺序和
         ``limit`` 语义都沿用 ``get_history``。
         """
         history = self.get_history(session_id, limit=limit)

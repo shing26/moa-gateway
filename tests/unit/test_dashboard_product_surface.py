@@ -167,13 +167,13 @@ def test_product_pages_render_empty_states(run_dir, log_dir):
         chat = client.get("/dashboard/chat")
         assert chat.status_code == 200
         assert "检查当前仓库" not in chat.text
-        assert "从知识库里找出关于报销流程的文档，并给出引用出处" in chat.text
+        assert "帮我检索关于报销流程的文档，并给出引用出处" in chat.text
 
     chat_js = (
         Path(__file__).resolve().parents[2] / "app" / "static" / "chat.js"
     ).read_text(encoding="utf-8")
     assert "检查当前仓库" not in chat_js
-    assert "从知识库里找出关于报销流程的文档，并给出引用出处" in chat_js
+    assert "帮我检索关于报销流程的文档，并给出引用出处" in chat_js
 
     # 删除接口对不存在的文档返回 200 + {"ok": false}；两个删除入口都必须
     # 先读 ok，失败时如实提示，不能无条件提示「已删除文档」。
@@ -314,8 +314,8 @@ def test_product_nav_is_first_and_maintainer_tools_folded(run_dir, log_dir):
         assert '<details class="nav-group"' in text
         assert "维护者工具" in text
         assert 'href="/dashboard/ops"' in text
-        # 产品任务排在维护者分组之前
-        assert text.index("审批队列") < text.index("维护者工具")
+        # 产品任务排在维护者分组之前（W-P1：导航名改为「审批中心」，契约 §3.2）
+        assert text.index("审批中心") < text.index("维护者工具")
 
 
 # ── 审批队列 ─────────────────────────────────────────────────────────
@@ -578,6 +578,11 @@ def test_pr_ci_marks_uncollected_checks_without_merge_record(run_dir):
 
 # ── 只读约束 ─────────────────────────────────────────────────────────
 
+# W-P1 唯一写端点：放弃运行（契约 §3.5）。这是 test_product_apis_are_get_only
+# 例外清单里唯一允许的 POST；其余 /dashboard/api/product/* 路径仍必须 405。
+_ABANDON_PATH = "/dashboard/api/product/runs/run-get-only/abandon"
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -585,9 +590,191 @@ def test_pr_ci_marks_uncollected_checks_without_merge_record(run_dir):
         "/dashboard/api/product/runs",
         "/dashboard/api/product/evidence",
         "/dashboard/api/product/pr-ci",
+        "/dashboard/api/product/ops/summary",
+        "/dashboard/api/product/ops/approvals",
     ],
 )
 def test_product_apis_are_get_only(path, run_dir, log_dir):
     with app_client(app) as client:
         assert client.get(path).status_code == 200
         assert client.post(path, json={}).status_code == 405
+
+
+def test_approval_center_error_state_is_not_empty_state(run_dir, log_dir, monkeypatch):
+    """AC9 / 契约 §3.3：未预期异常渲染独立错误区块，不冒充「未采集」。"""
+    from app.routes import product_surface as route_mod
+
+    def boom(window):
+        raise RuntimeError("aggregate exploded")
+
+    monkeypatch.setattr(route_mod.service, "build_ops_summary", boom)
+    with app_client(app) as client:
+        page = client.get("/dashboard/product/approvals")
+    assert page.status_code == 200
+    assert "读取失败" in page.text
+    assert "RuntimeError" in page.text
+    assert "aggregate exploded" in page.text
+    assert "暂无待审批运行" not in page.text
+    assert "这不是「未采集」或「窗口内无数据」" in page.text
+
+
+def test_run_list_liveness_honours_heartbeat_env(run_dir, monkeypatch):
+    """AC4：存活阈值 = 3 × DELIVERY_HEARTBEAT_S，不是写死 90s。"""
+    from datetime import timedelta
+
+    monkeypatch.setenv("DELIVERY_HEARTBEAT_S", "10")
+    _save(run_dir, _run("run-heartbeat", DeliveryRunState.WAITING_CI))
+    (run_dir / "run-heartbeat.heartbeat").write_text(
+        (datetime.now(UTC) - timedelta(seconds=45)).isoformat() + "\n",
+        encoding="utf-8",
+    )
+    with app_client(app) as client:
+        data = client.get("/dashboard/api/product/runs").json()
+    run = next(item for item in data["runs"] if item["run_id"] == "run-heartbeat")
+    # 45s > 3 × 10s → stale；若误用默认 30s（阈值 90s）会变成 live。
+    assert run["liveness"] == "stale"
+
+
+def test_abandon_is_the_only_allowed_post(run_dir, log_dir, monkeypatch):
+    """新 POST 存在且受令牌闸保护：无令牌 403、无 run 404；它不放宽其他路径。"""
+    monkeypatch.setattr(settings, "hitl_web_approver_token", "tok-get-only")
+    with app_client(app) as client:
+        # 例外清单里的这个 POST 不再是 405：
+        assert client.post(_ABANDON_PATH, json={"reason": "x"}).status_code == 403
+        # 其他既有路径仍是 405（例如 runs 列表本身）：
+        assert client.post("/dashboard/api/product/runs", json={}).status_code == 405
+        # abort 邻近路径也不被意外放行：
+        assert client.post(
+            "/dashboard/api/product/runs/other-run/abandon", json={"reason": "x"}
+        ).status_code == 403
+
+
+# ── W-P2 审批执行面：队列扩展字段、页面按钮与 POST 白名单 ─────────────
+
+
+def test_approval_queue_includes_sidecar_and_merge_summary(run_dir, monkeypatch):
+    import time
+
+    from apps.code_review_pipeline.delivery.push_approval_registry import write_pending
+
+    _save(
+        run_dir,
+        _run("run-push", DeliveryRunState.READY_FOR_PUSH_APPROVAL, bundle=_bundle()),
+    )
+    write_pending(
+        run_dir,
+        hitl_id="hitl-side",
+        run_id="run-push",
+        repo="owner/name",
+        branch="moa/fix",
+        card_message_id="om_card_1",
+        target="oc_chat",
+        created_at=time.time() - 10,
+        expires_at=time.time() + 300,
+    )
+    _save(
+        run_dir,
+        _run(
+            "run-merge",
+            DeliveryRunState.AWAITING_MERGE_APPROVAL,
+            push=_push(),
+            merge=MergeRecord(
+                repo="owner/name",
+                pr_number=42,
+                head_sha="d" * 40,
+                state="awaiting_approval",
+                ci_state="failure",
+                ci_failing=({"name": "unit", "url": "https://example.test/1"},),
+                approver="alice",
+                bundle_hash="b" * 64,
+            ),
+        ),
+    )
+
+    with app_client(app) as client:
+        data = client.get("/dashboard/api/product/approvals").json()
+    by_id = {item["run_id"]: item for item in data["items"]}
+    push_item = by_id["run-push"]
+    assert push_item["push_hitl_id"] == "hitl-side"
+    assert push_item["has_push_sidecar"] is True
+    assert push_item["expires_at"]
+    assert push_item["merge"] is None
+
+    merge_item = by_id["run-merge"]
+    assert merge_item["has_push_sidecar"] is False
+    assert merge_item["push_hitl_id"] == ""
+    summary = merge_item["merge"]
+    assert summary["pr_number"] == 42
+    assert summary["head_sha"] == "d" * 40
+    assert summary["state"] == "awaiting_approval"
+    assert summary["ci_state"] == "failure"
+    assert summary["ci_failing"] == [{"name": "unit"}]
+    assert summary["bundle_hash"] == "b" * 64
+    assert summary["approver"] == "alice"
+    assert summary["merged_sha"] == ""
+    assert summary["failure_reason"] == ""
+
+
+def test_approval_page_renders_push_and_merge_action_buttons(run_dir, log_dir, monkeypatch):
+    import time
+
+    from apps.code_review_pipeline.delivery.push_approval_registry import write_pending
+
+    monkeypatch.setattr(settings, "gateway_allow_insecure", "")
+    _save(
+        run_dir,
+        _run("run-push-live", DeliveryRunState.READY_FOR_PUSH_APPROVAL, bundle=_bundle()),
+    )
+    (run_dir / "run-push-live.heartbeat").write_text(
+        datetime.now(UTC).isoformat() + "\n", encoding="utf-8"
+    )
+    write_pending(
+        run_dir,
+        hitl_id="hitl-page",
+        run_id="run-push-live",
+        repo="owner/name",
+        branch="moa/fix",
+        card_message_id="om_card_2",
+        target="oc_chat",
+        created_at=time.time() - 5,
+        expires_at=time.time() + 300,
+    )
+    _save(
+        run_dir,
+        _run(
+            "run-merge-await",
+            DeliveryRunState.AWAITING_MERGE_APPROVAL,
+            push=_push(),
+            merge=MergeRecord(
+                repo="owner/name",
+                pr_number=42,
+                head_sha="e" * 40,
+                state="awaiting_approval",
+                ci_state="success",
+            ),
+        ),
+    )
+    with app_client(app) as client:
+        page = client.get("/dashboard/product/approvals")
+    assert page.status_code == 200
+    text = page.text
+    assert 'id="push-dialog"' in text
+    assert 'id="merge-dialog"' in text
+    assert "data-push-approve=" in text and "data-push-reject=" in text
+    assert 'data-push-hitl="hitl-page"' in text
+    assert "data-merge-approve=" in text and "data-merge-reject=" in text
+    assert "e" * 40 in text
+
+
+def test_product_post_whitelist_is_exactly_three():
+    paths = app.openapi()["paths"]
+    posts = {
+        path
+        for path, methods in paths.items()
+        if path.startswith("/dashboard/api/product") and "post" in methods
+    }
+    assert posts == {
+        "/dashboard/api/product/runs/{run_id}/abandon",
+        "/dashboard/api/product/runs/{run_id}/push-decision",
+        "/dashboard/api/product/runs/{run_id}/merge-decision",
+    }

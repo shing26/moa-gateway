@@ -1357,6 +1357,70 @@ textarea:disabled {
 .chat-approval-notice[hidden] {
   display: none;
 }
+/* 来源面板（B14-WD 有出处的回答）：气泡下的追加区块，复用既有 token。 */
+.chat-sources {
+  margin-top: 8px;
+  border-top: 1px solid var(--color-line);
+  padding-top: 8px;
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+}
+.chat-sources-title {
+  font-weight: 600;
+  color: var(--color-ink-3);
+  margin-bottom: 4px;
+}
+.chat-source-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.chat-source-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.chat-source-item a {
+  color: var(--color-accent-strong);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.chat-source-item a:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.chat-source-meta {
+  color: var(--color-ink-3);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.chat-source-pill {
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+}
+.chat-source-pill[data-tone="ok"] {
+  color: var(--color-success);
+  background: var(--color-success-soft);
+}
+.chat-source-pill[data-tone="warn"] {
+  color: var(--color-warn);
+  background: var(--color-warn-soft);
+}
+.chat-sources-unverified {
+  border-top: none;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--color-warn-soft);
+  color: var(--color-warn);
+  font-weight: 600;
+}
 @media (max-width: 640px) {
   .chat-root {
     flex-direction: column;
@@ -1738,5 +1802,157 @@ textarea:disabled {
   }
   .chat-form .btn {
     flex: 0 0 auto;
+  }
+}
+
+/* ── 审批与交付运营中心（W-P1）──────────────────────────────────── */
+
+.kpi-band {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: var(--space-3);
+}
+
+.kpi-card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  padding: var(--space-3);
+}
+
+.kpi-card summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.kpi-card summary::-webkit-details-marker {
+  display: none;
+}
+
+.kpi-card .stat-value {
+  font-size: var(--text-lg);
+  overflow-wrap: anywhere;
+}
+
+.kpi-def {
+  margin-top: var(--space-2);
+  border-top: 1px solid var(--color-line);
+  padding-top: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+}
+
+.kpi-def p {
+  margin: 0 0 var(--space-1);
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.filter-bar .inline-field {
+  margin: 0;
+}
+
+.filter-bar .checkbox-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.abandon-dialog {
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  padding: var(--space-5);
+  max-width: 480px;
+  width: calc(100% - 32px);
+}
+
+.abandon-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.4);
+}
+
+.abandon-dialog h3 {
+  margin-top: 0;
+}
+
+.abandon-dialog .form-stack-label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: var(--space-3) 0;
+}
+
+.abandon-dialog textarea,
+.abandon-dialog input[type="password"] {
+  min-height: 44px;
+}
+
+@media (max-width: 390px) {
+  .kpi-band {
+    grid-template-columns: 1fr;
+  }
+
+  .filter-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .abandon-dialog {
+    padding: var(--space-3);
+  }
+}
+
+/* W-P2 审批执行对话框 */
+.approval-dialog {
+  border: 1px solid var(--border, #30363d);
+  border-radius: 8px;
+  padding: var(--space-5);
+  max-width: 560px;
+  width: calc(100% - 32px);
+}
+
+.approval-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.4);
+}
+
+.approval-dialog .form-stack-label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: var(--space-3) 0;
+}
+
+.approval-dialog textarea,
+.approval-dialog input[type="password"] {
+  min-height: 44px;
+}
+
+.approval-dialog .btn {
+  min-height: 44px;
+}
+
+.approval-dialog .danger-hint {
+  color: var(--danger, #f85149);
+}
+
+.approval-dialog .form-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+  min-height: 44px;
+}
+
+@media (max-width: 390px) {
+  .approval-dialog {
+    padding: var(--space-3);
   }
 }

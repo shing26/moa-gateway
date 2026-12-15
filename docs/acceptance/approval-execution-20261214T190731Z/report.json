@@ -1,0 +1,713 @@
+{
+  "script": "scripts/verify_approval_execution.py",
+  "generated_at": "2026-12-14T20:07:10.765664+00:00",
+  "git": {
+    "head": "136a33c8d71a884708d30432e1c8bb69539c151e",
+    "status_short": ""
+  },
+  "environment": {
+    "python": "3.13.14",
+    "platform": "Windows-11-10.0.26200-SP0"
+  },
+  "live": {
+    "section": "live",
+    "skipped": false,
+    "run_dir": "D:\\HermesData\\moa-gateway\\data\\delivery-runs",
+    "log_dir": "D:\\HermesData\\moa-gateway\\logs",
+    "pending": {
+      "push": 0,
+      "merge": 0,
+      "total": 0
+    },
+    "queue": {
+      "count": 0,
+      "push_count": 0,
+      "merge_count": 0
+    },
+    "sidecar_count": 0,
+    "source": {
+      "run_dir": "D:\\HermesData\\moa-gateway\\data\\delivery-runs",
+      "log_dir": "D:\\HermesData\\moa-gateway\\logs",
+      "run_status": "ok",
+      "audit_status": "partial",
+      "run_records": 242,
+      "run_unreadable": 0,
+      "runs_without_audit": 30,
+      "audit_files": 41,
+      "audit_last_event_at": "2026-11-27T19:34:22.677223+00:00"
+    },
+    "data_as_of": "2026-11-28T16:36:29.357346+00:00",
+    "files_compared": {
+      "run_dir": 278,
+      "log_dir": 85
+    },
+    "checks": [
+      {
+        "criterion": "AC13_live_zero_writes",
+        "ok": true,
+        "got": "unchanged",
+        "expected": "unchanged"
+      }
+    ],
+    "note": "live 段只读真实目录（文件集合 + size + mtime_ns 前后对照），不写 Redis、不调 GitHub、不执行任何决定/合并。"
+  },
+  "criterion_control": {
+    "section": "criterion-control",
+    "checks": [
+      {
+        "criterion": "AC1_auth_matrix_push",
+        "ok": true,
+        "got": {
+          "no_basic": 401,
+          "no_header": 403,
+          "wrong": 403,
+          "unset": 503,
+          "insecure_bypass": 403
+        },
+        "expected": {
+          "no_basic": 401,
+          "no_header": 403,
+          "wrong": 403,
+          "unset": 503,
+          "insecure_bypass": 403
+        }
+      },
+      {
+        "criterion": "AC1_auth_no_side_effects_push",
+        "ok": true,
+        "got": {
+          "writes": 0,
+          "audit": 0,
+          "hitl_present": true
+        },
+        "expected": {
+          "writes": 0,
+          "audit": 0,
+          "hitl_present": true
+        }
+      },
+      {
+        "criterion": "AC2_push_invalid_400_no_side_effects",
+        "ok": true,
+        "got": {
+          "statuses": [
+            400,
+            400,
+            400,
+            400
+          ],
+          "writes": 0,
+          "audit": 0
+        },
+        "expected": {
+          "statuses": [
+            400,
+            400,
+            400,
+            400
+          ],
+          "writes": 0,
+          "audit": 0
+        }
+      },
+      {
+        "criterion": "AC3_push_decision_shape_and_ttl",
+        "ok": true,
+        "got": {
+          "status": 200,
+          "decision": {
+            "decision": "approve",
+            "approver": "approver",
+            "channel": "web",
+            "identity_verified": false,
+            "gate": "web_token_github_allowlist",
+            "bundle_hash": "5a3ca8ee73624f6dcec98b465234b3fd99b30362faf3255999ccc6e86a667269",
+            "reason": "looks good"
+          },
+          "ttls": [
+            90
+          ],
+          "hitl_claimed": true,
+          "sidecar_unchanged": true
+        },
+        "expected": {
+          "status": 200,
+          "decision": {
+            "decision": "approve",
+            "approver": "approver",
+            "channel": "web",
+            "identity_verified": false,
+            "gate": "web_token_github_allowlist",
+            "bundle_hash": "5a3ca8ee73624f6dcec98b465234b3fd99b30362faf3255999ccc6e86a667269",
+            "reason": "looks good"
+          },
+          "ttls": [
+            90
+          ],
+          "hitl_claimed": true,
+          "sidecar_unchanged": true
+        }
+      },
+      {
+        "criterion": "AC6_push_route_audit_and_no_token",
+        "ok": true,
+        "got": {
+          "rows": 1,
+          "guard_action": "push_approval_web_approve",
+          "token_absent": true
+        },
+        "expected": {
+          "rows": 1,
+          "guard_action": "push_approval_web_approve",
+          "token_absent": true
+        }
+      },
+      {
+        "criterion": "AC6_cli_consumes_and_known_channel_limitation",
+        "ok": true,
+        "got": {
+          "approval_present": true,
+          "approver": "approver",
+          "bundle_hash_matches": true,
+          "domain_channel": "feishu",
+          "sidecar_cleared": true
+        },
+        "expected": {
+          "approval_present": true,
+          "approver": "approver",
+          "bundle_hash_matches": true,
+          "domain_channel": "feishu (B1-a known limitation)",
+          "sidecar_cleared": true
+        }
+      },
+      {
+        "criterion": "AC3_bundle_mismatch_policy_reject_409",
+        "ok": true,
+        "got": {
+          "status": 409,
+          "error": "bundle_mismatch",
+          "decision": {
+            "decision": "reject",
+            "approver": "approver",
+            "channel": "web",
+            "identity_verified": false,
+            "gate": "web_token_github_allowlist",
+            "bundle_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "reason": "bundle_mismatch"
+          },
+          "guard_action": "push_approval_web_bundle_mismatch"
+        },
+        "expected": {
+          "status": 409,
+          "error": "bundle_mismatch",
+          "decision": "reject/bundle_mismatch/web",
+          "guard_action": "push_approval_web_bundle_mismatch"
+        }
+      },
+      {
+        "criterion": "AC3_expired_410_no_claim_no_audit",
+        "ok": true,
+        "got": {
+          "status": 410,
+          "error": "expired",
+          "hitl_present": true,
+          "writes": 0,
+          "audit": 0
+        },
+        "expected": {
+          "status": 410,
+          "error": "expired",
+          "hitl_present": true,
+          "writes": 0,
+          "audit": 0
+        }
+      },
+      {
+        "criterion": "AC5_push_identity_gates_no_claim",
+        "ok": true,
+        "got": {
+          "allowlist": [
+            403,
+            "approver_not_allowlisted"
+          ],
+          "self": [
+            409,
+            "self_approval"
+          ],
+          "operator": [
+            409,
+            "operator_unverified"
+          ],
+          "writes": 0,
+          "audit": 0
+        },
+        "expected": {
+          "allowlist": [
+            403,
+            "approver_not_allowlisted"
+          ],
+          "self": [
+            409,
+            "self_approval"
+          ],
+          "operator": [
+            409,
+            "operator_unverified"
+          ],
+          "writes": 0,
+          "audit": 0
+        }
+      },
+      {
+        "criterion": "AC3_storage_unavailable_503_no_claim",
+        "ok": true,
+        "got": {
+          "status": 503,
+          "error": "storage_unavailable",
+          "hitl_present": true,
+          "writes": 0,
+          "audit": 0
+        },
+        "expected": {
+          "status": 503,
+          "error": "storage_unavailable",
+          "hitl_present": true,
+          "writes": 0,
+          "audit": 0
+        }
+      },
+      {
+        "criterion": "AC4_already_decided_echo_single_write",
+        "ok": true,
+        "got": {
+          "statuses": [
+            200,
+            409
+          ],
+          "error": "already_decided",
+          "existing": {
+            "decision": "approve",
+            "approver": "approver",
+            "channel": "web",
+            "gate": "web_token_github_allowlist"
+          },
+          "writes": 1,
+          "audit": 1
+        },
+        "expected": {
+          "statuses": [
+            200,
+            409
+          ],
+          "error": "already_decided",
+          "existing": {
+            "decision": "approve",
+            "approver": "approver",
+            "channel": "web",
+            "gate": "web_token_github_allowlist"
+          },
+          "writes": 1,
+          "audit": 1
+        }
+      },
+      {
+        "criterion": "AC4_concurrent_claim_single_write",
+        "ok": true,
+        "got": {
+          "statuses": [
+            200,
+            409
+          ],
+          "writes": 1,
+          "audit": 1
+        },
+        "expected": {
+          "statuses": [
+            200,
+            409
+          ],
+          "writes": 1,
+          "audit": 1
+        }
+      },
+      {
+        "criterion": "AC1_auth_matrix_merge",
+        "ok": true,
+        "got": {
+          "no_basic": 401,
+          "no_header": 403,
+          "wrong": 403,
+          "unset": 503,
+          "insecure_bypass": 403
+        },
+        "expected": {
+          "no_basic": 401,
+          "no_header": 403,
+          "wrong": 403,
+          "unset": 503,
+          "insecure_bypass": 403
+        }
+      },
+      {
+        "criterion": "AC1_auth_no_side_effects_merge",
+        "ok": true,
+        "got": {
+          "merge_calls": 0,
+          "audit": 0,
+          "state": "awaiting_approval"
+        },
+        "expected": {
+          "merge_calls": 0,
+          "audit": 0,
+          "state": "awaiting_approval"
+        }
+      },
+      {
+        "criterion": "AC2_AC9_merge_invalid_400_no_side_effects",
+        "ok": true,
+        "got": {
+          "statuses": [
+            400,
+            400,
+            400,
+            400
+          ],
+          "merge_calls": 0,
+          "audit": 0,
+          "state": "awaiting_approval"
+        },
+        "expected": {
+          "statuses": [
+            400,
+            400,
+            400,
+            400
+          ],
+          "merge_calls": 0,
+          "audit": 0,
+          "state": "awaiting_approval"
+        }
+      },
+      {
+        "criterion": "AC7_merge_approve_success_and_audit",
+        "ok": true,
+        "got": {
+          "status": 200,
+          "body_status": "merged",
+          "record_state": "merged",
+          "approver": "approver",
+          "merged_sha": "ffffffffffffffffffffffffffffffffffffffff",
+          "run_state": "merged",
+          "human_rows": 1,
+          "human_channel": "web",
+          "human_identity_verified": false,
+          "reason_not_in_human": true,
+          "route_rows": 1,
+          "token_absent": true
+        },
+        "expected": {
+          "status": 200,
+          "body_status": "merged",
+          "record_state": "merged",
+          "approver": "approver",
+          "merged_sha": "ffffffffffffffffffffffffffffffffffffffff",
+          "run_state": "merged",
+          "human_rows": 1,
+          "human_channel": "web",
+          "human_identity_verified": false,
+          "reason_not_in_human": true,
+          "route_rows": 1,
+          "token_absent": true
+        }
+      },
+      {
+        "criterion": "AC7_merge_reject_no_merge_and_audit",
+        "ok": true,
+        "got": {
+          "status": 200,
+          "body_status": "rejected",
+          "merge_calls": 0,
+          "record_state": "rejected",
+          "human_rows": 1,
+          "human_decision": "reject",
+          "human_channel": "web"
+        },
+        "expected": {
+          "status": 200,
+          "body_status": "rejected",
+          "merge_calls": 0,
+          "record_state": "rejected",
+          "human_rows": 1,
+          "human_decision": "reject",
+          "human_channel": "web"
+        }
+      },
+      {
+        "criterion": "AC8_AC9_merge_outcome_not_mergeable",
+        "ok": true,
+        "got": {
+          "status": 409,
+          "error": "merge_failed",
+          "outcome_status": "not_mergeable",
+          "record_state": "failed",
+          "human_rows": 1
+        },
+        "expected": {
+          "status": 409,
+          "error": "merge_failed",
+          "outcome_status": "not_mergeable",
+          "record_state": "failed",
+          "human_rows": 1
+        }
+      },
+      {
+        "criterion": "AC8_AC9_merge_outcome_sha_mismatch",
+        "ok": true,
+        "got": {
+          "status": 409,
+          "error": "merge_failed",
+          "outcome_status": "sha_mismatch",
+          "record_state": "failed",
+          "human_rows": 1
+        },
+        "expected": {
+          "status": 409,
+          "error": "merge_failed",
+          "outcome_status": "sha_mismatch",
+          "record_state": "failed",
+          "human_rows": 1
+        }
+      },
+      {
+        "criterion": "AC8_AC9_merge_outcome_forbidden",
+        "ok": true,
+        "got": {
+          "status": 409,
+          "error": "merge_failed",
+          "outcome_status": "forbidden",
+          "record_state": "failed",
+          "human_rows": 1
+        },
+        "expected": {
+          "status": 409,
+          "error": "merge_failed",
+          "outcome_status": "forbidden",
+          "record_state": "failed",
+          "human_rows": 1
+        }
+      },
+      {
+        "criterion": "AC8_AC9_merge_outcome_refused",
+        "ok": true,
+        "got": {
+          "status": 409,
+          "error": "merge_failed",
+          "outcome_status": "refused",
+          "record_state": "failed",
+          "human_rows": 1
+        },
+        "expected": {
+          "status": 409,
+          "error": "merge_failed",
+          "outcome_status": "refused",
+          "record_state": "failed",
+          "human_rows": 1
+        }
+      },
+      {
+        "criterion": "AC8_merge_get_pr_error_502_github_error",
+        "ok": true,
+        "got": {
+          "status": 502,
+          "error": "github_error",
+          "record_state": "failed",
+          "merge_calls": 0,
+          "human_rows": 1
+        },
+        "expected": {
+          "status": 502,
+          "error": "github_error",
+          "record_state": "failed",
+          "merge_calls": 0,
+          "human_rows": 1
+        }
+      },
+      {
+        "criterion": "AC8_AC2_stale_state_409_no_audit",
+        "ok": true,
+        "got": {
+          "status": 409,
+          "error": "stale",
+          "state": "rejected",
+          "merge_calls": 0,
+          "audit": 0
+        },
+        "expected": {
+          "status": 409,
+          "error": "stale",
+          "state": "rejected",
+          "merge_calls": 0,
+          "audit": 0
+        }
+      },
+      {
+        "criterion": "AC2_AC8_stale_head_sha_409_no_audit",
+        "ok": true,
+        "got": {
+          "status": 409,
+          "error": "stale_head_sha",
+          "merge_calls": 0,
+          "audit": 0,
+          "state": "awaiting_approval"
+        },
+        "expected": {
+          "status": 409,
+          "error": "stale_head_sha",
+          "merge_calls": 0,
+          "audit": 0,
+          "state": "awaiting_approval"
+        }
+      },
+      {
+        "criterion": "AC8_prechecks_fail_closed",
+        "ok": true,
+        "got": {
+          "store": [
+            503,
+            "merge_store_unavailable"
+          ],
+          "github": [
+            503,
+            "github_not_configured"
+          ],
+          "state": "awaiting_approval",
+          "merge_calls": 0,
+          "audit": 0
+        },
+        "expected": {
+          "store": [
+            503,
+            "merge_store_unavailable"
+          ],
+          "github": [
+            503,
+            "github_not_configured"
+          ],
+          "state": "awaiting_approval",
+          "merge_calls": 0,
+          "audit": 0
+        }
+      },
+      {
+        "criterion": "AC5_merge_self_approval_precheck_409",
+        "ok": true,
+        "got": {
+          "status": 409,
+          "error": "self_approval",
+          "merge_calls": 0,
+          "state": "awaiting_approval",
+          "audit": 0
+        },
+        "expected": {
+          "status": 409,
+          "error": "self_approval",
+          "merge_calls": 0,
+          "state": "awaiting_approval",
+          "audit": 0
+        }
+      },
+      {
+        "criterion": "AC9_merge_audit_failure_502_state_changed",
+        "ok": true,
+        "got": {
+          "status": 502,
+          "error": "audit_failed",
+          "state_changed": true,
+          "record_state": "merged",
+          "merge_calls": 1
+        },
+        "expected": {
+          "status": 502,
+          "error": "audit_failed",
+          "state_changed": true,
+          "record_state": "merged",
+          "merge_calls": 1
+        }
+      },
+      {
+        "criterion": "AC10_page_dialogs_buttons_and_copy",
+        "ok": true,
+        "got": {
+          "status": 200,
+          "push_dialog": true,
+          "merge_dialog": true,
+          "push_buttons": true,
+          "merge_buttons": true,
+          "limit_copy": true,
+          "old_copy_absent": true,
+          "no_cdn": true
+        },
+        "expected": {
+          "status": 200,
+          "push_dialog": true,
+          "merge_dialog": true,
+          "push_buttons": true,
+          "merge_buttons": true,
+          "limit_copy": true,
+          "old_copy_absent": true,
+          "no_cdn": true
+        }
+      },
+      {
+        "criterion": "AC10_js_token_memory_only_and_no_new_timer",
+        "ok": true,
+        "got": {
+          "no_storage": true,
+          "clears_tokens": true,
+          "endpoints": true,
+          "setInterval_literals": 1
+        },
+        "expected": {
+          "no_storage": true,
+          "clears_tokens": true,
+          "endpoints": true,
+          "setInterval_literals": 1
+        }
+      },
+      {
+        "criterion": "AC11_post_whitelist_exactly_three",
+        "ok": true,
+        "got": {
+          "posts": [
+            "/dashboard/api/product/runs/{run_id}/abandon",
+            "/dashboard/api/product/runs/{run_id}/merge-decision",
+            "/dashboard/api/product/runs/{run_id}/push-decision"
+          ],
+          "gets_count": 7
+        },
+        "expected": {
+          "posts": [
+            "/dashboard/api/product/runs/{run_id}/abandon",
+            "/dashboard/api/product/runs/{run_id}/merge-decision",
+            "/dashboard/api/product/runs/{run_id}/push-decision"
+          ],
+          "gets_count": 7
+        }
+      }
+    ]
+  },
+  "limitations": [
+    "B1-a：Web 推送决定 payload 的 channel=web、identity_verified=false；但领域层 FeishuPushApprovalPort 返回的 ChangeApproval.channel 与交付生命周期审计仍硬编码为 feishu / identity_verified=true，本次未改交付领域文件。",
+    "B1-a：Web 通道使用部署级令牌 + HITL_WEB_APPROVER_LABEL + GITHUB_APPROVER_LOGINS 白名单，无法证明自然人身份（identity_verified=false），自审批仅按 GitHub login label 比对。",
+    "B3-a：合并决定的 reason 只进入路由级 log_request 审计（截断 200 字）；hash-chain 的 human_decision 行不含 reason（不改 task_audit 领域接口）。",
+    "B4：合并执行要求共享 PostgresMergeStore 与可用 GitHub token；缺失时始终 503 fail-closed（merge_store_unavailable / github_not_configured）。",
+    "B4：推送决定复用 CLI 侧车与共享 Redis；Web 返回 200 仅表示 decision 已写入，需 CLI 在有效期内轮询消费；无共享存储返回 503，过期侧车返回 410。",
+    "B5：/dashboard/api/product/* 的 POST 白名单精确为 abandon + push-decision + merge-decision 三个；其余路径保持 405。",
+    "live 部署可能当前无 pending（pending=0、侧车=0）；写路径真实验证只在临时目录 + 假存储/假 GitHub 的 fixture 段完成，不触碰生产 Redis / GitHub。"
+  ],
+  "verdict": "pass",
+  "secret_leak_check": {
+    "ok": true,
+    "expected": true
+  }
+}

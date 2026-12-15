@@ -1,0 +1,215 @@
+{
+  "script": "scripts/verify_approval_center.py",
+  "generated_at": "2026-12-10T11:36:15.296310+00:00",
+  "git": {
+    "head": "0a9f3c5b7f0289bfa8807700c4ccf3155d4564a7",
+    "status_short": ""
+  },
+  "environment": {
+    "python": "3.13.14",
+    "platform": "Windows-11-10.0.26200-SP0"
+  },
+  "live": {
+    "section": "live",
+    "run_dir": "D:/HermesData/moa-gateway/data/delivery-runs",
+    "log_dir": "D:/HermesData/moa-gateway/logs",
+    "window": "30d",
+    "source": {
+      "run_dir": "D:/HermesData/moa-gateway/data/delivery-runs",
+      "log_dir": "D:/HermesData/moa-gateway/logs",
+      "run_status": "ok",
+      "audit_status": "partial",
+      "run_records": 242,
+      "run_unreadable": 0,
+      "runs_without_audit": 30,
+      "audit_files": 41,
+      "audit_last_event_at": "2026-11-27T19:34:22.677223+00:00"
+    },
+    "pending": {
+      "push": 0,
+      "merge": 0,
+      "total": 0
+    },
+    "approval": {
+      "requests": 51,
+      "approved": 5,
+      "rejected": 4,
+      "expired": 22,
+      "abandoned": 0,
+      "unresolved": 20,
+      "pass_rate": 0.556,
+      "expiry_rate": 0.431,
+      "latency_seconds": {
+        "p50": 98.2,
+        "p90": 36273.6,
+        "samples": 9
+      }
+    },
+    "runs": {
+      "total_in_window": 184,
+      "by_state": {
+        "abandoned": 73,
+        "budget_exhausted": 23,
+        "failed": 9,
+        "merged": 5,
+        "needs_human": 44,
+        "rejected": 30
+      },
+      "failure_codes": [
+        {
+          "code": "abandoned",
+          "count": 73
+        },
+        {
+          "code": "infra_error",
+          "count": 31
+        },
+        {
+          "code": "approval_timed_out",
+          "count": 22
+        },
+        {
+          "code": "verify_failed",
+          "count": 21
+        },
+        {
+          "code": "approval_rejected",
+          "count": 8
+        },
+        {
+          "code": "no_changes",
+          "count": 1
+        }
+      ],
+      "success_rate": 0.045,
+      "in_flight": {
+        "live": 0,
+        "stale": 0,
+        "unknown": 0,
+        "total": 0
+      },
+      "retries": {
+        "total": 1,
+        "merged": 0
+      }
+    },
+    "merge_approval": {
+      "requests": 6,
+      "approved": 6,
+      "rejected": 0,
+      "voided": 0,
+      "unresolved": 0,
+      "latency_seconds": {
+        "p50": 87.6,
+        "p90": 12378.7,
+        "samples": 6
+      }
+    },
+    "data_as_of": "2026-11-28T16:36:29.357346+00:00",
+    "checks": [
+      {
+        "criterion": "AC2_live_identity",
+        "ok": true,
+        "got": 51,
+        "expected": 51
+      },
+      {
+        "criterion": "AC1_run_records_match",
+        "ok": true,
+        "got": 242,
+        "expected": ">=1"
+      }
+    ],
+    "note": "live 读数只读真实目录，不做任何写操作；过期清扫事件已从审批时延排除。"
+  },
+  "criterion_control": {
+    "section": "criterion-control",
+    "checks": [
+      {
+        "criterion": "http_summary_200",
+        "ok": true,
+        "got": 200,
+        "expected": 200
+      },
+      {
+        "criterion": "http_approvals_200",
+        "ok": true,
+        "got": 200,
+        "expected": 200
+      },
+      {
+        "criterion": "AC2_identity",
+        "ok": true,
+        "got": 4,
+        "expected": 4
+      },
+      {
+        "criterion": "AC2_pass_rate_denominator",
+        "ok": true,
+        "got": 0.5,
+        "expected": 0.5
+      },
+      {
+        "criterion": "AC3_samples_only_decisions",
+        "ok": true,
+        "got": 2,
+        "expected": 2
+      },
+      {
+        "criterion": "AC3_latency_excludes_sweep",
+        "ok": true,
+        "got": {
+          "p50": 50.0,
+          "p90": 100.0,
+          "samples": 2
+        },
+        "expected": {
+          "p50": 50.0,
+          "p90": 100.0
+        }
+      },
+      {
+        "criterion": "AC4_runs_in_window",
+        "ok": true,
+        "got": 8,
+        "expected": 8
+      },
+      {
+        "criterion": "AC4_success_rate_denominator",
+        "ok": true,
+        "got": 0.5,
+        "expected": 0.5
+      },
+      {
+        "criterion": "AC4_unknown_not_live",
+        "ok": true,
+        "got": {
+          "live": 1,
+          "stale": 1,
+          "unknown": 1,
+          "total": 3
+        },
+        "expected": "live=1 stale=1 unknown>=1"
+      },
+      {
+        "criterion": "AC4_retries",
+        "ok": true,
+        "got": 1,
+        "expected": 1
+      },
+      {
+        "criterion": "AC5_approvals_desc",
+        "ok": true,
+        "got": 7,
+        "expected": "descending"
+      },
+      {
+        "criterion": "AC5_operator_missing_recorded",
+        "ok": true,
+        "got": "未记录",
+        "expected": "未记录"
+      }
+    ]
+  },
+  "verdict": "pass"
+}
