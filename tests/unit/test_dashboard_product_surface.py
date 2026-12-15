@@ -647,3 +647,134 @@ def test_abandon_is_the_only_allowed_post(run_dir, log_dir, monkeypatch):
         assert client.post(
             "/dashboard/api/product/runs/other-run/abandon", json={"reason": "x"}
         ).status_code == 403
+
+
+# ── W-P2 审批执行面：队列扩展字段、页面按钮与 POST 白名单 ─────────────
+
+
+def test_approval_queue_includes_sidecar_and_merge_summary(run_dir, monkeypatch):
+    import time
+
+    from apps.code_review_pipeline.delivery.push_approval_registry import write_pending
+
+    _save(
+        run_dir,
+        _run("run-push", DeliveryRunState.READY_FOR_PUSH_APPROVAL, bundle=_bundle()),
+    )
+    write_pending(
+        run_dir,
+        hitl_id="hitl-side",
+        run_id="run-push",
+        repo="owner/name",
+        branch="moa/fix",
+        card_message_id="om_card_1",
+        target="oc_chat",
+        created_at=time.time() - 10,
+        expires_at=time.time() + 300,
+    )
+    _save(
+        run_dir,
+        _run(
+            "run-merge",
+            DeliveryRunState.AWAITING_MERGE_APPROVAL,
+            push=_push(),
+            merge=MergeRecord(
+                repo="owner/name",
+                pr_number=42,
+                head_sha="d" * 40,
+                state="awaiting_approval",
+                ci_state="failure",
+                ci_failing=({"name": "unit", "url": "https://example.test/1"},),
+                approver="alice",
+                bundle_hash="b" * 64,
+            ),
+        ),
+    )
+
+    with app_client(app) as client:
+        data = client.get("/dashboard/api/product/approvals").json()
+    by_id = {item["run_id"]: item for item in data["items"]}
+    push_item = by_id["run-push"]
+    assert push_item["push_hitl_id"] == "hitl-side"
+    assert push_item["has_push_sidecar"] is True
+    assert push_item["expires_at"]
+    assert push_item["merge"] is None
+
+    merge_item = by_id["run-merge"]
+    assert merge_item["has_push_sidecar"] is False
+    assert merge_item["push_hitl_id"] == ""
+    summary = merge_item["merge"]
+    assert summary["pr_number"] == 42
+    assert summary["head_sha"] == "d" * 40
+    assert summary["state"] == "awaiting_approval"
+    assert summary["ci_state"] == "failure"
+    assert summary["ci_failing"] == [{"name": "unit"}]
+    assert summary["bundle_hash"] == "b" * 64
+    assert summary["approver"] == "alice"
+    assert summary["merged_sha"] == ""
+    assert summary["failure_reason"] == ""
+
+
+def test_approval_page_renders_push_and_merge_action_buttons(run_dir, log_dir, monkeypatch):
+    import time
+
+    from apps.code_review_pipeline.delivery.push_approval_registry import write_pending
+
+    monkeypatch.setattr(settings, "gateway_allow_insecure", "")
+    _save(
+        run_dir,
+        _run("run-push-live", DeliveryRunState.READY_FOR_PUSH_APPROVAL, bundle=_bundle()),
+    )
+    (run_dir / "run-push-live.heartbeat").write_text(
+        datetime.now(UTC).isoformat() + "\n", encoding="utf-8"
+    )
+    write_pending(
+        run_dir,
+        hitl_id="hitl-page",
+        run_id="run-push-live",
+        repo="owner/name",
+        branch="moa/fix",
+        card_message_id="om_card_2",
+        target="oc_chat",
+        created_at=time.time() - 5,
+        expires_at=time.time() + 300,
+    )
+    _save(
+        run_dir,
+        _run(
+            "run-merge-await",
+            DeliveryRunState.AWAITING_MERGE_APPROVAL,
+            push=_push(),
+            merge=MergeRecord(
+                repo="owner/name",
+                pr_number=42,
+                head_sha="e" * 40,
+                state="awaiting_approval",
+                ci_state="success",
+            ),
+        ),
+    )
+    with app_client(app) as client:
+        page = client.get("/dashboard/product/approvals")
+    assert page.status_code == 200
+    text = page.text
+    assert 'id="push-dialog"' in text
+    assert 'id="merge-dialog"' in text
+    assert "data-push-approve=" in text and "data-push-reject=" in text
+    assert 'data-push-hitl="hitl-page"' in text
+    assert "data-merge-approve=" in text and "data-merge-reject=" in text
+    assert "e" * 40 in text
+
+
+def test_product_post_whitelist_is_exactly_three():
+    paths = app.openapi()["paths"]
+    posts = {
+        path
+        for path, methods in paths.items()
+        if path.startswith("/dashboard/api/product") and "post" in methods
+    }
+    assert posts == {
+        "/dashboard/api/product/runs/{run_id}/abandon",
+        "/dashboard/api/product/runs/{run_id}/push-decision",
+        "/dashboard/api/product/runs/{run_id}/merge-decision",
+    }

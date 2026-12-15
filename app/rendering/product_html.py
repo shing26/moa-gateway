@@ -592,7 +592,7 @@ def approval_center_page(
 <section class="panel">
   <div class="panel-head">
     <h2>待审批列表</h2>
-    <span class="muted">live 表示审批在终端/飞书进行，Web 不可代批；stale/unknown 可关闭并放弃</span>
+    <span class="muted">Web 支持三类写动作：关闭并放弃、推送决定（需活进程心跳+侧车+共享 Redis）、合并决定（需共享 MergeStore+GitHub token，远端写不可回滚）；身份为部署级令牌+GitHub login 白名单，交付生命周期审计的 channel 仍为 feishu（领域层已知限制）</span>
   </div>
   {pending_body}
   {_source_note(queue.get("source_note", ""))}
@@ -644,7 +644,7 @@ def approval_center_page(
       <li>旧审计事件可能没有操作者（approver/operator 缺失），如实显示「未记录」，不从 run_id/session_id 推断。</li>
       <li>审计可能缺文件；合并审批来自 run 快照的 merge.transitions 同步副本，可能滞后于 Postgres。</li>
       <li>默认 7d 窗口在数据陈旧的部署里可能为 0，这是真实事实而非故障。</li>
-      <li>Web 只提供「关闭并放弃（abandon）」这一种写动作；批准/拒绝/合并仍在终端/飞书/GitHub 评论完成。</li>
+      <li>Web 写动作有三类：关闭并放弃、推送决定（决定写入后由 CLI 异步消费）、合并决定（直接触发 GitHub 合并，不可回滚）；Web 身份是部署级令牌 + label，自审批按 GitHub login 白名单比对；交付生命周期审计 channel 因领域层硬编码仍为 feishu。</li>
       {notes}
     </ul>
   </div>
@@ -655,8 +655,8 @@ def approval_center_page(
 <section class="panel">
   <div class="panel-head"><h2>证据与复核</h2></div>
   <dl class="config-list">
-    <div><dt>证据卡</dt><dd><pre class="code-block">{esc('uv run python scripts/verify_approval_center.py --run-dir <dir> --log-dir <dir> --window 30d --out docs/acceptance/approval-center-<ts>')}</pre></dd></div>
-    <div><dt>运行手册</dt><dd>契约 plans/w-p1-approval-center.md；live 边界 docs/acceptance/w-p1-approval-center-live.md</dd></div>
+    <div><dt>证据卡</dt><dd><pre class="code-block">{esc('uv run python scripts/verify_approval_execution.py --run-dir <dir> --log-dir <dir> --out docs/acceptance/approval-execution-<ts>')}</pre></dd></div>
+    <div><dt>运行手册</dt><dd>契约 plans/w-p2-approval-execution.md；live 边界 docs/acceptance/w-p2-approval-execution-live.md</dd></div>
   </dl>
 </section>
 <dialog id="abandon-dialog" class="abandon-dialog" aria-labelledby="abandon-title">
@@ -673,6 +673,58 @@ def approval_center_page(
       <button type="submit" class="btn btn-danger" id="abandon-confirm">确认放弃</button>
     </div>
     <p class="form-hint" id="abandon-status" role="status"></p>
+  </form>
+</dialog>
+<dialog id="push-dialog" class="approval-dialog" aria-labelledby="push-title">
+  <form id="push-form">
+    <h3 id="push-title">推送决定 <span class="mono mono-wrap" id="push-run-id"></span></h3>
+    <dl class="config-list">
+      <div><dt>动作</dt><dd id="push-choice" class="mono"></dd></div>
+      <div><dt>Repo</dt><dd id="push-repo" class="mono mono-wrap"></dd></div>
+      <div><dt>审批类型</dt><dd id="push-type" class="mono"></dd></div>
+      <div><dt>HITL ID</dt><dd id="push-hitl-id" class="mono mono-wrap"></dd></div>
+      <div><dt>Bundle</dt><dd id="push-bundle" class="mono mono-wrap"></dd></div>
+      <div><dt>有效期</dt><dd id="push-expires" class="mono mono-wrap"></dd></div>
+    </dl>
+    <p class="form-hint">批准仅写入决定，CLI 将在下一轮轮询消费；拒绝后运行落 REJECTED。</p>
+    <label class="form-stack-label">决定原因（必填，1–500 字）
+      <textarea id="push-reason" maxlength="500" rows="3" required></textarea>
+    </label>
+    <label class="form-stack-label">审批令牌
+      <input id="push-token" type="password" autocomplete="off" required>
+    </label>
+    <div class="form-row">
+      <button type="button" class="btn btn-ghost" id="push-cancel">取消</button>
+      <button type="submit" class="btn btn-danger" id="push-confirm">确认提交</button>
+    </div>
+    <p class="form-hint" id="push-status" role="status"></p>
+  </form>
+</dialog>
+<dialog id="merge-dialog" class="approval-dialog" aria-labelledby="merge-title">
+  <form id="merge-form">
+    <h3 id="merge-title">合并决定 <span class="mono mono-wrap" id="merge-run-id"></span></h3>
+    <dl class="config-list">
+      <div><dt>动作</dt><dd id="merge-choice" class="mono"></dd></div>
+      <div><dt>Repo</dt><dd id="merge-repo" class="mono mono-wrap"></dd></div>
+      <div><dt>PR</dt><dd id="merge-pr" class="mono mono-wrap"></dd></div>
+      <div><dt>head_sha</dt><dd id="merge-head-sha" class="mono mono-wrap"></dd></div>
+      <div><dt>Bundle</dt><dd id="merge-bundle" class="mono mono-wrap"></dd></div>
+      <div><dt>CI</dt><dd id="merge-ci" class="mono mono-wrap"></dd></div>
+      <div><dt>状态</dt><dd id="merge-state" class="mono"></dd></div>
+    </dl>
+    <p class="form-hint danger-hint">批准将立即调用 GitHub 合并该 PR，远端写不可回滚，且仅对上述 head_sha 生效。</p>
+    <label class="form-stack-label">决定原因（必填，1–500 字）
+      <textarea id="merge-reason" maxlength="500" rows="3" required></textarea>
+    </label>
+    <label class="form-check"><input type="checkbox" id="merge-confirm-check"> 我确认对 <span id="merge-confirm-sha" class="mono mono-wrap"></span> 执行上述动作</label>
+    <label class="form-stack-label">审批令牌
+      <input id="merge-token" type="password" autocomplete="off" required>
+    </label>
+    <div class="form-row">
+      <button type="button" class="btn btn-ghost" id="merge-cancel">取消</button>
+      <button type="submit" class="btn btn-danger" id="merge-confirm" disabled>确认提交</button>
+    </div>
+    <p class="form-hint" id="merge-status" role="status"></p>
   </form>
 </dialog>
 """
@@ -699,20 +751,100 @@ def _pending_row(item: dict[str, Any]) -> str:
     liveness = item.get("liveness") or "unknown"
     liveness_label = {"live": "live", "stale": "stale", "unknown": "unknown"}.get(liveness, liveness)
     liveness_tone = {"live": "good", "stale": "warn", "unknown": "neutral"}[liveness_label]
-    if liveness == "live":
-        action = '<span class="muted">审批在终端/飞书进行，Web 不可代批</span>'
-    elif item.get("abandonable"):
-        action = (
+    approval_type = item.get("approval_type") or ""
+    actions: list[str] = []
+    if approval_type == "push":
+        expiry_status = str((item.get("gate", {}).get("expiry") or {}).get("status") or "")
+        can_push = (
+            liveness == "live"
+            and bool(item.get("has_push_sidecar"))
+            and bool(item.get("push_hitl_id"))
+            and expiry_status != "expired"
+        )
+        if can_push:
+            hitl_id = str(item.get("push_hitl_id") or "")
+            run_id = esc(item["run_id"])
+            bundle = esc(item.get("bundle_hash") or "")
+            expires = esc(str(item.get("expires_at") or ""))
+            actions.append(
+                f'<button class="btn btn-success btn-sm" type="button" data-push-approve="{run_id}"'
+                f' data-push-hitl="{esc(hitl_id)}" data-push-kind="approve"'
+                f' data-push-repo="{esc(item.get("repo") or "")}"'
+                f' data-push-type="{esc(item.get("approval_type_label") or "")}"'
+                f' data-push-bundle="{bundle}" data-push-expires="{expires}">批准推送</button>'
+            )
+            actions.append(
+                f'<button class="btn btn-danger btn-sm" type="button" data-push-reject="{run_id}"'
+                f' data-push-hitl="{esc(hitl_id)}" data-push-kind="reject"'
+                f' data-push-repo="{esc(item.get("repo") or "")}"'
+                f' data-push-type="{esc(item.get("approval_type_label") or "")}"'
+                f' data-push-bundle="{bundle}" data-push-expires="{expires}">拒绝</button>'
+            )
+        else:
+            if liveness == "live" and not item.get("has_push_sidecar"):
+                actions.append('<span class="muted">无活进程侧车，Web 不能代批推送</span>')
+            if item.get("abandonable"):
+                actions.append(
+                    f'<button class="btn btn-danger btn-sm" type="button" '
+                    f'data-abandon-run="{esc(item["run_id"])}">关闭并放弃</button>'
+                )
+    elif approval_type == "merge":
+        merge = item.get("merge") or {}
+        if str(merge.get("state") or "") == "awaiting_approval":
+            run_id = esc(item["run_id"])
+            pr_url = esc(item.get("pr_url") or "")
+            bundle = esc(item.get("bundle_hash") or "")
+            ci_state = esc(merge.get("ci_state") or "") or "未记录"
+            failing = ", ".join(
+                str(check.get("name") or "") for check in (merge.get("ci_failing") or [])
+                if isinstance(check, dict) and check.get("name")
+            )
+            ci_text = ci_state + (f"（失败：{failing}）" if failing else "")
+            head_sha = esc(str(merge.get("head_sha") or ""))
+            actions.append(
+                f'<button class="btn btn-success btn-sm" type="button" data-merge-approve="{run_id}"'
+                f' data-merge-kind="approve" data-merge-repo="{esc(item.get("repo") or "")}"'
+                f' data-merge-pr="{pr_url}" data-merge-sha="{head_sha}"'
+                f' data-merge-bundle="{bundle}" data-merge-ci="{ci_text}"'
+                f' data-merge-state="awaiting_approval">批准合并</button>'
+            )
+            actions.append(
+                f'<button class="btn btn-danger btn-sm" type="button" data-merge-reject="{run_id}"'
+                f' data-merge-kind="reject" data-merge-repo="{esc(item.get("repo") or "")}"'
+                f' data-merge-pr="{pr_url}" data-merge-sha="{head_sha}"'
+                f' data-merge-bundle="{bundle}" data-merge-ci="{ci_text}"'
+                f' data-merge-state="awaiting_approval">拒绝</button>'
+            )
+        else:
+            merge_state = str(merge.get("state") or "")
+            label = {
+                "merged": "已合并",
+                "rejected": "已拒绝",
+                "failed": "合并失败",
+                "superseded": "已被取代",
+            }.get(merge_state, "合并记录未同步")
+            actions.append(f'<span class="muted">{esc(label)}</span>')
+    if not actions and item.get("abandonable"):
+        actions.append(
             f'<button class="btn btn-danger btn-sm" type="button" data-abandon-run="{esc(item["run_id"])}">'
             "关闭并放弃</button>"
         )
-    else:
-        action = '<span class="muted">该状态不可放弃</span>'
+    action = " ".join(actions) if actions else '<span class="muted">该状态不可放弃</span>'
+    merge_note = ""
+    if approval_type == "merge":
+        merge = item.get("merge") or {}
+        merge_state = str(merge.get("state") or "未记录")
+        ci_state = str(merge.get("ci_state") or "未记录")
+        head_sha = str(merge.get("head_sha") or "未记录")
+        merge_note = (
+            f'<div class="muted mono mono-wrap">merge {esc(merge_state)} · CI {esc(ci_state)}'
+            f' · {esc(head_sha)}</div>'
+        )
     return (
         "<tr>"
         f'<td data-label="Run ID" class="mono mono-wrap">{_run_detail_link(item["run_id"])}</td>'
         f'<td data-label="Repo" class="mono">{esc(item["repo"])}</td>'
-        f'<td data-label="状态">{_pill(item["state_label"], "info")}</td>'
+        f'<td data-label="状态">{_pill(item["state_label"], "info")}{merge_note}</td>'
         f'<td data-label="Bundle hash" class="mono mono-wrap">{esc(item["bundle_hash"])}</td>'
         f'<td data-label="审批类型">{_pill(item["approval_type_label"], "accent")}</td>'
         f'<td data-label="过期">{_gate_cell(item["gate"]["expiry"])}</td>'
