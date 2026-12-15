@@ -10,7 +10,7 @@ Agent 在隔离工作区里改代码、跑验证、产出可审批的 PR；推�
 
 <sub>GitHub 仓库沿用历史名 <code>moa-gateway</code> · 正文停用「网关 / MoA」两个词（理由见下）</sub>
 
-[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/) [![FastAPI](https://img.shields.io/badge/FastAPI-0.111+-009688.svg)](https://fastapi.tiangolo.com/) [![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-orange.svg)](https://github.com/langchain-ai/langgraph) [![Redis](https://img.shields.io/badge/Redis-DC382D?logo=redis&logoColor=white)](https://redis.io/) [![pgvector](https://img.shields.io/badge/pgvector-4169E1?logo=postgresql&logoColor=white)](https://github.com/pgvector/pgvector) [![Elasticsearch](https://img.shields.io/badge/Elasticsearch-005571?logo=elasticsearch&logoColor=white)](https://www.elastic.co/elasticsearch)
+[![Python 3.13+](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/) [![FastAPI](https://img.shields.io/badge/FastAPI-0.111+-009688.svg)](https://fastapi.tiangolo.com/) [![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-orange.svg)](https://github.com/langchain-ai/langgraph) [![Redis](https://img.shields.io/badge/Redis-DC382D?logo=redis&logoColor=white)](https://redis.io/) [![pgvector](https://img.shields.io/badge/pgvector-4169E1?logo=postgresql&logoColor=white)](https://github.com/pgvector/pgvector) [![Elasticsearch](https://img.shields.io/badge/Elasticsearch-005571?logo=elasticsearch&logoColor=white)](https://www.elastic.co/elasticsearch)
 
 [![CI](https://github.com/shing26/moa-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/shing26/moa-gateway/actions/workflows/ci.yml) [![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff) [![Security: Bandit](https://img.shields.io/badge/security-bandit-yellow.svg)](https://github.com/PyCQA/bandit)
 
@@ -32,7 +32,7 @@ Agent 在隔离工作区里改代码、跑验证、产出可审批的 PR；推�
 ## 🚀 60 秒上手
 
 ```bash
-# 1. 安装依赖（Python 3.12 + uv，首次约 1–3 分钟）
+# 1. 安装依赖（Python 3.13 + uv，首次约 1–3 分钟）
 uv sync --all-extras --dev
 
 # 2. 环境自检：Python / .env / 端口 / Redis / Ollama / pgvector
@@ -450,7 +450,7 @@ python scripts/redteam/run_redteam.py         # 200 条对抗用例，零网络�
 python scripts/compare_rerank.py              # 精排 off/on 前后对比（gold set 23 条）
 ```
 
-GitHub Actions CI（Python 3.12）主链依次执行：pytest → ruff → 防源码补丁脚本 → bandit → eval offline → 红队基线 → 导入自检，零网络；另有独立的 integration job（真 PG / Redis，非零网络）与 `uv lock --check`、实验迁移契约门禁（ci.yml:37-49, 65-110）。Docker 镜像（`python:3.12-slim` + uv）在打版本 tag 时构建并推送；没有 tag 时，可以在 Actions 页面手动触发 CI workflow 并勾选 run_docker，只构建不推送，以证明 Dockerfile 和依赖锁依然可构建。
+GitHub Actions CI（Python 3.13）主链依次执行：pytest → ruff → 防源码补丁脚本 → bandit → eval offline → 红队基线 → 导入自检，零网络；另有独立的 integration job（真 PG / Redis，非零网络）与 `uv lock --check`、实验迁移契约门禁（ci.yml:37-49, 65-110）。Docker 镜像（`python:3.13-slim` + uv）在打版本 tag 时构建并推送；没有 tag 时，可以在 Actions 页面手动触发 CI workflow 并勾选 run_docker，只构建不推送，以证明 Dockerfile 和依赖锁依然可构建。
 
 ---
 
@@ -470,7 +470,7 @@ GitHub Actions CI（Python 3.12）主链依次执行：pytest → ruff → 防�
 ---
 
 <div align="center">
-<sub><b>Python 3.12 · FastAPI · LangGraph · Redis · pgvector · Elasticsearch · uv</b></sub>
+<sub><b>Python 3.13 · FastAPI · LangGraph · Redis · pgvector · Elasticsearch · uv</b></sub>
 <br>
 <sub>本 README 的每个定量声明都可用上文命令在本地复现（bench 曲线那条真花钱） · 架构决策归档于 docs/adr/（44 份）</sub>
 </div>
