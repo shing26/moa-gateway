@@ -370,7 +370,7 @@ moa-gateway/
 
 ## 📑 核心架构决策记录 (ADR)
 
-项目所有核心演化遵循「决策先行、代码在后」原则，完整归档于 `docs/adr/`（adr-002 ~ adr-045）：
+项目所有核心演化遵循「决策先行、代码在后」原则，完整归档于 `docs/adr/`（adr-002 ~ adr-046）：
 
 | ADR 编号 | 核心决策主题 | 关键设计与约束 |
 | :---: | :--- | :--- |
@@ -390,7 +390,8 @@ moa-gateway/
 | **ADR-031** | 受治理仓库交付 Agent | `DeliveryRequest -> DeliveryRun`；默认单 Implementer，Verifier 仅作预注册实验 |
 | **ADR-032** | CI 失败只读诊断 | 只收集、脱敏并归类失败证据；不修复、不重跑、不写回 GitHub |
 | **ADR-044** | 受保护证据路径的运行时硬阻断 | 交付管线出口拦截对验收记录、评测用例与基线证据的改写，把「事后会判」升级为「出口会拦」 |
-| **ADR-045** | 审批与交付运营中心 | 只读聚合 `app/services/approval_metrics.py` + 唯一写动作 abandon（仅无活进程持有的运行，本地终态、不碰远端）；冻结契约 `plans/w-p1-approval-center.md`，两轮 live 验收 pass |
+| **ADR-045** | 审批与交付运营中心 | 只读聚合 `app/services/approval_metrics.py` + 三个白名单写端点 `POST …/abandon`（仅无活进程持有的运行，本地终态、不碰远端）、`POST …/push-decision`、`POST …/merge-decision`（Web 推送/合并决定通道见 ADR-046）；冻结契约 `plans/w-p1-approval-center.md`，两轮 live 验收 pass |
+| **ADR-046** | 审批执行面（Web 推送决定与合并决定通道） | 仅新增两个 POST：`/dashboard/api/product/runs/{run_id}/push-decision` 与 `/merge-decision`，连同 `abandon` 构成精确三个 POST 白名单（其余 405）；推送复用飞书侧车 + 共享 Redis + `pop_hitl` 原子认领，合并直接驱动 `MergeExecutor.execute`，fail-closed 依赖共享 PostgresMergeStore 与 GitHub token，要求 `reason` 与精确 `head_sha`；复用 `GITHUB_APPROVER_LOGINS` / `HITL_WEB_APPROVER_LABEL`，自审批/未验证作者 409；冻结契约 `plans/w-p2-approval-execution.md`（v1.0） |
 
 ---
 
