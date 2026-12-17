@@ -85,6 +85,7 @@ class RunListResponse(BaseModel):
 class TimelineEntry(BaseModel):
     at: str = ""
     at_source: str = ""
+    category: str = ""
     label: str
     detail: str = ""
 
@@ -111,6 +112,8 @@ class RunDetailResponse(BaseModel):
     usage: dict[str, Any] = {}
     attempts: list[dict[str, Any]] = []
     verifier_verdicts: list[dict[str, Any]] = []
+    tool_calls: list[dict[str, Any]] = []
+    tool_calls_note: str = ""
     timeline: list[TimelineEntry] = []
     sources: dict[str, str] = {}
     source_note: str = ""

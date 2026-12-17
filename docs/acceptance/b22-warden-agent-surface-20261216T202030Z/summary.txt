@@ -1,0 +1,4 @@
+verdict: pass
+checks: 21/21 passed
+git.head: af8ab978ddc55297b333593a397b569e6cc4eddc
+secret_leak_check: ok

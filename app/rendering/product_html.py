@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from urllib.parse import quote
 
+from app.redact import redact, redact_value
 from app.rendering.dashboard_html import esc
 
 _TONE_BY_GATE = {
@@ -277,6 +279,7 @@ def _timeline_block(timeline: list[dict[str, Any]]) -> str:
         return _empty("时间线未记录")
     rows = "\n".join(
         "<tr>"
+        f'<td data-label="类别">{esc(entry.get("category") or "未记录")}</td>'
         f'<td data-label="时间" class="mono mono-wrap">{esc(entry.get("at") or "未记录")}'
         f'<br>{_source(str(entry.get("at_source") or ""))}</td>'
         f'<td data-label="事件">{esc(entry.get("label") or "")}</td>'
@@ -287,7 +290,36 @@ def _timeline_block(timeline: list[dict[str, Any]]) -> str:
     return f"""
   <div class="table-wrap table-wrap-responsive">
     <table class="data-table responsive-stack">
-      <thead><tr><th>时间</th><th>事件</th><th>详情</th></tr></thead>
+      <thead><tr><th>类别</th><th>时间</th><th>事件</th><th>详情</th></tr></thead>
+      <tbody>{rows}</tbody>
+    </table>
+  </div>"""
+
+
+def _tool_calls_block(tool_calls: list[dict[str, Any]], note: str = "") -> str:
+    """渲染 attempts[].steps 的工具调用清单；参数与观察先 redact 再 esc。"""
+    if not tool_calls:
+        return _empty(note or "未记录（Run Record 无逐条工具调用）")
+    rows = "\n".join(
+        "<tr>"
+        f'<td data-label="尝试" class="mono">{esc(item.get("attempt_index", "未记录"))}</td>'
+        f'<td data-label="序号" class="mono">{esc(item.get("index", "未记录"))}</td>'
+        f'<td data-label="动作">{esc(item.get("action") or "—")}</td>'
+        f'<td data-label="工具" class="mono">{esc(item.get("tool") or "—")}</td>'
+        f'<td data-label="参数" class="mono mono-wrap">{esc(redact(json.dumps(redact_value(item.get("arguments") or {}), ensure_ascii=False, sort_keys=True)))}</td>'
+        f'<td data-label="观察" class="mono mono-wrap">{esc(redact(str(item.get("observation") or "—")))}</td>'
+        f'<td data-label="结果">{esc(item.get("outcome") or "—")}</td>'
+        f'<td data-label="耗时 (ms)" class="mono">{esc(item.get("elapsed_ms") if item.get("elapsed_ms") is not None else "未记录")}</td>'
+        f'<td data-label="时间" class="mono mono-wrap">{esc(item.get("at") or "未记录")}'
+        f'<br>{_source(str(item.get("at_source") or ""))}</td>'
+        "</tr>"
+        for item in tool_calls
+    )
+    return f"""
+  <div class="table-wrap table-wrap-responsive">
+    <table class="data-table responsive-stack">
+      <thead><tr><th>尝试</th><th>序号</th><th>动作</th><th>工具</th><th>参数</th>
+      <th>观察</th><th>结果</th><th>耗时 (ms)</th><th>时间</th></tr></thead>
       <tbody>{rows}</tbody>
     </table>
   </div>"""
@@ -331,6 +363,10 @@ def run_detail_page(detail: dict[str, Any]) -> str:
     <div><dt>更新时间</dt><dd class="mono">{esc(detail.get("updated_at") or "未记录")}</dd></div>
     <div><dt>Trace ID</dt><dd class="mono mono-wrap">{esc(detail.get("trace_id") or "未记录")}</dd></div>
   </dl>
+</section>
+<section class="panel">
+  <div class="panel-head"><h2>工具调用清单</h2></div>
+  {_tool_calls_block(detail.get("tool_calls") or [], str(detail.get("tool_calls_note") or ""))}
 </section>
 <section class="panel">
   <div class="panel-head"><h2>验证命令与结果</h2></div>
