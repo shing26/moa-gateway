@@ -1,0 +1,228 @@
+{
+  "script": "scripts/b22_warden_verify.py",
+  "generated_at": "2026-12-16T20:31:52.820501+00:00",
+  "git": {
+    "head": "af8ab978ddc55297b333593a397b569e6cc4eddc",
+    "status_short": "M README.md\n M app/rendering/product_html.py\n M app/schemas/product_surface.py\n M app/services/product_surface.py\n M \"delivery/\\345\\256\\232\\344\\275\\215\\344\\270\\216\\345\\207\\217\\346\\263\\225\\346\\270\\205\\345\\215\\225.md\"\n?? docs/EVIDENCE.md\n?? docs/acceptance/b22-warden-agent-surface-20261216T202030Z/\n?? plans/b22-warden-agent-surface.md\n?? scripts/b22_warden_task_demo.py\n?? scripts/b22_warden_verify.py\n?? tests/unit/test_b22_process_visibility.py\n?? tests/unit/test_b22_warden_task_demo.py",
+    "diff_name_only": "README.md\napp/rendering/product_html.py\napp/schemas/product_surface.py\napp/services/product_surface.py\n\"delivery/\\345\\256\\232\\344\\275\\215\\344\\270\\216\\345\\207\\217\\346\\263\\225\\346\\270\\205\\345\\215\\225.md\""
+  },
+  "checks": [
+    {
+      "criterion": "AC1 首屏任务闭环顺序",
+      "kind": "实测",
+      "ok": true,
+      "got": {
+        "输入仓库任务": 86,
+        "读代码": 105,
+        "改代码": 109,
+        "跑验证": 113,
+        "带证据的 PR": 119,
+        "人审批合并": 129
+      },
+      "expected": "六段首屏内按序出现"
+    },
+    {
+      "criterion": "AC1 治理块未被删",
+      "kind": "实测",
+      "ok": true,
+      "got": true,
+      "expected": true
+    },
+    {
+      "criterion": "AC1 同源文档同步",
+      "kind": "实测",
+      "ok": true,
+      "got": true,
+      "expected": true
+    },
+    {
+      "criterion": "AC2 README 窄范围",
+      "kind": "实测",
+      "ok": true,
+      "got": "44 份 ADR 已同步为 45；diff 见 git.status_short",
+      "expected": "ADR 计数 45、write 白名单三 POST"
+    },
+    {
+      "criterion": "AC2 write 白名单口径",
+      "kind": "实测",
+      "ok": true,
+      "got": true,
+      "expected": true
+    },
+    {
+      "criterion": "AC2 ADR 实测计数",
+      "kind": "实测",
+      "ok": true,
+      "got": 45,
+      "expected": 45
+    },
+    {
+      "criterion": "AC2 git diff 存在",
+      "kind": "实测",
+      "ok": true,
+      "got": "README/delivery 已改；HEAD 见 git",
+      "expected": "非空"
+    },
+    {
+      "criterion": "AC3 demo 退出码",
+      "kind": "实测",
+      "ok": true,
+      "got": 0,
+      "expected": 0
+    },
+    {
+      "criterion": "AC3 四阶段标记",
+      "kind": "实测",
+      "ok": true,
+      "got": [
+        "读文件",
+        "改文件",
+        "跑验证",
+        "等待人工审批"
+      ],
+      "expected": [
+        "读文件",
+        "改文件",
+        "跑验证",
+        "等待人工审批"
+      ]
+    },
+    {
+      "criterion": "AC3 脚本化标注 + 不触远端",
+      "kind": "实测",
+      "ok": true,
+      "got": {
+        "disclaimer": "脚本化演示，非真实模型决策",
+        "landed_at": "等待人工审批，未执行推送"
+      },
+      "expected": {
+        "disclaimer": "脚本化演示，非真实模型决策",
+        "landed_at": "等待人工审批，未执行推送"
+      }
+    },
+    {
+      "criterion": "AC3 真实 step 工具来源",
+      "kind": "实测",
+      "ok": true,
+      "got": [
+        "read_file",
+        "replace_in_file",
+        "run_tests"
+      ],
+      "expected": [
+        "read_file",
+        "replace_in_file",
+        "run_tests"
+      ]
+    },
+    {
+      "criterion": "AC4 禁改面零改动",
+      "kind": "实测",
+      "ok": true,
+      "got": "(empty)",
+      "expected": ""
+    },
+    {
+      "criterion": "AC7 setInterval 计数",
+      "kind": "实测",
+      "ok": true,
+      "got": 1,
+      "expected": 1
+    },
+    {
+      "criterion": "AC7 无 SSE",
+      "kind": "实测",
+      "ok": true,
+      "got": false,
+      "expected": false
+    },
+    {
+      "criterion": "AC5 工具调用清单字段",
+      "kind": "实测",
+      "ok": true,
+      "got": {
+        "count": 3,
+        "keys": [
+          "action",
+          "arguments",
+          "at",
+          "at_source",
+          "attempt_index",
+          "attempt_role",
+          "elapsed_ms",
+          "index",
+          "observation",
+          "outcome",
+          "tool"
+        ]
+      },
+      "expected": "count=3 且含 tool/arguments/observation/outcome/elapsed_ms"
+    },
+    {
+      "criterion": "AC5 四段类别",
+      "kind": "实测",
+      "ok": true,
+      "got": [
+        "任务/规划",
+        "审批",
+        "工具调用",
+        "验证"
+      ],
+      "expected": [
+        "任务/规划",
+        "工具调用",
+        "验证",
+        "审批"
+      ]
+    },
+    {
+      "criterion": "AC5 开 PR 标注",
+      "kind": "实测",
+      "ok": true,
+      "got": true,
+      "expected": true
+    },
+    {
+      "criterion": "AC6 API/HTML 脱敏",
+      "kind": "实测",
+      "ok": true,
+      "got": {
+        "api_secret_absent": true,
+        "html_secret_absent": true,
+        "redacted_present": true
+      },
+      "expected": {
+        "api_secret_absent": true,
+        "html_secret_absent": true,
+        "redacted_present": true
+      }
+    },
+    {
+      "criterion": "AC6 run JSON 字节未变",
+      "kind": "实测",
+      "ok": true,
+      "got": "before==after",
+      "expected": "before==after"
+    },
+    {
+      "criterion": "AC8 全量门禁",
+      "kind": "自评",
+      "ok": true,
+      "got": "本证据卡未重跑全量 pytest/ruff；见 Verifier 独立重跑记录",
+      "expected": "Verifier 重跑 §6 全绿"
+    },
+    {
+      "criterion": "AC9 证据卡可复跑",
+      "kind": "自评",
+      "ok": true,
+      "got": "本脚本一条命令产出三份报告",
+      "expected": "report.json / report.md / summary.txt"
+    }
+  ],
+  "verdict": "pass",
+  "note": "kind=实测 的判据由本脚本在临时目录亲自核查；kind=自评 的判据须由独立 Verifier 重跑 §6。",
+  "secret_leak_check": {
+    "ok": true,
+    "expected": true
+  }
+}

@@ -25,6 +25,7 @@ from typing import Any
 from app.audit.wal import verify_audit_dir
 from app.config import settings
 from app.middleware.auth import insecure_mode_enabled
+from app.redact import redact, redact_value
 from app.services import approval_metrics
 from app.services.audit_stats import load_audit_entries
 from apps.code_review_pipeline.delivery.heartbeat import read_age_s
@@ -32,6 +33,26 @@ from apps.code_review_pipeline.delivery.push_approval_registry import list_pendi
 
 MISSING = "未记录"
 UNCOLLECTED = "未采集"
+
+#: 过程时间线四段类别（任务/规划 → 工具调用 → 验证 → 审批）。
+CATEGORY_PLAN = "任务/规划"
+CATEGORY_TOOL = "工具调用"
+CATEGORY_VERIFY = "验证"
+CATEGORY_APPROVAL = "审批"
+
+#: Run Record 没有逐 step 的绝对时间；缺时间时沿用同一条诚实标注。
+TOOL_CALL_TIME_SOURCE = "时间未记录（Run Record 无逐条工具调用时间）"
+
+_LIFECYCLE_ACTION_LABELS: dict[str, str] = {
+    "created": "运行已创建",
+    "awaiting_push_approval": "推送审批门 · 等待人工审批",
+    "approved": "推送审批门 · 已批准",
+    "approval_rejected": "推送审批门 · 已拒绝",
+    "stale_push_approval_expired": "推送审批门 · 已过期",
+    "abandoned": "运行 · 已放弃",
+    "done": "流程完成",
+    "failure": "运行失败",
+}
 
 PENDING_STATES: dict[str, str] = {
     "ready_for_push_approval": "push",
@@ -426,22 +447,221 @@ def _title(payload: dict[str, Any]) -> str:
     return ""
 
 
+def _goal(payload: dict[str, Any]) -> str:
+    request = payload.get("request")
+    if isinstance(request, dict):
+        return str(request.get("goal") or "")
+    return ""
+
+
+def _tool_calls(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """把 ``attempts[].steps`` 映射成工具调用清单；展示前先经 ``app.redact``。"""
+    calls: list[dict[str, Any]] = []
+    attempts = payload.get("attempts")
+    if not isinstance(attempts, (list, tuple)):
+        return calls
+    for attempt_no, attempt in enumerate(attempts, start=1):
+        if not isinstance(attempt, dict):
+            continue
+        steps = attempt.get("steps")
+        if not isinstance(steps, (list, tuple)):
+            continue
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            raw_arguments = step.get("arguments")
+            arguments = (
+                redact_value(raw_arguments)
+                if isinstance(raw_arguments, dict)
+                else {}
+            )
+            raw_observation = step.get("observation")
+            observation = redact(
+                raw_observation
+                if isinstance(raw_observation, str)
+                else ("" if raw_observation is None else str(raw_observation))
+            )
+            calls.append(
+                {
+                    "attempt_index": attempt_no,
+                    "attempt_role": str(attempt.get("role") or ""),
+                    "index": step.get("index"),
+                    "action": str(step.get("action") or ""),
+                    "tool": str(step.get("tool") or ""),
+                    "arguments": arguments,
+                    "observation": observation,
+                    "outcome": str(step.get("outcome") or ""),
+                    "elapsed_ms": step.get("elapsed_ms"),
+                    "at": "",
+                    "at_source": TOOL_CALL_TIME_SOURCE,
+                }
+            )
+    return calls
+
+
+def _lifecycle_events(run_id: str) -> list[dict[str, Any]]:
+    """只读读取该 run 的 ``delivery_lifecycle`` 审计事件（经 W-P1 只读函数）。"""
+    if not run_id:
+        return []
+    read = approval_metrics.read_audit_dir(settings.log_dir)
+    events: list[dict[str, Any]] = []
+    for entry in read.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("agent_name") != "delivery_lifecycle":
+            continue
+        if str(entry.get("run_id") or "") != run_id:
+            continue
+        events.append(entry)
+    events.sort(key=lambda item: str(item.get("timestamp") or ""))
+    return events
+
+
+def _lifecycle_category(action: str, to_state: str) -> str:
+    if action == "created" or to_state == "preparing":
+        return CATEGORY_PLAN
+    if to_state in {"implementing", "revising"}:
+        return CATEGORY_TOOL
+    if to_state in {"checking", "verifier_review"}:
+        return CATEGORY_VERIFY
+    return CATEGORY_APPROVAL
+
+
+def _lifecycle_entry(entry: dict[str, Any]) -> dict[str, str]:
+    action = str(entry.get("action") or "")
+    to_state = str(entry.get("to_state") or "")
+    from_state = str(entry.get("from_state") or "")
+    label = _LIFECYCLE_ACTION_LABELS.get(action, f"审计 · {action or '未记录'}")
+    parts: list[str] = []
+    if from_state or to_state:
+        parts.append(f"{from_state or '—'} → {to_state or '—'}")
+    for key in (
+        "approver",
+        "channel",
+        "identity_verified",
+        "operator_login",
+        "operator",
+        "gate",
+        "message",
+        "code",
+    ):
+        value = entry.get(key)
+        if value not in (None, ""):
+            parts.append(f"{key}={value}")
+    at = str(entry.get("timestamp") or "")
+    return {
+        "at": at,
+        "at_source": (
+            "audit delivery_lifecycle.timestamp"
+            if at
+            else "时间未记录（audit delivery_lifecycle 无时间戳）"
+        ),
+        "category": _lifecycle_category(action, to_state),
+        "label": redact(label),
+        "detail": redact(" · ".join(parts)),
+    }
+
+
 def _timeline(
     payload: dict[str, Any],
     sidecar: dict[str, Any] | None,
     state: str,
+    *,
+    tool_calls: list[dict[str, Any]] | None = None,
+    audit_events: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
-    """按已知时间点重建审批时间线；缺时间的条目如实标注来源。"""
+    """按已知时间点重建四段过程时间线；缺时间的条目如实标注来源。
+
+    四段顺序固定为 任务/规划 → 工具调用 → 验证 → 审批。``attempts[].steps``
+    没有逐 step 绝对时间，只能写顺序/elapsed_ms；审批事件来自 Run Record 既有
+    字段与 ``delivery_lifecycle`` 审计（时间戳以审计记录为准）。
+    """
+    calls = tool_calls if tool_calls is not None else _tool_calls(payload)
+    events = (
+        audit_events
+        if audit_events is not None
+        else _lifecycle_events(str(payload.get("run_id") or ""))
+    )
+    by_category: dict[str, list[dict[str, str]]] = {
+        CATEGORY_PLAN: [],
+        CATEGORY_TOOL: [],
+        CATEGORY_VERIFY: [],
+        CATEGORY_APPROVAL: [],
+    }
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        entry = _lifecycle_entry(event)
+        by_category.setdefault(entry["category"], []).append(entry)
+
     timeline: list[dict[str, str]] = []
+    # ── 任务/规划 ───────────────────────────────────────────────────
     started = str(payload.get("started_at") or "")
     timeline.append(
         {
             "at": started,
             "at_source": "run.started_at" if started else "时间未记录",
+            "category": CATEGORY_PLAN,
             "label": "开始",
             "detail": f"{_repo(payload)} · {_branch(payload)}",
         }
     )
+    goal = _goal(payload)
+    if goal:
+        timeline.append(
+            {
+                "at": "",
+                "at_source": "时间未记录（Run Record 无任务提交时间）",
+                "category": CATEGORY_PLAN,
+                "label": "任务目标",
+                "detail": redact(goal),
+            }
+        )
+    attempts = payload.get("attempts")
+    if isinstance(attempts, (list, tuple)):
+        for attempt_no, attempt in enumerate(attempts, start=1):
+            if not isinstance(attempt, dict):
+                continue
+            status = str(attempt.get("status") or "") or "未记录"
+            detail = " · ".join(
+                part
+                for part in (
+                    str(attempt.get("role") or ""),
+                    str(attempt.get("summary") or ""),
+                    str(attempt.get("stop_reason") or ""),
+                )
+                if part
+            )
+            timeline.append(
+                {
+                    "at": "",
+                    "at_source": "时间未记录（Run Record 无逐次尝试时间）",
+                    "category": CATEGORY_PLAN,
+                    "label": f"实现尝试 #{attempt_no} · {status}",
+                    "detail": redact(detail),
+                }
+            )
+    timeline.extend(by_category[CATEGORY_PLAN])
+
+    # ── 工具调用 ───────────────────────────────────────────────────
+    if calls:
+        tool_names = [
+            str(call.get("tool") or "")
+            for call in calls
+            if call.get("action") == "call_tool" and call.get("tool")
+        ]
+        timeline.append(
+            {
+                "at": "",
+                "at_source": TOOL_CALL_TIME_SOURCE,
+                "category": CATEGORY_TOOL,
+                "label": f"工具调用 · 共 {len(tool_names)} 步",
+                "detail": redact(" → ".join(tool_names)) if tool_names else "未记录",
+            }
+        )
+    timeline.extend(by_category[CATEGORY_TOOL])
+
+    # ── 验证 ───────────────────────────────────────────────────────
     verification = payload.get("verification")
     if isinstance(verification, dict):
         exit_code = verification.get("exit_code")
@@ -451,10 +671,29 @@ def _timeline(
             {
                 "at": "",
                 "at_source": "时间未记录（Run Record 无逐条验证时间）",
+                "category": CATEGORY_VERIFY,
                 "label": f"验证完成 · exit {exit_code}",
-                "detail": command_text,
+                "detail": redact(command_text),
             }
         )
+    verdicts = payload.get("verifier_verdicts")
+    if isinstance(verdicts, (list, tuple)):
+        for verdict_no, verdict in enumerate(verdicts, start=1):
+            if not isinstance(verdict, dict):
+                continue
+            decision = str(verdict.get("decision") or "") or "未记录"
+            timeline.append(
+                {
+                    "at": "",
+                    "at_source": "时间未记录（Run Record 无逐条验证时间）",
+                    "category": CATEGORY_VERIFY,
+                    "label": f"验证方判决 #{verdict_no} · {decision}",
+                    "detail": redact(str(verdict.get("reason") or "")),
+                }
+            )
+    timeline.extend(by_category[CATEGORY_VERIFY])
+
+    # ── 审批 ───────────────────────────────────────────────────────
     merge = payload.get("merge")
     if isinstance(merge, dict):
         for transition in merge.get("transitions") or []:
@@ -465,8 +704,9 @@ def _timeline(
                 {
                     "at": at,
                     "at_source": "merge.transitions[].at" if at else "时间未记录",
+                    "category": CATEGORY_APPROVAL,
                     "label": f"合并通道 {transition.get('from', '')} → {transition.get('to', '')}",
-                    "detail": str(transition.get("action") or ""),
+                    "detail": redact(str(transition.get("action") or "")),
                 }
             )
     if sidecar:
@@ -477,8 +717,9 @@ def _timeline(
                 {
                     "at": created,
                     "at_source": ".push-approvals created_at",
+                    "category": CATEGORY_APPROVAL,
                     "label": "推送审批卡已发出",
-                    "detail": str(sidecar.get("target") or ""),
+                    "detail": redact(str(sidecar.get("target") or "")),
                 }
             )
         if expires:
@@ -486,10 +727,34 @@ def _timeline(
                 {
                     "at": expires,
                     "at_source": ".push-approvals expires_at",
+                    "category": CATEGORY_APPROVAL,
                     "label": "推送审批有效期截止",
                     "detail": "",
                 }
             )
+    push = payload.get("push")
+    if isinstance(push, dict):
+        pull_request = push.get("pull_request")
+        pr = pull_request if isinstance(pull_request, dict) else {}
+        pr_parts: list[str] = []
+        if pr.get("number") not in (None, ""):
+            pr_parts.append(f"PR #{pr.get('number')}")
+        if pr.get("url"):
+            pr_parts.append(str(pr.get("url")))
+        if push.get("branch"):
+            pr_parts.append(f"branch={push.get('branch')}")
+        if push.get("commit_sha"):
+            pr_parts.append(f"commit={push.get('commit_sha')}")
+        timeline.append(
+            {
+                "at": "",
+                "at_source": "时间未记录（Run Record 无逐条推送时间）",
+                "category": CATEGORY_APPROVAL,
+                "label": "开 PR（受治管线步骤，非模型工具调用）",
+                "detail": redact(" · ".join(pr_parts)) if pr_parts else "未记录",
+            }
+        )
+    timeline.extend(by_category[CATEGORY_APPROVAL])
     updated = str(payload.get("updated_at") or "")
     failure = payload.get("failure")
     failure_text = ""
@@ -499,8 +764,9 @@ def _timeline(
         {
             "at": updated,
             "at_source": "run.updated_at" if updated else "时间未记录",
+            "category": CATEGORY_APPROVAL,
             "label": f"当前状态 · {_state_label(state)}",
-            "detail": failure_text,
+            "detail": redact(failure_text),
         }
     )
     return timeline
@@ -521,7 +787,8 @@ def _sources() -> dict[str, str]:
         "verification": "Run Record 的 verification 字段（命令、退出码、输出哈希）",
         "push": "Run Record 的 push 字段（commit_sha、pull_request）",
         "merge": "MergeRecord（ci_state、approver、merged_sha、transitions）",
-        "timeline": "run.started_at / run.updated_at / merge.transitions / .push-approvals 侧车",
+        "tool_calls": "Run Record 的 attempts[].steps（tool/arguments/observation/outcome/elapsed_ms；展示前经 app.redact）",
+        "timeline": "run.started_at / run.updated_at / attempts / verification / merge.transitions / .push-approvals 侧车 / audit delivery_lifecycle",
         "usage/failure": "Run Record 的 usage / failure 字段",
     }
 
@@ -536,6 +803,14 @@ def build_run_detail(run_id: str) -> dict[str, Any] | None:
     state = str(payload.get("state") or "")
     request = payload.get("request") if isinstance(payload.get("request"), dict) else {}
     sidecar = _push_sidecars().get(run_id)
+    tool_calls = _tool_calls(payload)
+    audit_events = _lifecycle_events(run_id)
+    raw_verification = payload.get("verification")
+    raw_push = payload.get("push")
+    raw_merge = payload.get("merge")
+    raw_failure = payload.get("failure")
+    raw_attempts = payload.get("attempts")
+    raw_verdicts = payload.get("verifier_verdicts")
     return {
         "run_id": run_id,
         "trace_id": str(payload.get("trace_id") or ""),
@@ -551,16 +826,26 @@ def build_run_detail(run_id: str) -> dict[str, Any] | None:
         "updated_at": _updated_at(payload),
         "bundle_hash": _bundle_hash(payload) or MISSING,
         "patch_hash": _patch_hash(payload) or MISSING,
-        "verification": payload.get("verification") if isinstance(payload.get("verification"), dict) else None,
-        "push": payload.get("push") if isinstance(payload.get("push"), dict) else None,
-        "merge": payload.get("merge") if isinstance(payload.get("merge"), dict) else None,
-        "failure": payload.get("failure") if isinstance(payload.get("failure"), dict) else None,
+        "verification": redact_value(raw_verification) if isinstance(raw_verification, dict) else None,
+        "push": redact_value(raw_push) if isinstance(raw_push, dict) else None,
+        "merge": redact_value(raw_merge) if isinstance(raw_merge, dict) else None,
+        "failure": redact_value(raw_failure) if isinstance(raw_failure, dict) else None,
         "usage": payload.get("usage") if isinstance(payload.get("usage"), dict) else {},
-        "attempts": [item for item in payload.get("attempts") or [] if isinstance(item, dict)],
-        "verifier_verdicts": [
-            item for item in payload.get("verifier_verdicts") or [] if isinstance(item, dict)
-        ],
-        "timeline": _timeline(payload, sidecar, state),
+        "attempts": redact_value(
+            [item for item in (raw_attempts if isinstance(raw_attempts, (list, tuple)) else []) if isinstance(item, dict)]
+        ),
+        "verifier_verdicts": redact_value(
+            [item for item in (raw_verdicts if isinstance(raw_verdicts, (list, tuple)) else []) if isinstance(item, dict)]
+        ),
+        "tool_calls": tool_calls,
+        "tool_calls_note": "" if tool_calls else "未记录（Run Record 无逐条工具调用）",
+        "timeline": _timeline(
+            payload,
+            sidecar,
+            state,
+            tool_calls=tool_calls,
+            audit_events=audit_events,
+        ),
         "sources": _sources(),
         "source_note": "",
     }
