@@ -1,0 +1,28 @@
+{
+  "measured_at": "2026-12-23T07:13:35.981783+00:00",
+  "in_memory_saver": {
+    "process_1_run": {
+      "suspended": true,
+      "resumed": true
+    },
+    "process_2_check": {
+      "graph_has_checkpoint": false
+    },
+    "restart_survives": false,
+    "evidence": "InMemorySaver lives in process memory only; a new process has no thread snapshot for the same thread_id."
+  },
+  "sqlite_saver": {
+    "process_1_interrupt": {
+      "suspended": true,
+      "state": "ready_for_push_approval"
+    },
+    "process_2_resume": {
+      "pending": true,
+      "resumed": true,
+      "state": "waiting_ci"
+    },
+    "restart_survives": true,
+    "evidence": "AsyncSqliteSaver writes LangGraph checkpoints to a temporary SQLite file; process 2 reads the pending interrupt and resumes via Command(resume=...)."
+  },
+  "fsm_run_record_boundary": "DeliveryRun JSON (RunRecorderPort) is the cross-process source of truth; the in-memory LangGraph checkpoint is not. The graph harness uses in-memory recorders so it never writes data/ or logs/."
+}
