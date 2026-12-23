@@ -1,0 +1,12 @@
+WD-LG-1 Warden LangGraph 对拍与 HITL 演示 | 确定性对拍演示，非真实模型决策；零网络、零 token、不推送、不调用真实审批/合并接口
+  [approve] FSM=waiting_ci Graph=waiting_ci HITL interrupt/resume=True/True diffs=0
+    approval_point={"kind": "push_approval", "thread_id": "wd-lg-1-approve", "run_id": "dlv-wd-lg-1", "trace_id": "wd-lg-1-approve", "bundle_hash": "140b46ce0eaadda7afad622115f80e59418e4beba43008595cb3255efaf82800", "branch": "moa/wd-lg-1-wd-lg-1-approve", "title": "fix: correct add", "files_changed": 0, "verify_exit_code": 0, "verify_command": ["python", "-m", "pytest", "-q", "test_calc.py"]}
+    audits=['INIT -> preparing', 'preparing -> implementing', 'implementing -> checking', 'checking -> ready_for_push_approval', 'ready_for_push_approval -> pushing', 'pushing -> waiting_ci']
+  [reject] FSM=rejected Graph=rejected HITL interrupt/resume=True/True diffs=0
+    approval_point={"kind": "push_approval", "thread_id": "wd-lg-1-reject", "run_id": "dlv-wd-lg-1", "trace_id": "wd-lg-1-reject", "bundle_hash": "ced145ae8ba5ba68e28da36de3c4f9dda82dab6617dccf3cd60210701e401997", "branch": "moa/wd-lg-1-wd-lg-1-reject", "title": "fix: correct add", "files_changed": 0, "verify_exit_code": 0, "verify_command": ["python", "-m", "pytest", "-q", "test_calc.py"]}
+    audits=['INIT -> preparing', 'preparing -> implementing', 'implementing -> checking', 'checking -> ready_for_push_approval', 'ready_for_push_approval -> rejected', 'rejected -> rejected']
+  [verify_failure_revision] FSM=waiting_ci Graph=waiting_ci HITL interrupt/resume=True/True diffs=0
+    approval_point={"kind": "push_approval", "thread_id": "wd-lg-1-revision", "run_id": "dlv-wd-lg-1", "trace_id": "wd-lg-1-revision", "bundle_hash": "bf27a0e8e3eb38ab5fda2a38f6d468517e5dc597f159eff401408ff39c751f4d", "branch": "moa/wd-lg-1-wd-lg-1-revision", "title": "fix: correct add", "files_changed": 0, "verify_exit_code": 0, "verify_command": ["python", "-m", "pytest", "-q", "test_calc.py"]}
+    audits=['INIT -> preparing', 'preparing -> implementing', 'implementing -> checking', 'checking -> revising', 'revising -> checking', 'checking -> ready_for_push_approval', 'ready_for_push_approval -> pushing', 'pushing -> waiting_ci']
+  [checkpoint] InMemorySaver restart_survives=False; SQLite restart_survives=True
+结论：diff_count=0, scenarios=3, elapsed=18.245s; evidence=D:\orca\workspaces\moa-gateway\wd-lg-1\docs\acceptance\wd-lg-1-20261223

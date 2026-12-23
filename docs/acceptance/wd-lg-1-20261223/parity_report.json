@@ -1,0 +1,188 @@
+{
+  "generated_at": "2026-12-23T07:13:35.981841+00:00",
+  "disclaimer": "确定性对拍演示，非真实模型决策；零网络、零 token、不推送、不调用真实审批/合并接口",
+  "engine_authority": "apps/code_review_pipeline/delivery/flow.py (self-built FSM)",
+  "graph_nodes": [
+    "prepare",
+    "implement",
+    "verify",
+    "revise",
+    "request_approval",
+    "await_approval",
+    "push",
+    "waiting_ci",
+    "rejected",
+    "needs_human"
+  ],
+  "graph_node_count": 10,
+  "scenarios": [
+    {
+      "name": "approve",
+      "decision": "approve",
+      "with_revision": false,
+      "fsm_state": "waiting_ci",
+      "langgraph_state": "waiting_ci",
+      "fsm_failure": null,
+      "langgraph_failure": null,
+      "approval_point": {
+        "kind": "push_approval",
+        "thread_id": "wd-lg-1-approve",
+        "run_id": "dlv-wd-lg-1",
+        "trace_id": "wd-lg-1-approve",
+        "bundle_hash": "140b46ce0eaadda7afad622115f80e59418e4beba43008595cb3255efaf82800",
+        "branch": "moa/wd-lg-1-wd-lg-1-approve",
+        "title": "fix: correct add",
+        "files_changed": 0,
+        "verify_exit_code": 0,
+        "verify_command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q",
+          "test_calc.py"
+        ]
+      },
+      "hitl_interrupted": true,
+      "hitl_resumed": true,
+      "node_path": [
+        "prepare",
+        "implement",
+        "verify",
+        "request_approval",
+        "await_approval",
+        "push",
+        "waiting_ci"
+      ],
+      "audit_transitions": [
+        "INIT -> preparing",
+        "preparing -> implementing",
+        "implementing -> checking",
+        "checking -> ready_for_push_approval",
+        "ready_for_push_approval -> pushing",
+        "pushing -> waiting_ci"
+      ],
+      "diff_count": 0,
+      "diffs": [],
+      "elapsed_s": {
+        "fsm": 0.0003,
+        "langgraph": 1.6732
+      }
+    },
+    {
+      "name": "reject",
+      "decision": "reject",
+      "with_revision": false,
+      "fsm_state": "rejected",
+      "langgraph_state": "rejected",
+      "fsm_failure": {
+        "code": "approval_rejected",
+        "message": "human rejected or unavailable for push approval"
+      },
+      "langgraph_failure": {
+        "code": "approval_rejected",
+        "message": "human rejected or unavailable for push approval"
+      },
+      "approval_point": {
+        "kind": "push_approval",
+        "thread_id": "wd-lg-1-reject",
+        "run_id": "dlv-wd-lg-1",
+        "trace_id": "wd-lg-1-reject",
+        "bundle_hash": "ced145ae8ba5ba68e28da36de3c4f9dda82dab6617dccf3cd60210701e401997",
+        "branch": "moa/wd-lg-1-wd-lg-1-reject",
+        "title": "fix: correct add",
+        "files_changed": 0,
+        "verify_exit_code": 0,
+        "verify_command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q",
+          "test_calc.py"
+        ]
+      },
+      "hitl_interrupted": true,
+      "hitl_resumed": true,
+      "node_path": [
+        "prepare",
+        "implement",
+        "verify",
+        "request_approval",
+        "await_approval",
+        "rejected"
+      ],
+      "audit_transitions": [
+        "INIT -> preparing",
+        "preparing -> implementing",
+        "implementing -> checking",
+        "checking -> ready_for_push_approval",
+        "ready_for_push_approval -> rejected",
+        "rejected -> rejected"
+      ],
+      "diff_count": 0,
+      "diffs": [],
+      "elapsed_s": {
+        "fsm": 0.0003,
+        "langgraph": 0.0677
+      }
+    },
+    {
+      "name": "verify_failure_revision",
+      "decision": "approve",
+      "with_revision": true,
+      "fsm_state": "waiting_ci",
+      "langgraph_state": "waiting_ci",
+      "fsm_failure": null,
+      "langgraph_failure": null,
+      "approval_point": {
+        "kind": "push_approval",
+        "thread_id": "wd-lg-1-revision",
+        "run_id": "dlv-wd-lg-1",
+        "trace_id": "wd-lg-1-revision",
+        "bundle_hash": "bf27a0e8e3eb38ab5fda2a38f6d468517e5dc597f159eff401408ff39c751f4d",
+        "branch": "moa/wd-lg-1-wd-lg-1-revision",
+        "title": "fix: correct add",
+        "files_changed": 0,
+        "verify_exit_code": 0,
+        "verify_command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q",
+          "test_calc.py"
+        ]
+      },
+      "hitl_interrupted": true,
+      "hitl_resumed": true,
+      "node_path": [
+        "prepare",
+        "implement",
+        "verify",
+        "revise",
+        "implement",
+        "verify",
+        "request_approval",
+        "await_approval",
+        "push",
+        "waiting_ci"
+      ],
+      "audit_transitions": [
+        "INIT -> preparing",
+        "preparing -> implementing",
+        "implementing -> checking",
+        "checking -> revising",
+        "revising -> checking",
+        "checking -> ready_for_push_approval",
+        "ready_for_push_approval -> pushing",
+        "pushing -> waiting_ci"
+      ],
+      "diff_count": 0,
+      "diffs": [],
+      "elapsed_s": {
+        "fsm": 0.0004,
+        "langgraph": 0.0971
+      }
+    }
+  ],
+  "diff_count": 0,
+  "approval_points_consistent": true
+}
