@@ -43,9 +43,20 @@ PAGES = [
 PRODUCT_PAGES = [
     ("approvals", "审批队列", "待推送 / 待合并审批与门禁状态", "/dashboard/product/approvals"),
     ("runs", "DeliveryRun", "运行详情、验证命令与审批时间线", "/dashboard/product/runs"),
-    ("evidence", "证据链", "审计链校验、关键事件与 Run Record", "/dashboard/product/evidence"),
+    ("evidence", "证据链", "审计链校验、关键事件与 Run Record 链接", "/dashboard/product/evidence"),
     ("pr-ci", "PR/CI 状态", "PR 链接、checks 与合并就绪度", "/dashboard/product/pr-ci"),
 ]
+
+_PRODUCT_SHELL_HEADINGS = {
+    "product-approvals": ("审批队列", "待推送 / 待合并审批与门禁状态"),
+    "product-runs": ("DeliveryRun", "运行详情、验证命令与审批时间线"),
+    "product-evidence": ("证据链", "审计链校验、关键事件与 Run Record 链接"),
+    "product-pr-ci": ("PR/CI 状态", "PR 链接、checks 与合并就绪度"),
+}
+
+_RUN_DETAIL_BACK_LINK = (
+    '<a class="btn btn-ghost btn-sm back-to-list" href="/dashboard/product/runs">← 返回列表</a>'
+)
 
 NAV_ICONS = {
     "overview": (
@@ -282,6 +293,16 @@ def _nav_link(key: str, label: str, href: str, active_key: str | None) -> str:
     )
 
 
+def _pending_approval_count() -> int:
+    """侧栏审批角标：复用审批队列只读计数；失败时按 0 隐藏，不阻断页面。"""
+    try:
+        from app.services.product_surface import build_approval_queue
+
+        return int(build_approval_queue().get("count", 0))
+    except Exception:  # noqa: BLE001 - 角标是附属信息，不阻断页面
+        return 0
+
+
 def render_shell(
     title: str,
     page_key: str,
@@ -292,6 +313,18 @@ def render_shell(
     back_link: str = "",
     nav_pending_count: int | None = None,
 ) -> HTMLResponse:
+    heading = _PRODUCT_SHELL_HEADINGS.get(page_key)
+    is_run_detail = page_key == "product-run-detail" and title.startswith("Run ")
+    if heading is not None:
+        title, subtitle = heading
+    elif is_run_detail:
+        run_id = title[len("Run "):]
+        title = "DeliveryRun 详情"
+        subtitle = f"{run_id} · 运行详情、验证命令与审批时间线"
+    if is_run_detail and not back_link:
+        back_link = _RUN_DETAIL_BACK_LINK
+    if nav_pending_count is None:
+        nav_pending_count = _pending_approval_count()
     current = active_key or page_key
     # 产品任务优先展示；维护者工具折叠在 <details> 内仍可直达。
     product_items = [

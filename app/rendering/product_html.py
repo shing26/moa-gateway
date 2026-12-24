@@ -7,11 +7,15 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from app.config import settings
 from app.redact import redact, redact_value
 from app.rendering.dashboard_html import esc
+from app.services.audit_stats import load_audit_entries
+from app.services.product_surface import STATE_LABELS
 
 _TONE_BY_GATE = {
     "configured": "good",
@@ -33,6 +37,199 @@ _STATE_TONE = {
 }
 
 _APPROVAL_TONE = {"push": "warn", "merge": "info"}
+
+
+def _state_label(state: str) -> str:
+    return STATE_LABELS.get(state, state or "未记录")
+
+
+def _run_records() -> dict[str, dict[str, Any]]:
+    """只读 Run Record 快照索引：渲染层补齐真实字段，不改服务层契约。"""
+    root = Path(settings.delivery_run_record_dir)
+    if not root.is_dir():
+        return {}
+    try:
+        paths = sorted(root.glob("*.json"))
+    except OSError:
+        return {}
+    records: dict[str, dict[str, Any]] = {}
+    for path in paths:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        run_id = str(payload.get("run_id") or "")
+        if run_id and str(payload.get("state") or "").strip():
+            records[run_id] = payload
+    return records
+
+
+def _push_sidecars() -> dict[str, dict[str, Any]]:
+    """只读 .push-approvals 侧车索引（与 push_approval_registry 落盘格式一致）。"""
+    try:
+        from apps.code_review_pipeline.delivery.push_approval_registry import (
+            list_pending,
+        )
+
+        records = list_pending(settings.delivery_run_record_dir)
+    except Exception:  # noqa: BLE001 - 只读展示：侧车读不到按未记录处理
+        return {}
+    indexed: dict[str, dict[str, Any]] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        run_id = str(record.get("run_id") or "")
+        if run_id:
+            indexed[run_id] = record
+    return indexed
+
+
+def _payload_branch(payload: dict[str, Any]) -> str:
+    request = payload.get("request")
+    if isinstance(request, dict):
+        return str(request.get("branch") or "")
+    return ""
+
+
+def _payload_verification(payload: dict[str, Any]) -> dict[str, Any] | None:
+    raw = payload.get("verification")
+    return redact_value(raw) if isinstance(raw, dict) else None
+
+
+def _payload_has_tool_calls(payload: dict[str, Any]) -> bool:
+    attempts = payload.get("attempts")
+    if not isinstance(attempts, (list, tuple)):
+        return False
+    for attempt in attempts:
+        if not isinstance(attempt, dict):
+            continue
+        steps = attempt.get("steps")
+        if isinstance(steps, (list, tuple)) and steps:
+            return True
+    return False
+
+
+def _payload_evidence_count(payload: dict[str, Any]) -> int:
+    """可列证据项：审批记录 + verification + tool calls + merge。"""
+    return (
+        1
+        + int(isinstance(payload.get("verification"), dict))
+        + int(_payload_has_tool_calls(payload))
+        + int(isinstance(payload.get("merge"), dict))
+    )
+
+
+def _changed_file_count(payload: dict[str, Any]) -> int | None:
+    bundle = payload.get("bundle")
+    if not isinstance(bundle, dict):
+        return None
+    files = bundle.get("files")
+    if not isinstance(files, (list, tuple)):
+        return None
+    return len(files)
+
+
+def _payload_pr_label(payload: dict[str, Any]) -> str:
+    push = payload.get("push")
+    if isinstance(push, dict):
+        pull_request = push.get("pull_request")
+        if isinstance(pull_request, dict):
+            url = str(pull_request.get("url") or "")
+            label = _pr_number(url) if url else ""
+            if label:
+                return label
+            number = pull_request.get("number")
+            if number not in (None, ""):
+                return f"PR #{number}"
+    merge = payload.get("merge")
+    if isinstance(merge, dict) and merge.get("pr_number") not in (None, ""):
+        return f"PR #{merge['pr_number']}"
+    return ""
+
+
+def _payload_checks_text(payload: dict[str, Any]) -> str:
+    merge = payload.get("merge")
+    if not isinstance(merge, dict):
+        return ""
+    ci_state = str(merge.get("ci_state") or "")
+    failing = [
+        item
+        for item in (merge.get("ci_failing") or [])
+        if isinstance(item, dict) and str(item.get("name") or "")
+    ]
+    if ci_state == "success":
+        return "checks 全绿（ci_state=success）"
+    if failing:
+        suffix = f"（ci_state={ci_state}）" if ci_state else ""
+        return f"ci_failing · {len(failing)} 项失败{suffix}"
+    if ci_state:
+        return f"ci_state={ci_state}"
+    return ""
+
+
+def _session_store_for_render() -> Any:
+    """与后端审批写端点同源：优先 app.state.p2_session_store，其次 engine。"""
+    try:
+        from app.main import app as _app
+
+        store = getattr(_app.state, "p2_session_store", None)
+        if store is not None:
+            return store
+    except Exception:  # noqa: BLE001 - 只读展示：main 未加载时回退 engine
+        pass
+    try:
+        from app.deps import engine
+
+        return engine.session_store
+    except Exception:  # noqa: BLE001 - 组合根不可用时不推断自审批
+        return None
+
+
+def _hitl_operator_login(hitl_id: str) -> str:
+    """从真实 HITL 记录读取 delivery_payload.operator_login；读不到返回空串。"""
+    if not hitl_id:
+        return ""
+    store = _session_store_for_render()
+    if store is None:
+        return ""
+    try:
+        hitl = store.get_hitl(hitl_id)
+    except Exception:  # noqa: BLE001 - 只读展示：存储不可用不推断自审批
+        return ""
+    payload = getattr(hitl, "delivery_payload", None)
+    if isinstance(payload, dict):
+        return str(payload.get("operator_login") or "").strip()
+    return ""
+
+
+def _push_self_approval_blocked(sidecar: dict[str, Any] | None) -> bool:
+    """推送自审批：审批人身份与 HITL delivery_payload.operator_login 相同。
+
+    与后端 ``approval_execution.identity_error`` 同口径：Web 审批人需在
+    ``GITHUB_APPROVER_LOGINS`` 白名单内，才可能命中 self_approval 分支。
+    """
+    if not isinstance(sidecar, dict):
+        return False
+    hitl_id = str(sidecar.get("hitl_id") or "")
+    label = str(settings.hitl_web_approver_label or "").strip()
+    if not hitl_id or not label:
+        return False
+    allowed = {
+        str(item).strip().lower()
+        for item in (settings.github_approver_logins or ())
+        if str(item).strip()
+    }
+    if label.lower() not in allowed:
+        return False
+    operator = _hitl_operator_login(hitl_id)
+    return bool(operator) and operator.lower() == label.lower()
+
+
+def _is_gate_blocked_call(call: dict[str, Any]) -> bool:
+    """AgentStep.outcome：ok / rejected / failed / ""；仅 rejected 是门禁拦截。"""
+    return str(call.get("outcome") or "").strip().lower() == "rejected"
 
 
 def _pill(label: str, tone: str = "neutral") -> str:
@@ -140,12 +337,6 @@ def _evidence_button(run_id: Any) -> str:
     )
 
 
-def _self_approval_note(item: dict[str, Any]) -> str:
-    return (
-        '<p class="queue-self-note">操作者与发起者相同 · 自审批已拦截，等待人工核验后处理</p>'
-    )
-
-
 def _verification_line(item: dict[str, Any]) -> str:
     verification = item.get("verification") if isinstance(item.get("verification"), dict) else None
     evidence_count = item.get("evidence_count")
@@ -174,20 +365,23 @@ def _allowlist_line(gate: dict[str, Any]) -> str:
     return "白名单未记录"
 
 
-def _approval_timeline_items(detail: dict[str, Any]) -> list[dict[str, str]]:
+def _approval_timeline_items(
+    detail: dict[str, Any], *, sidecar: dict[str, Any] | None = None
+) -> list[dict[str, str]]:
     """按 Run Record 已有字段派生审批时间线；未发生的步骤用「—」占位。"""
     state = str(detail.get("state") or "")
     state_label = str(detail.get("state_label") or "未记录")
     tool_calls = detail.get("tool_calls") or []
     merge = detail.get("merge") if isinstance(detail.get("merge"), dict) else {}
     merge_state = str(merge.get("state") or "")
-    sidecar = detail.get("sidecar") if isinstance(detail.get("sidecar"), dict) else {}
+    if not isinstance(sidecar, dict):
+        sidecar = detail.get("sidecar") if isinstance(detail.get("sidecar"), dict) else {}
     blocked = next(
         (
             call
             for call in tool_calls
             if str(call.get("tool") or "") == "git_push"
-            and str(call.get("outcome") or "") != "success"
+            and _is_gate_blocked_call(call)
         ),
         None,
     )
@@ -232,7 +426,8 @@ def _approval_timeline_items(detail: dict[str, Any]) -> list[dict[str, str]]:
     }
     if state in queued_states:
         queue_detail = f"状态 → {state_label}"
-        expires = _expiry_minutes(sidecar.get("expires_at_epoch"))
+        expires_at = sidecar.get("expires_at_epoch", sidecar.get("expires_at"))
+        expires = _expiry_minutes(expires_at)
         if expires:
             queue_detail += f" · {expires}"
         elif state == "awaiting_merge_approval":
@@ -397,6 +592,8 @@ def approvals_page(data: dict[str, Any]) -> str:
 def runs_page(data: dict[str, Any], *, filters: dict[str, Any] | None = None) -> str:
     filters = filters or {}
     runs = data.get("runs") or []
+    records = _run_records()
+    sidecars = _push_sidecars()
     state_counts = {
         "ready_for_push_approval": 0,
         "awaiting_merge_approval": 0,
@@ -427,7 +624,11 @@ def runs_page(data: dict[str, Any], *, filters: dict[str, Any] | None = None) ->
         for run in runs:
             state = str(run.get("state") or "")
             state_label = _run_state_label(state, str(run.get("state_label") or ""))
-            verification = run.get("verification") or {}
+            run_id = str(run.get("run_id") or "")
+            record = records.get(run_id) or {}
+            verification = run.get("verification")
+            if not isinstance(verification, dict):
+                verification = _payload_verification(record) or {}
             command = verification.get("command") if isinstance(verification, dict) else None
             command_text = (
                 " ".join(str(item) for item in command)
@@ -438,15 +639,27 @@ def runs_page(data: dict[str, Any], *, filters: dict[str, Any] | None = None) ->
             exit_text = "未记录" if exit_code is None else f"退出码 {exit_code}"
             exit_class = " cmd-exit-fail" if isinstance(exit_code, int) and exit_code != 0 else ""
             evidence_count = run.get("evidence_count")
-            if evidence_count is None:
-                evidence_count = 1 + int(bool(verification)) + int(bool(run.get("has_audit")))
-            branch = str(run.get("branch") or run.get("repo") or "未记录")
-            pr_label = _pr_number(str(run.get("pr_url") or ""))
+            if not isinstance(evidence_count, int):
+                evidence_count = (
+                    _payload_evidence_count(record)
+                    if record
+                    else 1 + int(bool(verification)) + int(bool(run.get("has_audit")))
+                )
+            branch = str(
+                run.get("branch")
+                or _payload_branch(record)
+                or run.get("repo")
+                or "未记录"
+            )
+            pr_label = _pr_number(str(run.get("pr_url") or "")) or _payload_pr_label(record)
             branch_cell = f'<span class="mono">{esc(branch)}</span>' + (
                 f' <span class="muted mono">· {esc(pr_label)}</span>' if pr_label else ""
             )
             href = "/dashboard/product/runs/" + quote(str(run["run_id"]), safe="")
-            is_self = bool(run.get("self_approval_blocked"))
+            is_self = bool(run.get("self_approval_blocked")) or (
+                state == "ready_for_push_approval"
+                and _push_self_approval_blocked(sidecars.get(run_id))
+            )
             row_class = "queue-row is-self-blocked" if is_self else "queue-row"
             rows.append(
                 f'<a class="{row_class}" href="{esc(href)}">'
@@ -645,30 +858,39 @@ def run_detail_page(detail: dict[str, Any]) -> str:
     state = str(detail.get("state") or "")
     state_label = _run_state_label(state, str(detail.get("state_label") or "未记录"))
     tool_calls = detail.get("tool_calls") or []
+    run_id = str(detail.get("run_id") or "")
+    record = _run_records().get(run_id) or {}
+    sidecar = _push_sidecars().get(run_id)
     changed_files = detail.get("changed_files")
+    if not isinstance(changed_files, int):
+        changed_files = _changed_file_count(record)
     changed_text = f"{changed_files} 文件" if isinstance(changed_files, int) else "文件数未记录"
-    tool_rows = "\n".join(
-        '<div class="tool-row'
-        + (" is-blocked" if "git_push" in str(item.get("tool") or "") and str(item.get("outcome") or "") != "success" else "")
-        + '">'
-        f'<span class="muted mono">{esc(_short_time(item.get("at")))}</span>'
-        f'<strong class="mono">{esc(item.get("tool") or "—")}</strong>'
-        f'<span class="tool-summary mono">{esc(redact(json.dumps(redact_value(item.get("arguments") or {}), ensure_ascii=False, sort_keys=True)))}</span>'
-        + (
-            '<span class="tool-blocked-pill">⊘ 门禁拦截</span>'
-            if "git_push" in str(item.get("tool") or "") and str(item.get("outcome") or "") != "success"
-            else '<span class="tool-check" aria-hidden="true">✓</span>'
+    tool_row_parts: list[str] = []
+    for item in tool_calls:
+        is_blocked = _is_gate_blocked_call(item)
+        outcome = str(item.get("outcome") or "").strip().lower()
+        if is_blocked:
+            indicator = '<span class="tool-blocked-pill">⊘ 门禁拦截</span>'
+        elif outcome == "failed":
+            indicator = '<span class="tool-check is-fail" aria-hidden="true">✗</span>'
+        else:
+            indicator = '<span class="tool-check" aria-hidden="true">✓</span>'
+        tool_row_parts.append(
+            '<div class="tool-row' + (" is-blocked" if is_blocked else "") + '">'
+            f'<span class="muted mono">{esc(_short_time(item.get("at")))}</span>'
+            f'<strong class="mono">{esc(item.get("tool") or "—")}</strong>'
+            f'<span class="tool-summary mono">{esc(redact(json.dumps(redact_value(item.get("arguments") or {}), ensure_ascii=False, sort_keys=True)))}</span>'
+            + indicator
+            + "</div>"
         )
-        + '</div>'
-        for item in tool_calls
-    )
+    tool_rows = "\n".join(tool_row_parts)
     if not tool_rows:
         tool_rows = _empty(detail.get("tool_calls_note") or "未记录（Run Record 无逐条工具调用）")
 
     merge = detail.get("merge") if isinstance(detail.get("merge"), dict) else {}
     pr_number = merge.get("pr_number") or _pr_number(str((detail.get("push") or {}).get("pull_request", {}).get("url") or ""))
     timeline_entries = detail.get("timeline") or []
-    approval_steps = _approval_timeline_items(detail)
+    approval_steps = _approval_timeline_items(detail, sidecar=sidecar)
     timeline_rows = "\n".join(
         '<li class="timeline-item">'
         f'<span class="timeline-dot" data-tone="{esc(step["tone"])}"></span>'
@@ -755,6 +977,7 @@ def evidence_page(data: dict[str, Any]) -> str:
     files = data.get("files") or []
     broken_files = int(data.get("broken_files") or 0)
     chain_ok = broken_files == 0 and bool(files)
+    records = _run_records()
     if files:
         file_rows = "\n".join(
             '<div class="chain-file">'
@@ -771,13 +994,11 @@ def evidence_page(data: dict[str, Any]) -> str:
         file_block = _empty("未采集审计文件（未接入 / 目录为空）")
 
     events = data.get("events") or []
-    event_tone = {
-        "合并完成": "good",
-        "审批通过": "good",
-        "CI 通过": "good",
-        "推送完成": "good",
-        "审批退回": "bad",
-    }
+    try:
+        raw_events = load_audit_entries(7)[:20]
+    except OSError:
+        raw_events = []
+    event_source = raw_events or events
     if events:
         event_rows = "\n".join(
             '<li class="timeline-item">'
@@ -785,25 +1006,20 @@ def evidence_page(data: dict[str, Any]) -> str:
             '<div class="timeline-body">'
             f'<div class="timeline-head"><span class="mono muted">{esc(_short_time(item.get("timestamp")))}</span>'
             f'<strong>{esc(_event_label(item))}</strong></div>'
-            f'<div class="muted mono">{esc(_event_detail(item))}</div>'
+            f'<div class="muted mono">{esc(_event_detail(item, records.get(str(item.get("run_id") or "")) or {}))}</div>'
             '</div></li>'
-            for item in events
+            for item in event_source
         )
         event_block = f'<ol class="timeline-list">{event_rows}</ol>'
     else:
         event_block = _empty("暂无审计事件（未采集）")
 
     runs = data.get("runs") or []
-    pr_ci_items = data.get("pr_ci_items") or []
+    pr_ci_items = data.get("pr_ci_items") or _pr_ci_items_from_records(records)
     visible_runs = runs[:3]
     if visible_runs:
         run_block = '<div class="evidence-run-list">' + "".join(
-            f'<a class="evidence-run-row" href="/dashboard/product/runs/{esc(run.get("run_id", ""))}">'
-            f'<strong class="mono">{esc(run.get("run_id", ""))}</strong>'
-            f'<span class="muted">{esc(run.get("state_label") or "")}'
-            + (f' · {esc(_pr_number(str(run.get("pr_url") or "")))}' if run.get("pr_url") else "")
-            + '</span><span class="row-arrow" aria-hidden="true">→</span></a>'
-            for run in visible_runs
+            _evidence_run_row(run, records) for run in visible_runs
         ) + "</div>"
         if len(runs) > len(visible_runs):
             run_block += (
@@ -863,42 +1079,225 @@ def evidence_page(data: dict[str, Any]) -> str:
 """
 
 
+def _evidence_run_row(run: dict[str, Any], records: dict[str, dict[str, Any]]) -> str:
+    run_id = str(run.get("run_id") or "")
+    record = records.get(run_id) or {}
+    state = str(record.get("state") or "")
+    state_label = _run_state_label(
+        state,
+        str(run.get("state_label") or STATE_LABELS.get(state, "")),
+    )
+    pr_label = _pr_number(str(run.get("pr_url") or "")) or _payload_pr_label(record)
+    return (
+        f'<a class="evidence-run-row" href="/dashboard/product/runs/{quote(run_id, safe="")}">'
+        f'<strong class="mono">{esc(run_id)}</strong>'
+        f'<span class="muted">{esc(state_label)}'
+        + (f' · {esc(pr_label)}' if pr_label else "")
+        + '</span><span class="row-arrow" aria-hidden="true">→</span></a>'
+    )
+
+
+def _pr_ci_items_from_records(records: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for run_id, payload in records.items():
+        push = payload.get("push") if isinstance(payload.get("push"), dict) else {}
+        pull_request = (
+            push.get("pull_request")
+            if isinstance(push.get("pull_request"), dict)
+            else {}
+        )
+        pr_url = str(pull_request.get("url") or "")
+        if not pr_url:
+            continue
+        merge = payload.get("merge") if isinstance(payload.get("merge"), dict) else {}
+        ci_state = str(merge.get("ci_state") or "")
+        failing = [
+            item
+            for item in (merge.get("ci_failing") or [])
+            if isinstance(item, dict) and str(item.get("name") or "")
+        ]
+        if ci_state == "success":
+            label = "checks 全绿 · 可合并"
+        elif failing:
+            label = f"ci_failing · {len(failing)} 项失败"
+        elif ci_state in ("failure", "failed"):
+            label = "ci_failing"
+        elif ci_state:
+            label = f"ci_state={ci_state}"
+        else:
+            label = "checks 未采集"
+        items.append(
+            {
+                "run_id": run_id,
+                "pr_url": pr_url,
+                "pr_number": pull_request.get("number"),
+                "ci_state": ci_state,
+                "merge_state": str(merge.get("state") or ""),
+                "pr_ci_label": label,
+            }
+        )
+    items.sort(
+        key=lambda item: (
+            1 if item.get("merge_state") == "merged" else 0,
+            0 if item.get("ci_state") == "success" else 1,
+            str(item.get("run_id") or ""),
+        )
+    )
+    return items
+
+
 def _event_label(item: dict[str, Any]) -> str:
-    action = str(item.get("guard_action") or "")
-    decision = str(item.get("hitl_decision") or "")
+    guard_action = str(item.get("guard_action") or "").strip().lower()
+    decision = str(item.get("hitl_decision") or item.get("decision") or "").strip().lower()
     intent = str(item.get("intent") or "")
-    if decision in ("approved", "approve"):
+    lifecycle_action = str(item.get("action") or "").strip().lower()
+    to_state = str(item.get("to_state") or "").strip().lower()
+    merge_state = str(item.get("merge_state") or "").strip().lower()
+    if decision in ("approved", "approve") or lifecycle_action == "approved":
         return "审批通过"
-    if decision in ("rejected", "reject"):
+    if decision in ("rejected", "reject") or lifecycle_action in (
+        "approval_rejected",
+        "rejected",
+    ):
         return "审批退回"
-    if action in ("allow", "pass") and "merge" in intent.lower():
+    if lifecycle_action == "merge_sync":
+        if merge_state == "merged" or to_state == "merged":
+            return "合并完成"
+        if merge_state == "ci_failed":
+            return "CI 失败"
+        if merge_state == "failed":
+            return "合并失败"
+        if merge_state == "rejected":
+            return "审批退回"
+        if merge_state == "awaiting_approval" or to_state == "awaiting_merge_approval":
+            return "进入合并审批"
+    if lifecycle_action == "done":
+        if to_state == "merged":
+            return "合并完成"
+        if to_state in ("waiting_ci", "awaiting_merge_approval"):
+            return "推送完成"
+    if lifecycle_action == "awaiting_push_approval":
+        return "进入审批队列"
+    if lifecycle_action == "stale_push_approval_expired":
+        return "推送审批过期"
+    if lifecycle_action == "created":
+        return "运行已创建"
+    if lifecycle_action == "abandoned":
+        return "运行已放弃"
+    if lifecycle_action == "failure":
+        return "运行失败"
+    if lifecycle_action == "preflight_blocked":
+        return "预检拦截"
+    if lifecycle_action in ("merged", "push_merged") or to_state == "merged":
         return "合并完成"
-    if action in ("allow", "pass") and "push" in intent.lower():
+    if lifecycle_action in ("pushed", "push_done") or (
+        guard_action in ("allow", "pass") and to_state == "waiting_ci"
+    ):
         return "推送完成"
-    if action in ("allow", "pass") and "ci" in intent.lower():
+    if guard_action in ("allow", "pass") and "merge" in intent.lower():
+        return "合并完成"
+    if guard_action in ("allow", "pass") and "push" in intent.lower():
+        return "推送完成"
+    if guard_action in ("allow", "pass") and "ci" in intent.lower():
         return "CI 通过"
-    if action:
-        return action
-    return intent or "审计事件"
+    if lifecycle_action in ("ci_success", "ci_passed"):
+        return "CI 通过"
+    if guard_action in ("deny", "block", "reject"):
+        return "门禁拦截"
+    if guard_action:
+        return guard_action
+    return intent or lifecycle_action or "审计事件"
 
 
 def _event_tone(item: dict[str, Any]) -> str:
     label = _event_label(item)
-    if "退回" in label or "拒绝" in label or "拦截" in label:
+    if "退回" in label or "拒绝" in label or "拦截" in label or "失败" in label or "过期" in label:
         return "bad"
     if "通过" in label or "完成" in label or "成功" in label:
         return "good"
     return "info"
 
 
-def _event_detail(item: dict[str, Any]) -> str:
-    parts = [
-        str(item.get("agent_name") or ""),
-        str(item.get("intent") or ""),
-        str(item.get("guard_action") or ""),
-        str(item.get("hitl_decision") or ""),
-    ]
-    return " · ".join(part for part in parts if part) or "—"
+def _event_detail(item: dict[str, Any], payload: dict[str, Any] | None = None) -> str:
+    payload = payload or {}
+    run_id = str(item.get("run_id") or "")
+    parts: list[str] = [run_id or "run 未记录"]
+    label = _event_label(item)
+    pr_label = _payload_pr_label(payload) if payload else ""
+    state = str(payload.get("state") or "") if payload else ""
+    state_label = (
+        _run_state_label(state, STATE_LABELS.get(state, state))
+        if payload and state
+        else ""
+    )
+    verification = (
+        payload.get("verification")
+        if isinstance(payload.get("verification"), dict)
+        else {}
+    )
+    exit_code = verification.get("exit_code")
+    operator = str(item.get("operator") or item.get("approver") or "")
+    gate = str(item.get("gate") or "")
+    if payload and label == "合并完成":
+        if pr_label:
+            parts.append(pr_label)
+        if state_label:
+            parts.append(state_label)
+        parts.append(f"证据 {_payload_evidence_count(payload)} 项")
+        checks = _payload_checks_text(payload)
+        if checks:
+            parts.append(checks)
+    elif payload and label == "CI 通过":
+        checks = _payload_checks_text(payload)
+        if checks:
+            parts.append(checks)
+        elif state_label:
+            parts.append(state_label)
+    elif payload and label == "推送完成":
+        if pr_label:
+            parts.append(pr_label)
+        if exit_code is not None:
+            parts.append(f"退出码 {exit_code}")
+        elif state_label:
+            parts.append(state_label)
+        parts.append(f"证据 {_payload_evidence_count(payload)} 项")
+    elif payload and label == "审批通过":
+        if state_label:
+            parts.append(state_label)
+        if operator:
+            parts.append(f"审批人 {operator}")
+        if gate:
+            parts.append(gate)
+    elif payload and label == "审批退回":
+        if pr_label:
+            parts.append(pr_label)
+        if exit_code is not None:
+            parts.append(f"验证命令退出码 {exit_code}")
+        if state_label:
+            parts.append(state_label)
+        if operator:
+            parts.append(f"审批人 {operator}")
+    else:
+        for value in (pr_label, state_label):
+            if value:
+                parts.append(value)
+        for key in (
+            "operator",
+            "approver",
+            "gate",
+            "decision",
+            "hitl_decision",
+            "guard_action",
+        ):
+            value = str(item.get(key) or "")
+            if value:
+                parts.append(value)
+    if len(parts) == 1:
+        for key in ("intent", "agent_name"):
+            value = str(item.get(key) or "")
+            if value:
+                parts.append(value)
+    return " · ".join(parts) or "—"
 
 
 def _pr_ci_row(item: dict[str, Any]) -> str:
@@ -969,15 +1368,25 @@ def _pr_ci_row(item: dict[str, Any]) -> str:
 
 def pr_ci_page(data: dict[str, Any]) -> str:
     items = data.get("items") or []
+    records = _run_records()
+    enriched: list[dict[str, Any]] = []
+    for item in items:
+        view = dict(item)
+        record = records.get(str(item.get("run_id") or "")) or {}
+        if not view.get("branch"):
+            view["branch"] = _payload_branch(record)
+        if not isinstance(view.get("evidence_count"), int):
+            view["evidence_count"] = _payload_evidence_count(record) if record else None
+        enriched.append(view)
     ordered = sorted(
-        items,
+        enriched,
         key=lambda item: (
             2
             if str(item.get("merge_state") or "") == "merged"
             else (0 if str(item.get("ci_state") or "") == "success" else 1)
         ),
     )
-    if items:
+    if ordered:
         body = '<div class="pr-list">' + "\n".join(_pr_ci_row(item) for item in ordered) + "</div>"
     else:
         body = _empty("暂无 PR/CI 记录（未采集）")
@@ -1068,6 +1477,28 @@ def approval_center_page(
     retries = runs.get("retries") or {}
 
     items = queue.get("items") or []
+    records = _run_records()
+    sidecars = _push_sidecars()
+    enriched_items: list[dict[str, Any]] = []
+    for item in items:
+        view = dict(item)
+        run_id = str(view.get("run_id") or "")
+        record = records.get(run_id) or {}
+        if not view.get("branch"):
+            view["branch"] = _payload_branch(record)
+        if not isinstance(view.get("verification"), dict):
+            view["verification"] = _payload_verification(record)
+        if not isinstance(view.get("evidence_count"), int):
+            view["evidence_count"] = _payload_evidence_count(record) if record else None
+        if "self_approval_blocked" in view:
+            blocked = bool(view["self_approval_blocked"])
+        else:
+            blocked = view.get("approval_type") == "push" and _push_self_approval_blocked(
+                sidecars.get(run_id)
+            )
+        view["self_approval_blocked"] = blocked
+        enriched_items.append(view)
+    items = enriched_items
     queue_total = queue.get("count")
     if not isinstance(queue_total, int):
         queue_total = len(items)
@@ -1152,7 +1583,6 @@ def approval_center_page(
     <div><dt>白名单</dt><dd title="{esc(allowlist_source)}">读取 <span class="mono">settings.hitl_approver_ids</span>；为空时区分 insecure 放行与默认拒绝。当前：{esc(allowlist_now)}</dd></div>
     <div><dt>自审批</dt><dd title="{esc(self_source)}">读取 <span class="mono">settings.feishu_operator_open_id</span>；未配置时如实标注无法校验。当前：{esc(self_now)}</dd></div>
   </dl>
-  <p class="panel-note">审批队列口径：仅列出状态为待推送 / 待合并的 DeliveryRun，无记录时不填充 mock。</p>
 </section>
 <details class="fold-panel approval-history-fold">
   <summary>证据与复核（展开查看运行手册）</summary>
@@ -1390,6 +1820,11 @@ def _queue_card(item: dict[str, Any]) -> str:
         chip_label = "待推送"
     elif approval_type == "merge" and state == "awaiting_merge_approval":
         chip_label = "待合并"
+    meta_tail = (
+        '<span class="queue-self-note">操作者与发起者相同 · 自审批已拦截，等待人工核验后处理</span>'
+        if self_blocked
+        else f'<span>{gate_line}{(" " + pr_link) if pr_link else ""}</span>'
+    )
     return (
         '<div class="approval-row'
         + (" is-self-blocked" if self_blocked else "")
@@ -1399,9 +1834,8 @@ def _queue_card(item: dict[str, Any]) -> str:
         f'{_run_detail_link(run_id)} · {title}'
         '<div class="approval-actions">' + "".join(buttons) + '</div></div>'
         f'<div class="approval-meta"><span>{esc(_verification_line(item))}</span>'
-        f'<span>{gate_line}{(" " + pr_link) if pr_link else ""}</span>'
-        '</div>'
-        + (_self_approval_note(item) if self_blocked else "")
+        + meta_tail
+        + '</div>'
         + '</div></div>'
     )
 

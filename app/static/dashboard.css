@@ -2237,14 +2237,20 @@ textarea:disabled {
 .queue-self-note {
   margin-top: 4px;
 }
+.approval-meta .queue-self-note {
+  margin-top: 0;
+}
 .config-list > div {
   padding: 10px 0;
 }
 .approval-gates-panel {
-  padding: 14px 20px;
+  padding: 12px 20px;
+}
+.approval-gates-panel .panel-head {
+  margin-bottom: 4px;
 }
 .approval-gates-panel .config-list > div {
-  padding: 7px 0;
+  padding: 6px 0;
 }
 .approval-gates-panel .config-list dt {
   white-space: nowrap;
@@ -2359,6 +2365,9 @@ textarea:disabled {
   color: oklch(48% 0.12 155);
   font-weight: 700;
   text-align: right;
+}
+.tool-check.is-fail {
+  color: var(--color-danger);
 }
 .tool-row.is-blocked {
   background: oklch(97.2% 0.012 25);
