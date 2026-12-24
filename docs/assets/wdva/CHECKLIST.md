@@ -4,7 +4,7 @@
 - 样板证据分支：`evidence/warden-five-samples-20261224`（commit `275dd001bcfeef1b02a09ee520ad9dd087922581`，`docs/design-samples/` 五张 PNG 字节数/SHA-256/raw 回读均已校验一致）
 - 签收门：**未经 Shing 看五页并排图批准（落 item 270）不合并、不发布、不部署**；演示数据不进生产
 - 截图环境：1280×800 视口；隔离演示数据目录（临时目录，未入仓）含 6 条 Run Record、3 个有效审计 WAL 文件、3 条 PR 记录；页脚「演示数据」标注保留
-- 复验轮次：2026-12-24 P1 整改（本表与全部并排图已按整改后实现重拍/重测）
+- 复验轮次：2026-12-24 第 1 轮 P1 整改（5 项）+ 第 2 轮 P1 整改（P1-R 390px 溢出、P1-E 截图与 HEAD 同步）；本表与全部截图已按第 2 轮整改后的当前 HEAD 重拍/重测
 
 ## 证据索引（`docs/assets/wdva/`）
 
@@ -16,6 +16,7 @@
 | Run 详情 | `run-detail-side-by-side.png` | `impl-run-detail.png` |
 | 证据链 | `evidence-side-by-side.png` | `impl-evidence.png` |
 | PR/CI 状态 | `pr-ci-side-by-side.png` | `impl-pr-ci.png` |
+| 移动档 390×844（P1-R 证据） | （非并排，390×844 视口） | `mobile-390-approvals.png`、`mobile-390-runs.png`、`mobile-390-run-detail.png`、`mobile-390-evidence.png`、`mobile-390-pr-ci.png` |
 
 ## P1 整改对照（验证退回 5 项）
 
@@ -27,6 +28,13 @@
 | P1-4 | 证据链关键事件缺 run id / PR / 证据数 / checks 详情 | 证据页直接读取原始审计行（最近 20 条），结合真实 Run Record 渲染详情：`run-xxxx · PR #… · 已合并 · 证据 N 项 · checks 全绿（ci_state=success）` 等；无字段不编造 | `evidence-side-by-side.png` / `impl-evidence.png`；`test_evidence_event_detail_carries_run_pr_checks_and_evidence` |
 | P1-5 | 「门禁口径」卡超出 1280×800 首屏 | 自审批置灰行的红字注记并入行内第二行（与样板一致，不再额外增加一行），并压缩卡片纵向间距；DOM 实测 `.approval-gates-panel` top=617.33 / bottom=767.83，三行末行 bottom=754.83，均落在 800px 内 | `impl-approvals-no-dialog.png`；`approvals-side-by-side.png`；下方 DOM 实测 |
 
+## P1 第 2 轮整改对照（复验退回 2 项）
+
+| P1 | 问题 | 整改结果 | 证据 |
+| --- | --- | --- | --- |
+| P1-R | 390px 移动档五页横向溢出（本 PR 回归：Warden 追加的 `.app-shell` 216px 双列规则无条件生效，覆盖 `@media (max-width: 960px)` 单列布局） | 将 Warden 的 `.app-shell`（`216px minmax(0, 1fr)`）与 `.sidebar` 桌面间距规则收进 `@media (min-width: 961px)`；移动端恢复原有单列布局，1280×800 桌面布局不变。修复后 390×844 五页实测 `bodyScrollWidth == clientWidth == 390` | `app/static/dashboard.css`；`mobile-390-*.png`；下方 390 实测 |
+| P1-E | 仓库截图与当前 HEAD 不一致 / 需按 HEAD 重拍 | 在 P1-R 修复后的当前 HEAD 上重启隔离演示服务（心跳 60s 窗口内）重拍五页 1280×800 并排图与实现原图（含审批 dialog 展开态、无弹窗态、自审批置灰行），并新增 5 张 390×844 移动档证据图。DOM 实测审批页 `details.nav-group.open=true`、9 个维护者入口，截图侧栏展开可见；其余四页 `open=false` | `docs/assets/wdva/*.png`（已按本轮 HEAD 重拍）；下方 DOM 实测 |
+
 ## 共性问题（五页）
 
 | # | 规格 | 结果 | 证据 / 说明 |
@@ -36,7 +44,7 @@
 | C3 | 顶栏：大标题 + 副标题；右「系统健康」绿 pill +「刷新」；Run 详情另带「← 返回列表」在 pill 左 | 通过 | 各并排图顶栏；DOM 实测 `back="← 返回列表"` |
 | C4 | 数字口径：只上屏 Run Record/审计链已有真实字段，无记录不填 mock；页脚「演示数据」保留 | 通过 | 空态文案与「无记录时不填充 mock」注记保留；计数来自 `build_run_list`/`build_evidence_chain`/`build_pr_ci` |
 | C5 | 状态色只承载状态含义（待推送黄/待合并蓝/已合并、通过绿/已退回、失败、自审批拦截红/门禁拦截红底）；等宽字体用于 id/命令/分支/哈希 | 通过 | `dashboard.css` 状态 pill 配色 + `.mono` 字段；见并排图 |
-| C6 | 390px 移动档不破坏响应式；1280×800 并排为准 | 通过（抽查） | 响应式断点（960/640）保留并适配新表格/两栏；截图以 1280×800 为准 |
+| C6 | 390px 移动档不破坏响应式；1280×800 并排为准 | 通过（五页实测） | P1-R 修复后 390×844 逐页实测 `bodyScrollWidth == clientWidth == 390`（审批 / DeliveryRun / Run 详情 / 证据链 / PR-CI 全部 390/390）；单列布局与响应式断点（960/640）恢复；证据图 `mobile-390-*.png` |
 
 ## 1. 审批队列（`sample-warden-approvals.png`，含 dialog 展开态）
 
@@ -102,6 +110,9 @@
 - 相关回归（16 个测试文件，覆盖新增渲染回归、审批执行 UI、审批队列/详情/证据/PR-CI、路由、静态 JS/CSS、概览诚实性、鉴权、配置一致性、审计链/字段覆盖、推送审批登记与飞书推送审批）：**288 passed, 2 skipped**（12.42s）。
 - 新增渲染回归（`tests/unit/test_warden_render_regressions.py`，5 条）：`git_push/ok` 渲染 ✓ 不显示门禁拦截、`git_push/rejected` 红底门禁拦截、`git_push/failed` 渲染 ✗、HITL `delivery_payload.operator_login` 自审批判定、自审批行按钮禁用、证据事件详情含 run id/PR/证据/checks。
 - 五页 DOM 校验（无头 Chrome CDP，1280×800，隔离演示数据）：角标 3；审批页 `queueRows=3, selfRows=1, disabledBtns=2`；`.approval-gates-panel` top=617.33 / bottom=767.83，三行 bottom=689.83 / 722.83 / 754.83（均 <800）；dialog `open=true`、标题「批准合并 · run-1039」、上下文「合并 PR #128 fix/evidence-chain · checks 全绿」、`confirmDisabled=true`、`reasonRequired=true`、`tokenRequired=true`；runs pills 6/2/1/2/1、行 6、自审批行 1；详情 `tools=5, blockedTools=1, timeline=4, evidence=4, back=← 返回列表`；证据链 `files=3, events=15, prRows=2`；PR-CI `cards=3, checks=9, notes=2`。
+- 第 2 轮整改后复跑：`python -m ruff check app tests/unit/test_warden_render_regressions.py tests/unit/test_dashboard_product_surface.py` → All checks passed；`pytest` 6 个相关测试文件（渲染回归、product surface、路由、静态 JS/CSS、审批执行 UI、概览诚实性）→ **78 passed, 2 skipped**（5.82s）。
+- P1-R 390×844 DOM 实测（无头 Chrome CDP，隔离演示数据）：`approvals bodyScrollWidth/clientWidth=390/390`、`runs 390/390`、`run-detail 390/390`、`evidence 390/390`、`pr-ci 390/390`（修复前为 460/600/523/527/564）。
+- P1-E 1280×800 重拍 DOM 实测：审批页 `details.nav-group.open=true`、`maintainerLinks=9`（概览/实验台/知识库/会话/测试台/请求日志/安全合规/运维/对话）；其余四页 `open=false`；队列行按钮 `[批准推送/拒绝/证据, 批准合并/拒绝/证据, 批准推送/拒绝/证据]`，自审批行 `批准推送:disabled / 拒绝:disabled / 证据:enabled`；`.approval-gates-panel` top=617.33 / bottom=767.83（三行 bottom 689.83 / 722.83 / 754.83）；dialog `open=true / 批准合并 · run-1039 / confirmDisabled=true`。
 - 审批写动作只在隔离演示数据上验证，未触发真实推送/合并；全量 `pytest tests/unit` 与 CI 结果以 PR 检查页为准（本表不预判 CI 结论）。
 
 ## 已披露偏差（均为数据/口径差异，非版式偏离）

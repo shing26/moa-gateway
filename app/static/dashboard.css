@@ -1958,12 +1958,14 @@ textarea:disabled {
 }
 
 /* ── Warden 五页视觉对齐（展示层）───────────────────────────────── */
-.app-shell {
-  grid-template-columns: 216px minmax(0, 1fr);
-}
-.sidebar {
-  gap: 14px;
-  padding: 16px 12px 14px;
+@media (min-width: 961px) {
+  .app-shell {
+    grid-template-columns: 216px minmax(0, 1fr);
+  }
+  .sidebar {
+    gap: 14px;
+    padding: 16px 12px 14px;
+  }
 }
 .brand-mark {
   background: oklch(44% 0.11 190);
