@@ -327,6 +327,7 @@ def build_approval_queue(*, now: float | None = None) -> dict[str, Any]:
                 "approval_type_label": _APPROVAL_TYPE_LABELS[approval_type],
                 "bundle_hash": _bundle_hash(payload) or MISSING,
                 "pr_url": _pr_url(payload),
+                "branch": _branch(payload),
                 "updated_at": _updated_at(payload),
                 "push_hitl_id": str(
                     (sidecars.get(run_id) or {}).get("hitl_id") or ""
@@ -336,6 +337,18 @@ def build_approval_queue(*, now: float | None = None) -> dict[str, Any]:
                 ),
                 "has_push_sidecar": run_id in sidecars,
                 "merge": _merge_summary(payload),
+                "self_approval_blocked": _self_approval_blocked(payload),
+                "verification": (
+                    redact_value(payload.get("verification"))
+                    if isinstance(payload.get("verification"), dict)
+                    else None
+                ),
+                "evidence_count": (
+                    1
+                    + int(isinstance(payload.get("verification"), dict))
+                    + int(bool(_tool_calls(payload)))
+                    + int(isinstance(payload.get("merge"), dict))
+                ),
                 "gate": {
                     "expiry": _expiry_gate(
                         approval_type, sidecars.get(run_id), now=moment
@@ -407,9 +420,36 @@ def build_run_list(
                 "heartbeat_age_s": round(age, 1) if age is not None else None,
                 "liveness": liveness,
                 "has_audit": run_id in audit_run_ids,
+                "branch": _branch(payload),
+                "verification": redact_value(payload.get("verification"))
+                if isinstance(payload.get("verification"), dict)
+                else None,
+                "evidence_count": (
+                    1
+                    + int(isinstance(payload.get("verification"), dict))
+                    + int(bool(_tool_calls(payload)))
+                    + int(isinstance(payload.get("merge"), dict))
+                ),
+                "self_approval_blocked": _self_approval_blocked(payload),
             }
         )
     return {"runs": runs, "count": len(runs), "source_note": note}
+
+
+def _self_approval_blocked(payload: dict[str, Any]) -> bool:
+    """只读判断运行发起者与当前配置的 Web 审批人是否相同；缺字段时如实为 False。"""
+    label = str(settings.hitl_web_approver_label or "").strip().lower()
+    if not label:
+        return False
+    request = payload.get("request") if isinstance(payload.get("request"), dict) else {}
+    candidates = [
+        str(payload.get("operator_login") or ""),
+        str(request.get("operator_login") or ""),
+    ]
+    delivery = payload.get("delivery")
+    if isinstance(delivery, dict):
+        candidates.append(str(delivery.get("operator_login") or ""))
+    return any(item.strip().lower() == label for item in candidates if item)
 
 
 def _source_ref(payload: dict[str, Any]) -> str:
@@ -779,6 +819,17 @@ def _branch(payload: dict[str, Any]) -> str:
     return ""
 
 
+def _changed_file_count(payload: dict[str, Any]) -> int | None:
+    """ChangeBundle.files 的条目数；bundle 或 files 缺失时返回 None（不编造）。"""
+    bundle = payload.get("bundle")
+    if not isinstance(bundle, dict):
+        return None
+    files = bundle.get("files")
+    if not isinstance(files, (list, tuple)):
+        return None
+    return len(files)
+
+
 def _sources() -> dict[str, str]:
     return {
         "run_id/state/goal/title": "delivery_run_store 快照（settings.delivery_run_record_dir）",
@@ -826,6 +877,7 @@ def build_run_detail(run_id: str) -> dict[str, Any] | None:
         "updated_at": _updated_at(payload),
         "bundle_hash": _bundle_hash(payload) or MISSING,
         "patch_hash": _patch_hash(payload) or MISSING,
+        "changed_files": _changed_file_count(payload),
         "verification": redact_value(raw_verification) if isinstance(raw_verification, dict) else None,
         "push": redact_value(raw_push) if isinstance(raw_push, dict) else None,
         "merge": redact_value(raw_merge) if isinstance(raw_merge, dict) else None,
@@ -839,6 +891,16 @@ def build_run_detail(run_id: str) -> dict[str, Any] | None:
         ),
         "tool_calls": tool_calls,
         "tool_calls_note": "" if tool_calls else "未记录（Run Record 无逐条工具调用）",
+        "sidecar": (
+            {
+                "hitl_id": str(sidecar.get("hitl_id") or ""),
+                "created_at": _fmt_epoch(sidecar.get("created_at")),
+                "expires_at": _fmt_epoch(sidecar.get("expires_at")),
+                "expires_at_epoch": sidecar.get("expires_at"),
+            }
+            if sidecar
+            else None
+        ),
         "timeline": _timeline(
             payload,
             sidecar,
@@ -896,8 +958,27 @@ def build_evidence_chain() -> dict[str, Any]:
             "run_id": str(payload.get("run_id") or ""),
             "repo": _repo(payload),
             "state_label": _state_label(str(payload.get("state") or "")),
+            "pr_url": _pr_url(payload),
         }
         for payload in payloads[:20]
+    ]
+    pr_ci = build_pr_ci()
+    pr_ci_items = [
+        {
+            "pr_url": item["pr_url"],
+            "ci_state": item["ci_state"],
+            "merge_state": item["merge_state"],
+            "pr_ci_label": (
+                "checks 全绿 · 可合并"
+                if item["ci_state"] == "success"
+                else (
+                    f"{item['ci_state']} · {len(item['failing_checks'])} 项失败"
+                    if item["failing_checks"]
+                    else item["checks_label"]
+                )
+            ),
+        }
+        for item in pr_ci["items"][:20]
     ]
     return {
         "files": files,
@@ -907,6 +988,7 @@ def build_evidence_chain() -> dict[str, Any]:
         "event_count": len(events),
         "runs": runs,
         "run_count": len(runs),
+        "pr_ci_items": pr_ci_items,
         "verify_command": "python scripts/verify_audit_chain.py",
         "script": "scripts/verify_audit_chain.py",
         "log_dir": str(log_dir),
@@ -943,6 +1025,7 @@ def build_pr_ci() -> dict[str, Any]:
                 "pr_number": pull_request.get("number"),
                 "pr_url": str(pull_request.get("url") or ""),
                 "head_sha": str(pull_request.get("head_sha") or ""),
+                "branch": _branch(payload),
                 "ci_state": ci_state,
                 "ci_label": ci_label,
                 "failing_checks": failing,
@@ -953,6 +1036,12 @@ def build_pr_ci() -> dict[str, Any]:
                 "merged_sha": str((merge or {}).get("merged_sha") or "") or MISSING,
                 "mergeable_label": MISSING,
                 "state_label": _state_label(str(payload.get("state") or "")),
+                "evidence_count": (
+                    1
+                    + int(isinstance(payload.get("verification"), dict))
+                    + int(bool(_tool_calls(payload)))
+                    + int(bool(merge))
+                ),
                 "source": "Run Record push/merge 字段（未调用 GitHub）",
             }
         )

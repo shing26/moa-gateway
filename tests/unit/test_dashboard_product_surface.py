@@ -315,7 +315,7 @@ def test_product_nav_is_first_and_maintainer_tools_folded(run_dir, log_dir):
         assert "维护者工具" in text
         assert 'href="/dashboard/ops"' in text
         # 产品任务排在维护者分组之前（W-P1：导航名改为「审批中心」，契约 §3.2）
-        assert text.index("审批中心") < text.index("维护者工具")
+        assert text.index("审批队列") < text.index("维护者工具")
 
 
 # ── 审批队列 ─────────────────────────────────────────────────────────

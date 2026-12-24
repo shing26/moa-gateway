@@ -837,6 +837,14 @@ def _pending_liveness(item: dict) -> str:
     )
 
 
+def _sidebar_pending_count() -> int | None:
+    """侧栏审批角标：只读复用审批队列计数，失败时不影响主页面。"""
+    try:
+        return int(service.build_approval_queue().get("count", 0))
+    except Exception:  # noqa: BLE001 - 角标是附属信息，不阻断页面
+        return None
+
+
 @router.get("/dashboard/product/approvals", response_class=HTMLResponse)
 async def approvals_html(window: str = "7d") -> HTMLResponse:
     if window not in _WINDOWS:
@@ -847,21 +855,23 @@ async def approvals_html(window: str = "7d") -> HTMLResponse:
         queue = service.build_approval_queue()
     except Exception as exc:  # noqa: BLE001 - 未预期异常渲染独立错误区块，不冒充空态
         return render_shell(
-            "审批中心",
+            "审批队列",
             "product-approvals",
-            "审批需求、结果、时延与交付运行台账",
+            "待推送 / 待合并审批与门禁状态",
             approval_error_page(type(exc).__name__, redact(str(exc)), window=window),
             active_key="approvals",
         )
     for item in queue["items"]:
         item["liveness"] = _pending_liveness(item)
         item["abandonable"] = item["state"] in _ABANDONABLE_STATES
+    queue["nav_pending_count"] = queue["count"]
     return render_shell(
-        "审批中心",
+        "审批队列",
         "product-approvals",
-        "审批需求、结果、时延与交付运行台账",
+        "待推送 / 待合并审批与门禁状态",
         approval_center_page(summary, history, queue, window=window),
         active_key="approvals",
+        nav_pending_count=queue["count"],
     )
 
 
@@ -890,6 +900,7 @@ async def runs_html(
         "运行详情、验证命令与审批时间线",
         runs_page(data, filters=filters),
         active_key="runs",
+        nav_pending_count=_sidebar_pending_count(),
     )
 
 
@@ -903,13 +914,17 @@ async def run_detail_html(run_id: str) -> HTMLResponse:
             f"run_id={run_id}",
             not_found_page(run_id),
             active_key="runs",
+            back_link='<a class="btn btn-ghost btn-sm back-to-list" href="/dashboard/product/runs">← 返回列表</a>',
+            nav_pending_count=_sidebar_pending_count(),
         )
     return render_shell(
-        f"Run {run_id}",
+        "DeliveryRun 详情",
         "product-run-detail",
-        "验证命令、审批时间线与字段来源",
+        f"{run_id} · 运行详情、验证命令与审批时间线",
         run_detail_page(detail),
         active_key="runs",
+        back_link='<a class="btn btn-ghost btn-sm back-to-list" href="/dashboard/product/runs">← 返回列表</a>',
+        nav_pending_count=_sidebar_pending_count(),
     )
 
 
@@ -921,6 +936,7 @@ async def evidence_html() -> HTMLResponse:
         "审计链校验、关键事件与 Run Record 链接",
         evidence_page(service.build_evidence_chain()),
         active_key="evidence",
+        nav_pending_count=_sidebar_pending_count(),
     )
 
 
@@ -932,6 +948,7 @@ async def pr_ci_html() -> HTMLResponse:
         "PR 链接、checks 与合并就绪度",
         pr_ci_page(service.build_pr_ci()),
         active_key="pr-ci",
+        nav_pending_count=_sidebar_pending_count(),
     )
 
 

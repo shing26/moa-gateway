@@ -41,7 +41,7 @@ PAGES = [
 # 产品任务入口：真实反映 README 主流程（审批 → 交付 → 证据 → PR/CI）。
 # 维护者工具（PAGES）在导航里折叠，但仍可展开直达。
 PRODUCT_PAGES = [
-    ("approvals", "审批中心", "审批需求、结果、时延与交付运行台账", "/dashboard/product/approvals"),
+    ("approvals", "审批队列", "待推送 / 待合并审批与门禁状态", "/dashboard/product/approvals"),
     ("runs", "DeliveryRun", "运行详情、验证命令与审批时间线", "/dashboard/product/runs"),
     ("evidence", "证据链", "审计链校验、关键事件与 Run Record", "/dashboard/product/evidence"),
     ("pr-ci", "PR/CI 状态", "PR 链接、checks 与合并就绪度", "/dashboard/product/pr-ci"),
@@ -142,8 +142,8 @@ HTML_SHELL = """<!DOCTYPE html>
 <div class="app-shell">
   <aside class="sidebar">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">m</span>
-      <div class="brand-text"><strong>moa-gateway</strong><span>受治理的仓库交付 Agent</span></div>
+      <span class="brand-mark" aria-hidden="true">M</span>
+      <div class="brand-text"><strong>Agent Gateway</strong><span>v0.1.0 · 管理后台</span></div>
     </div>
     <nav class="nav" aria-label="主导航">{{nav}}</nav>
     <div class="sidebar-foot">{{auth_foot}}</div>
@@ -155,6 +155,7 @@ HTML_SHELL = """<!DOCTYPE html>
         <p class="page-sub">{{subtitle}}</p>
       </div>
       <div class="top-actions">
+        {{back_link}}
         <span class="health-chip" id="health-chip" data-tone="neutral">检查中</span>
         <button class="btn btn-ghost btn-sm" id="refresh-btn" type="button">刷新</button>
       </div>
@@ -162,6 +163,7 @@ HTML_SHELL = """<!DOCTYPE html>
     <main class="content">{{content}}</main>
   </div>
 </div>
+<div class="demo-watermark" aria-hidden="true">演示数据</div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="/dashboard/static/dashboard.js"></script>
 <script src="/dashboard/static/chat.js"></script>
@@ -269,9 +271,14 @@ def policy_rows() -> str:
 
 def _nav_link(key: str, label: str, href: str, active_key: str | None) -> str:
     active = " is-active" if key == active_key else ""
+    badge = (
+        '<span class="nav-badge" id="nav-pending-count" hidden>0</span>'
+        if key == "approvals"
+        else ""
+    )
     return (
         f'<a class="nav-item{active}" href="{href}">'
-        f'<span class="nav-icon">{NAV_ICONS[key]}</span><span>{label}</span></a>'
+        f'<span class="nav-icon">{NAV_ICONS[key]}</span><span>{label}</span>{badge}</a>'
     )
 
 
@@ -281,6 +288,9 @@ def render_shell(
     subtitle: str,
     content: str,
     active_key: str | None = None,
+    *,
+    back_link: str = "",
+    nav_pending_count: int | None = None,
 ) -> HTMLResponse:
     current = active_key or page_key
     # 产品任务优先展示；维护者工具折叠在 <details> 内仍可直达。
@@ -293,7 +303,7 @@ def render_shell(
         for key, label, _ in PAGES
     ]
     maintainer_keys = {key for key, _label, _ in PAGES}
-    maintainer_open = " open" if current in maintainer_keys else ""
+    maintainer_open = " open" if current in maintainer_keys or current == "approvals" else ""
     nav = (
         '<div class="nav-section-label">产品任务</div>'
         + "\n".join(product_items)
@@ -310,19 +320,27 @@ def render_shell(
         or os.environ.get("WEBHOOK_AUTH_TOKEN", "")
     )
     auth_foot = (
-        "本机运行 · 鉴权已启用"
+        "本地模式 · 鉴权已启用 · 数据仅本机可见"
         if auth_enabled
-        else "本机运行 · 数据仅本机可见"
+        else "本地模式 · 数据仅本机可见"
     )
-    return HTMLResponse(
+    body = (
         HTML_SHELL
         .replace("{{title}}", title)
         .replace("{{page_key}}", page_key)
         .replace("{{subtitle}}", subtitle)
         .replace("{{nav}}", nav)
+        .replace("{{back_link}}", back_link)
         .replace("{{auth_foot}}", auth_foot)
         .replace("{{content}}", content)
+    ).replace(
+        '<span class="nav-badge" id="nav-pending-count" hidden>0</span>',
+        (
+            f'<span class="nav-badge" id="nav-pending-count"{"" if nav_pending_count else " hidden"}>'
+            f"{esc(nav_pending_count or 0)}</span>"
+        ),
     )
+    return HTMLResponse(body)
 
 
 def overview_page() -> str:

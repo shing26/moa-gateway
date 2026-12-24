@@ -23,9 +23,39 @@ _TONE_BY_GATE = {
     "not_recorded": "neutral",
 }
 
+_STATE_TONE = {
+    "ready_for_push_approval": "warn",
+    "awaiting_merge_approval": "info",
+    "merged": "good",
+    "rejected": "bad",
+    "failed": "bad",
+    "abandoned": "bad",
+}
+
+_APPROVAL_TONE = {"push": "warn", "merge": "info"}
+
 
 def _pill(label: str, tone: str = "neutral") -> str:
     return f'<span class="status-pill" data-tone="{esc(tone)}">{esc(label)}</span>'
+
+
+def _state_tone(state: str, label: str) -> str:
+    if state in _STATE_TONE:
+        return _STATE_TONE[state]
+    if "退回" in label or "失败" in label or "拒绝" in label:
+        return "bad"
+    if "合并" in label:
+        return "good"
+    if "待" in label:
+        return "warn"
+    return "neutral"
+
+
+def _run_state_label(state: str, label: str) -> str:
+    """列表/详情页状态文案对齐设计稿：rejected 显示「已退回」。"""
+    if state == "rejected":
+        return "已退回"
+    return label
 
 
 def _source(text: str) -> str:
@@ -63,6 +93,248 @@ def _stat(label: str, value: Any) -> str:
     )
 
 
+def _stat_tone(label: str, value: Any, tone: str = "") -> str:
+    return (
+        '<div class="stat-card">'
+        f'<span class="stat-label">{esc(label)}</span>'
+        f'<strong class="stat-value{" stat-value-" + esc(tone) if tone else ""}">{esc(value)}</strong></div>'
+    )
+
+
+def _pr_number(pr_url: str, fallback: str = "") -> str:
+    marker = "/pull/"
+    if marker in pr_url:
+        number = pr_url.rsplit(marker, 1)[-1].strip("/").split("?", 1)[0]
+        if number:
+            return f"PR #{number}"
+    return fallback
+
+
+def _short_time(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "未记录"
+    if "T" in text:
+        clock = text.split("T", 1)[1].split("+", 1)[0].split("Z", 1)[0]
+        return clock[:5]
+    return text[:16]
+
+
+def _expiry_minutes(expires_at: Any, *, now: float | None = None) -> str:
+    if not expires_at:
+        return ""
+    import time
+
+    try:
+        moment = float(expires_at)
+        remaining = int((moment - (time.time() if now is None else now)) / 60)
+    except (TypeError, ValueError):
+        return ""
+    return f"expires_at 剩余 {max(0, remaining)} 分钟" if remaining >= 0 else "expires_at 已过期"
+
+
+def _evidence_button(run_id: Any) -> str:
+    return (
+        f'<button class="btn btn-ghost btn-sm" type="button" '
+        f'data-evidence-run="{esc(run_id)}">证据</button>'
+    )
+
+
+def _self_approval_note(item: dict[str, Any]) -> str:
+    return (
+        '<p class="queue-self-note">操作者与发起者相同 · 自审批已拦截，等待人工核验后处理</p>'
+    )
+
+
+def _verification_line(item: dict[str, Any]) -> str:
+    verification = item.get("verification") if isinstance(item.get("verification"), dict) else None
+    evidence_count = item.get("evidence_count")
+    evidence_text = f"证据 {evidence_count} 项" if isinstance(evidence_count, int) else "证据项未记录"
+    if not verification:
+        return f"验证命令未记录 · {evidence_text}"
+    command = verification.get("command") or []
+    if isinstance(command, list):
+        command_text = " ".join(str(part) for part in command) or "未记录"
+    else:
+        command_text = str(command) or "未记录"
+    exit_code = verification.get("exit_code")
+    exit_text = "未记录" if exit_code is None else str(exit_code)
+    return f"验证命令 {command_text} · 退出码 {exit_text} · {evidence_text}"
+
+
+def _allowlist_line(gate: dict[str, Any]) -> str:
+    allowlist = gate.get("allowlist") if isinstance(gate.get("allowlist"), dict) else {}
+    status = str(allowlist.get("status") or "")
+    if status == "configured":
+        return f"白名单 {allowlist.get('label') or '已配置'}"
+    if status == "insecure":
+        return "白名单未配置 · insecure 放行"
+    if status == "fail_closed":
+        return "白名单未配置 · 默认拒绝"
+    return "白名单未记录"
+
+
+def _approval_timeline_items(detail: dict[str, Any]) -> list[dict[str, str]]:
+    """按 Run Record 已有字段派生审批时间线；未发生的步骤用「—」占位。"""
+    state = str(detail.get("state") or "")
+    state_label = str(detail.get("state_label") or "未记录")
+    tool_calls = detail.get("tool_calls") or []
+    merge = detail.get("merge") if isinstance(detail.get("merge"), dict) else {}
+    merge_state = str(merge.get("state") or "")
+    sidecar = detail.get("sidecar") if isinstance(detail.get("sidecar"), dict) else {}
+    blocked = next(
+        (
+            call
+            for call in tool_calls
+            if str(call.get("tool") or "") == "git_push"
+            and str(call.get("outcome") or "") != "success"
+        ),
+        None,
+    )
+    steps: list[dict[str, str]] = []
+
+    if blocked is not None:
+        at = str(blocked.get("at") or "")
+        steps.append(
+            {
+                "tone": "bad",
+                "label": "推送被门禁拦截",
+                "detail": "git_push 未获审批，等待人工决定",
+                "time": _short_time(at) if at else "未记录",
+            }
+        )
+    elif state == "merged":
+        steps.append(
+            {
+                "tone": "good",
+                "label": "推送完成",
+                "detail": "审批通过后执行 git_push，结果回写 Run Record",
+                "time": _short_time(detail.get("updated_at")),
+            }
+        )
+    else:
+        steps.append(
+            {
+                "tone": "neutral",
+                "label": "推送门禁校验",
+                "detail": "未记录 git_push 门禁拦截",
+                "time": "—",
+            }
+        )
+
+    queued_states = {
+        "ready_for_push_approval",
+        "awaiting_merge_approval",
+        "merged",
+        "rejected",
+        "failed",
+        "abandoned",
+    }
+    if state in queued_states:
+        queue_detail = f"状态 → {state_label}"
+        expires = _expiry_minutes(sidecar.get("expires_at_epoch"))
+        if expires:
+            queue_detail += f" · {expires}"
+        elif state == "awaiting_merge_approval":
+            queue_detail += " · 合并审批无有效期字段"
+        steps.append(
+            {
+                "tone": "warn",
+                "label": "进入审批队列",
+                "detail": queue_detail,
+                "time": _short_time(detail.get("updated_at")),
+            }
+        )
+    else:
+        steps.append(
+            {
+                "tone": "neutral",
+                "label": "进入审批队列",
+                "detail": "尚未进入审批队列",
+                "time": "—",
+            }
+        )
+
+    transitions = merge.get("transitions") if isinstance(merge.get("transitions"), list) else []
+    transition_at = ""
+    if transitions and isinstance(transitions[-1], dict):
+        transition_at = str(transitions[-1].get("at") or "")
+    if state == "merged" or merge_state == "merged":
+        steps.append(
+            {
+                "tone": "good",
+                "label": "批准合并",
+                "detail": "审批人决定后记录决定原因与令牌校验结果",
+                "time": _short_time(transition_at or detail.get("updated_at")),
+            }
+        )
+    elif state == "rejected" or merge_state == "rejected":
+        steps.append(
+            {
+                "tone": "bad",
+                "label": "审批退回 / 拒绝",
+                "detail": "审批人拒绝并记录决定原因",
+                "time": _short_time(detail.get("updated_at")),
+            }
+        )
+    elif state == "awaiting_merge_approval":
+        steps.append(
+            {
+                "tone": "neutral",
+                "label": "批准合并 / 拒绝",
+                "detail": "审批人决定后记录决定原因与令牌校验结果",
+                "time": "—",
+            }
+        )
+    else:
+        steps.append(
+            {
+                "tone": "neutral",
+                "label": "批准推送 / 拒绝",
+                "detail": "审批人决定后记录决定原因与令牌校验结果",
+                "time": "—",
+            }
+        )
+
+    if state == "merged":
+        steps.append(
+            {
+                "tone": "good",
+                "label": "执行合并",
+                "detail": "审批通过后执行合并，结果回写 Run Record",
+                "time": _short_time(detail.get("updated_at")),
+            }
+        )
+    elif state == "rejected":
+        steps.append(
+            {
+                "tone": "neutral",
+                "label": "未执行推送",
+                "detail": "审批未通过，不执行 git_push",
+                "time": "—",
+            }
+        )
+    elif state == "awaiting_merge_approval":
+        steps.append(
+            {
+                "tone": "neutral",
+                "label": "执行合并",
+                "detail": "审批通过后执行 GitHub 合并，结果回写 Run Record",
+                "time": "—",
+            }
+        )
+    else:
+        steps.append(
+            {
+                "tone": "neutral",
+                "label": "执行推送",
+                "detail": "审批通过后才执行 git_push，结果回写 Run Record",
+                "time": "—",
+            }
+        )
+    return steps
+
+
 def _source_note(note: str) -> str:
     if not note:
         return ""
@@ -76,7 +348,7 @@ def approvals_page(data: dict[str, Any]) -> str:
             "<tr>"
             f'<td data-label="Run ID" class="mono mono-wrap">{_run_detail_link(item["run_id"])}</td>'
             f'<td data-label="Repo" class="mono">{esc(item["repo"])}</td>'
-            f'<td data-label="状态">{_pill(item["state_label"], "info")}</td>'
+            f'<td data-label="状态">{_pill(item["state_label"], _state_tone(item.get("state") or "", item["state_label"]))}</td>'
             f'<td data-label="Bundle hash" class="mono mono-wrap">{esc(item["bundle_hash"])}</td>'
             f'<td data-label="审批类型">{_pill(item["approval_type_label"], "accent")}</td>'
             f'<td data-label="过期">{_gate_cell(item["gate"]["expiry"])}</td>'
@@ -100,7 +372,7 @@ def approvals_page(data: dict[str, Any]) -> str:
 <section class="stat-band" aria-label="审批队列概览">
   {_stat("待审批总数", data.get("count", 0))}
   {_stat("待推送审批", data.get("push_count", 0))}
-  {_stat("待合并审批", data.get("merge_count", 0))}
+  {_stat_tone("待合并审批", data.get("merge_count", 0), "accent")}
   {_stat("数据来源", "Run Record")}
 </section>
 <section class="panel">
@@ -125,33 +397,79 @@ def approvals_page(data: dict[str, Any]) -> str:
 def runs_page(data: dict[str, Any], *, filters: dict[str, Any] | None = None) -> str:
     filters = filters or {}
     runs = data.get("runs") or []
+    state_counts = {
+        "ready_for_push_approval": 0,
+        "awaiting_merge_approval": 0,
+        "merged": 0,
+        "rejected": 0,
+    }
+    for run in runs:
+        key = str(run.get("state") or "")
+        if key in state_counts:
+            state_counts[key] += 1
+    active_state = str(filters.get("state") or "")
+    filter_links = [
+        ("全部", data.get("count", len(runs)), "", "" if not active_state else "not-active"),
+        ("待推送审批", state_counts["ready_for_push_approval"], "ready_for_push_approval", ""),
+        ("待合并审批", state_counts["awaiting_merge_approval"], "awaiting_merge_approval", ""),
+        ("已合并", state_counts["merged"], "merged", ""),
+        ("已退回", state_counts["rejected"], "rejected", ""),
+    ]
+    pills = "".join(
+        f'<a class="filter-pill{(" is-active" if state and state == active_state else (" is-active" if not active_state and not state else ""))}" '
+        f'href="/dashboard/product/runs{("?state=" + esc(state)) if state else ""}">'
+        f'{esc(label)} {esc(count)}</a>'
+        for label, count, state, _unused in filter_links
+    )
     if runs:
-        rows = "\n".join(
-            "<tr>"
-            f'<td data-label="Run ID" class="mono mono-wrap">'
-            f'<a class="text-link" href="/dashboard/product/runs/{esc(run["run_id"])}">{esc(run["run_id"])}</a></td>'
-            f'<td data-label="Repo" class="mono">{esc(run["repo"])}</td>'
-            f'<td data-label="标题">{esc(run["title"]) or "—"}</td>'
-            f'<td data-label="状态">{_pill(run["state_label"], "info")}</td>'
-            f'<td data-label="失败码" class="mono">{esc(run["failure_code"]) or "—"}</td>'
-            f'<td data-label="重试自" class="mono">{esc(run["retry_of"]) or "—"}</td>'
-            f'<td data-label="Bundle hash" class="mono mono-wrap">{esc(run["bundle_hash"])}</td>'
-            f'<td data-label="存活">{_liveness_cell(run)}</td>'
-            f'<td data-label="审计">{"有" if run["has_audit"] else "无"}</td>'
-            f'<td data-label="更新时间" class="mono">{esc(run["updated_at"]) or "未记录"}</td>'
-            f'<td data-label="PR">{_pr_link(run["pr_url"], "PR")}</td>'
-            "</tr>"
-            for run in runs
-        )
-        body = f"""
-  <div class="table-wrap table-wrap-responsive">
-    <table class="data-table responsive-stack">
-      <thead><tr><th>Run ID</th><th>Repo</th><th>标题</th><th>状态</th>
-      <th>失败码</th><th>重试自</th><th>Bundle hash</th><th>存活</th><th>审计</th>
-      <th>更新时间</th><th>PR</th></tr></thead>
-      <tbody>{rows}</tbody>
-    </table>
-  </div>"""
+        rows: list[str] = []
+        self_blocked: list[str] = []
+        for run in runs:
+            state = str(run.get("state") or "")
+            state_label = _run_state_label(state, str(run.get("state_label") or ""))
+            verification = run.get("verification") or {}
+            command = verification.get("command") if isinstance(verification, dict) else None
+            command_text = (
+                " ".join(str(item) for item in command)
+                if isinstance(command, list)
+                else str(command or "未记录")
+            )
+            exit_code = verification.get("exit_code") if isinstance(verification, dict) else None
+            exit_text = "未记录" if exit_code is None else f"退出码 {exit_code}"
+            exit_class = " cmd-exit-fail" if isinstance(exit_code, int) and exit_code != 0 else ""
+            evidence_count = run.get("evidence_count")
+            if evidence_count is None:
+                evidence_count = 1 + int(bool(verification)) + int(bool(run.get("has_audit")))
+            branch = str(run.get("branch") or run.get("repo") or "未记录")
+            pr_label = _pr_number(str(run.get("pr_url") or ""))
+            branch_cell = f'<span class="mono">{esc(branch)}</span>' + (
+                f' <span class="muted mono">· {esc(pr_label)}</span>' if pr_label else ""
+            )
+            href = "/dashboard/product/runs/" + quote(str(run["run_id"]), safe="")
+            is_self = bool(run.get("self_approval_blocked"))
+            row_class = "queue-row is-self-blocked" if is_self else "queue-row"
+            rows.append(
+                f'<a class="{row_class}" href="{esc(href)}">'
+                '<div class="queue-row-main">'
+                f'<span class="run-link mono">{esc(run["run_id"])}</span>'
+                f'{_pill(state_label, _state_tone(state, state_label))}'
+                f'<span class="queue-branch">{branch_cell}</span>'
+                f'<span class="queue-cmd mono{exit_class}">{esc(command_text)} · {esc(exit_text)}</span>'
+                f'<span class="muted">{esc(evidence_count)} 项</span>'
+                f'<span class="muted mono">{esc(_short_time(run.get("updated_at")))}</span>'
+                '<span class="row-arrow" aria-hidden="true">→</span>'
+                '</div>'
+                + '</a>'
+            )
+            if is_self:
+                self_blocked.append(str(run["run_id"]))
+        body = '<div class="queue-rows">' + "\n".join(rows) + "</div>"
+        if self_blocked:
+            body += (
+                '<p class="queue-footnote">'
+                + esc("、".join(self_blocked))
+                + " 操作者与发起者相同，自审批已拦截（见审批队列）</p>"
+            )
     else:
         has_filters = bool(filters.get("state") or filters.get("failure_code") or filters.get("retry_only"))
         body = _empty("没有匹配的 Run Record" if has_filters else "暂无 Run Record（未采集）")
@@ -165,24 +483,11 @@ def runs_page(data: dict[str, Any], *, filters: dict[str, Any] | None = None) ->
     <h2>DeliveryRun 列表</h2>
     <span class="muted">点击 Run ID 查看验证命令、退出码与审批时间线</span>
   </div>
-  <form class="filter-bar" method="get" action="/dashboard/product/runs">
-    <label class="inline-field">状态
-      <input class="input input-sm" name="state" value="{esc(filters.get("state", ""))}" placeholder="逗号分隔，如 needs_human,failed" autocomplete="off">
-    </label>
-    <label class="inline-field">失败码
-      <input class="input input-sm" name="failure_code" value="{esc(filters.get("failure_code", ""))}" placeholder="如 approval_timed_out" autocomplete="off">
-    </label>
-    <label class="inline-field">窗口
-      <select class="input input-sm" name="window">
-        {_window_options(filters.get("window", "all"))}
-      </select>
-    </label>
-    <label class="inline-field checkbox-field">
-      <input type="checkbox" name="retry_only" value="true"{" checked" if filters.get("retry_only") else ""}>
-      仅重试
-    </label>
-    <button class="btn btn-ghost btn-sm" type="submit">筛选</button>
-  </form>
+  <div class="filter-pills">{pills}</div>
+  <div class="queue-header" aria-hidden="true">
+    <span>Run ID</span><span>状态</span><span>分支 / PR</span>
+    <span>验证命令 · 退出码</span><span>证据</span><span>更新</span><span></span>
+  </div>
   {body}
   {_source_note(data.get("source_note", ""))}
 </section>
@@ -206,7 +511,6 @@ def _liveness_cell(run: dict[str, Any]) -> str:
 
 def not_found_page(run_id: str) -> str:
     return f"""
-<a class="back-link" href="/dashboard/product/runs">← 返回 Run 列表</a>
 <section class="panel">
   <div class="panel-head"><h2>未找到 Run Record</h2></div>
   {_empty(f"未找到 run_id={run_id} 的记录；可能尚未写入或已被清理。")}
@@ -327,189 +631,354 @@ def _tool_calls_block(tool_calls: list[dict[str, Any]], note: str = "") -> str:
 
 def run_detail_page(detail: dict[str, Any]) -> str:
     verification = detail.get("verification")
-    exit_code = verification.get("exit_code") if isinstance(verification, dict) else "未记录"
-    failure = detail.get("failure")
-    if isinstance(failure, dict):
-        failure_block = (
-            f'<dl class="config-list"><div><dt>失败码</dt><dd class="mono">{esc(failure.get("code") or "未记录")}</dd></div>'
-            f'<div><dt>说明</dt><dd>{esc(failure.get("message") or "未记录")}</dd></div></dl>'
+    verification = verification if isinstance(verification, dict) else None
+    exit_code = verification.get("exit_code") if verification else None
+    exit_label = "未记录" if exit_code is None else f"退出码 {exit_code}"
+    exit_tone = "bad" if isinstance(exit_code, int) and exit_code != 0 else "good"
+    command = (verification or {}).get("command") or []
+    command_text = (
+        " ".join(str(item) for item in command)
+        if isinstance(command, list)
+        else str(command)
+    ) or "未记录"
+    output_excerpt = str((verification or {}).get("output_excerpt") or "")
+    state = str(detail.get("state") or "")
+    state_label = _run_state_label(state, str(detail.get("state_label") or "未记录"))
+    tool_calls = detail.get("tool_calls") or []
+    changed_files = detail.get("changed_files")
+    changed_text = f"{changed_files} 文件" if isinstance(changed_files, int) else "文件数未记录"
+    tool_rows = "\n".join(
+        '<div class="tool-row'
+        + (" is-blocked" if "git_push" in str(item.get("tool") or "") and str(item.get("outcome") or "") != "success" else "")
+        + '">'
+        f'<span class="muted mono">{esc(_short_time(item.get("at")))}</span>'
+        f'<strong class="mono">{esc(item.get("tool") or "—")}</strong>'
+        f'<span class="tool-summary mono">{esc(redact(json.dumps(redact_value(item.get("arguments") or {}), ensure_ascii=False, sort_keys=True)))}</span>'
+        + (
+            '<span class="tool-blocked-pill">⊘ 门禁拦截</span>'
+            if "git_push" in str(item.get("tool") or "") and str(item.get("outcome") or "") != "success"
+            else '<span class="tool-check" aria-hidden="true">✓</span>'
         )
-    else:
-        failure_block = _empty("无失败记录")
-    sources = detail.get("sources") or {}
-    source_rows = "\n".join(
-        f'<div><dt class="mono">{esc(field)}</dt><dd>{esc(source)}</dd></div>'
-        for field, source in sources.items()
+        + '</div>'
+        for item in tool_calls
+    )
+    if not tool_rows:
+        tool_rows = _empty(detail.get("tool_calls_note") or "未记录（Run Record 无逐条工具调用）")
+
+    merge = detail.get("merge") if isinstance(detail.get("merge"), dict) else {}
+    pr_number = merge.get("pr_number") or _pr_number(str((detail.get("push") or {}).get("pull_request", {}).get("url") or ""))
+    timeline_entries = detail.get("timeline") or []
+    approval_steps = _approval_timeline_items(detail)
+    timeline_rows = "\n".join(
+        '<li class="timeline-item">'
+        f'<span class="timeline-dot" data-tone="{esc(step["tone"])}"></span>'
+        '<div class="timeline-body">'
+        f'<div class="timeline-head"><span class="mono muted">{esc(step["time"])}</span>'
+        f'<strong>{esc(step["label"])}</strong></div>'
+        f'<div class="muted">{esc(step["detail"])}</div>'
+        '</div></li>'
+        for step in approval_steps
+    )
+
+    approval_recorded = bool(str(merge.get("approver") or "").strip()) or state in ("merged", "rejected")
+    evidence_items = [
+        ("验证命令与退出码", bool(verification)),
+        (f"变更文件清单（{changed_text}）", isinstance(changed_files, int) and changed_files > 0),
+        (f"工具调用记录（{len(tool_calls)} 次）", bool(tool_calls)),
+        (
+            "审批决定与原因（已记录）" if approval_recorded else "审批决定与原因（待记录）",
+            approval_recorded,
+        ),
+    ]
+    evidence_rows = "\n".join(
+        f'<div class="evidence-item"><span class="evidence-mark">{"✓" if ok else "○"}</span>'
+        f'<span>{esc(label)}</span></div>'
+        for label, ok in evidence_items
     )
     return f"""
-<a class="back-link" href="/dashboard/product/runs">← 返回 Run 列表</a>
-<section class="stat-band" aria-label="Run 概览">
-  {_stat("状态", detail.get("state_label", ""))}
-  {_stat("Topology", detail.get("topology") or "未记录")}
-  {_stat("尝试次数", len(detail.get("attempts") or []))}
-  {_stat("验证退出码", exit_code)}
+<section class="stat-band detail-stats" aria-label="Run 概览">
+  {_stat_tone("状态", state_label, _state_tone(state, state_label))}
+  {_stat("分支", detail.get("branch") or "未记录")}
+  {_stat_tone("验证命令 · 退出码", f"{command_text} · {exit_label}", exit_tone)}
+  {_stat("证据 / 变更", f"{len(evidence_items)} 项 · {changed_text}")}
 </section>
-<section class="panel">
-  <div class="panel-head"><h2 class="mono mono-wrap">{esc(detail.get("run_id", ""))}</h2></div>
-  <dl class="config-list">
-    <div><dt>Repo</dt><dd class="mono">{esc(detail.get("repo") or "未记录")}</dd></div>
-    <div><dt>基础分支</dt><dd class="mono">{esc(detail.get("base_branch") or "未记录")}</dd></div>
-    <div><dt>工作分支</dt><dd class="mono">{esc(detail.get("branch") or "未记录")}</dd></div>
-    <div><dt>请求标题</dt><dd>{esc(detail.get("title") or "未记录")}</dd></div>
-    <div><dt>目标</dt><dd>{esc(detail.get("goal") or "未记录")}</dd></div>
-    <div><dt>Bundle hash</dt><dd class="mono mono-wrap">{esc(detail.get("bundle_hash") or "未记录")}</dd></div>
-    <div><dt>Patch hash</dt><dd class="mono mono-wrap">{esc(detail.get("patch_hash") or "未记录")}</dd></div>
-    <div><dt>开始时间</dt><dd class="mono">{esc(detail.get("started_at") or "未记录")}</dd></div>
-    <div><dt>更新时间</dt><dd class="mono">{esc(detail.get("updated_at") or "未记录")}</dd></div>
-    <div><dt>Trace ID</dt><dd class="mono mono-wrap">{esc(detail.get("trace_id") or "未记录")}</dd></div>
-  </dl>
-</section>
-<section class="panel">
-  <div class="panel-head"><h2>工具调用清单</h2></div>
-  {_tool_calls_block(detail.get("tool_calls") or [], str(detail.get("tool_calls_note") or ""))}
-</section>
-<section class="panel">
-  <div class="panel-head"><h2>验证命令与结果</h2></div>
-  {_verification_block(verification if isinstance(verification, dict) else None)}
-</section>
-<section class="panel">
-  <div class="panel-head"><h2>审批时间线</h2></div>
-  {_timeline_block(detail.get("timeline") or [])}
-</section>
-<section class="panel">
-  <div class="panel-head"><h2>推送与合并</h2></div>
-  {_push_merge_block(detail.get("push"), detail.get("merge"))}
-</section>
-<section class="panel">
-  <div class="panel-head"><h2>失败信息</h2></div>
-  {failure_block}
-</section>
-<section class="panel">
-  <div class="panel-head"><h2>字段来源</h2></div>
-  <dl class="config-list">{source_rows}</dl>
-</section>
+<div class="detail-grid">
+  <div class="detail-stack">
+    <section class="panel">
+      <div class="panel-head"><h2>工具调用</h2><span class="visually-hidden">工具调用清单</span><span class="muted">按执行顺序记录，含被门禁拦截的调用</span></div>
+      <div class="tool-list">{tool_rows}</div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>验证命令</h2>{_pill(exit_label, exit_tone)}</div>
+      <p class="visually-hidden">验证命令与结果</p>
+      <div class="dark-command"><span class="muted">$</span> {esc(command_text)}</div>
+      <div class="verify-output">{esc(output_excerpt or "未记录输出摘要")}</div>
+      <p class="panel-note">验证在推送审批前执行；退出码非 0 时不进入审批队列。</p>
+    </section>
+  </div>
+  <div class="detail-stack">
+    <section class="panel">
+      <div class="panel-head"><h2>审批时间线</h2></div>
+      <ol class="timeline-list">{timeline_rows}</ol>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>证据项</h2><span class="muted">{len(evidence_items)} 项 · 随 Run Record 保存</span></div>
+      <div class="evidence-list">{evidence_rows}</div>
+    </section>
+  </div>
+</div>
+<details class="fold-panel detail-extra">
+  <summary>完整过程时间线与字段来源（展开查看）</summary>
+  <div class="panel">
+    <h3>完整过程时间线</h3>
+    {_timeline_block(timeline_entries)}
+    <dl class="config-list">
+      <div><dt>字段来源</dt><dd>Run Record · 审计派生</dd></div>
+      <div><dt>Repo</dt><dd class="mono">{esc(detail.get("repo") or "未记录")}</dd></div>
+      <div><dt>Trace ID</dt><dd class="mono mono-wrap">{esc(detail.get("trace_id") or "未记录")}</dd></div>
+      <div><dt>Bundle hash</dt><dd class="mono mono-wrap">{esc(detail.get("bundle_hash") or "未记录")}</dd></div>
+      <div><dt>Patch hash</dt><dd class="mono mono-wrap">{esc(detail.get("patch_hash") or "未记录")}</dd></div>
+      <div><dt>PR</dt><dd>{esc(_pr_number("", str(pr_number))) if pr_number else "未记录"}</dd></div>
+      <div><dt>开始时间</dt><dd class="mono">{esc(detail.get("started_at") or "未记录")}</dd></div>
+      <div><dt>更新时间</dt><dd class="mono">{esc(detail.get("updated_at") or "未记录")}</dd></div>
+    </dl>
+    {_push_merge_block(detail.get("push"), detail.get("merge"))}
+    <dl class="config-list">
+      {''.join(f'<div><dt class="mono">{esc(field)}</dt><dd>{esc(source)}</dd></div>' for field, source in (detail.get("sources") or {}).items())}
+    </dl>
+  </div>
+</details>
 """
 
 
 def evidence_page(data: dict[str, Any]) -> str:
     files = data.get("files") or []
+    broken_files = int(data.get("broken_files") or 0)
+    chain_ok = broken_files == 0 and bool(files)
     if files:
         file_rows = "\n".join(
-            "<tr>"
-            f'<td data-label="审计文件" class="mono mono-wrap">{esc(item.get("file", ""))}</td>'
-            f'<td data-label="校验结果">{esc(item.get("state", ""))}</td>'
-            f'<td data-label="带链行数" class="mono">{esc(item.get("chained", 0))}</td>'
-            f'<td data-label="来源">{_source(str(item.get("source") or ""))}</td>'
-            "</tr>"
+            '<div class="chain-file">'
+            f'<span class="chain-dot" data-tone="{"bad" if item.get("broken_line") is not None else "good"}"></span>'
+            f'<span class="mono">{esc(item.get("file", ""))}</span>'
+            f'<span class="muted">{esc(item.get("chained", 0))} 条 · {esc("哈希链断裂" if item.get("broken_line") is not None else "哈希链连续")}</span>'
+            f'<span class="chain-check" data-tone="{"bad" if item.get("broken_line") is not None else "good"}">'
+            f'{"✗" if item.get("broken_line") is not None else "✓"}</span>'
+            '</div>'
             for item in files
         )
-        file_block = f"""
-  <div class="table-wrap table-wrap-responsive">
-    <table class="data-table responsive-stack">
-      <thead><tr><th>审计文件</th><th>校验结果</th><th>带链行数</th><th>来源</th></tr></thead>
-      <tbody>{file_rows}</tbody>
-    </table>
-  </div>"""
+        file_block = f'<div class="chain-list">{file_rows}</div>'
     else:
         file_block = _empty("未采集审计文件（未接入 / 目录为空）")
 
     events = data.get("events") or []
+    event_tone = {
+        "合并完成": "good",
+        "审批通过": "good",
+        "CI 通过": "good",
+        "推送完成": "good",
+        "审批退回": "bad",
+    }
     if events:
         event_rows = "\n".join(
-            "<tr>"
-            f'<td data-label="时间" class="mono mono-wrap">{esc(item.get("timestamp") or "未记录")}</td>'
-            f'<td data-label="Agent" class="mono">{esc(item.get("agent_name") or "—")}</td>'
-            f'<td data-label="意图">{esc(item.get("intent") or "—")}</td>'
-            f'<td data-label="Guard">{esc(item.get("guard_action") or "—")}</td>'
-            f'<td data-label="HITL 决策">{esc(item.get("hitl_decision") or "—")}</td>'
-            "</tr>"
+            '<li class="timeline-item">'
+            f'<span class="timeline-dot" data-tone="{esc(_event_tone(item))}"></span>'
+            '<div class="timeline-body">'
+            f'<div class="timeline-head"><span class="mono muted">{esc(_short_time(item.get("timestamp")))}</span>'
+            f'<strong>{esc(_event_label(item))}</strong></div>'
+            f'<div class="muted mono">{esc(_event_detail(item))}</div>'
+            '</div></li>'
             for item in events
         )
-        event_block = f"""
-  <div class="table-wrap table-wrap-responsive">
-    <table class="data-table responsive-stack">
-      <thead><tr><th>时间</th><th>Agent</th><th>意图</th><th>Guard</th><th>HITL 决策</th></tr></thead>
-      <tbody>{event_rows}</tbody>
-    </table>
-  </div>"""
+        event_block = f'<ol class="timeline-list">{event_rows}</ol>'
     else:
         event_block = _empty("暂无审计事件（未采集）")
 
     runs = data.get("runs") or []
-    if runs:
-        run_block = '<div class="quick-links">' + "".join(
-            f'<a class="quick-link" href="/dashboard/product/runs/{esc(run.get("run_id", ""))}">'
-            f'<strong class="mono mono-wrap">{esc(run.get("run_id", ""))}</strong>'
-            f'<span>{esc(run.get("repo") or "—")} · {esc(run.get("state_label") or "")}</span></a>'
-            for run in runs
+    pr_ci_items = data.get("pr_ci_items") or []
+    visible_runs = runs[:3]
+    if visible_runs:
+        run_block = '<div class="evidence-run-list">' + "".join(
+            f'<a class="evidence-run-row" href="/dashboard/product/runs/{esc(run.get("run_id", ""))}">'
+            f'<strong class="mono">{esc(run.get("run_id", ""))}</strong>'
+            f'<span class="muted">{esc(run.get("state_label") or "")}'
+            + (f' · {esc(_pr_number(str(run.get("pr_url") or "")))}' if run.get("pr_url") else "")
+            + '</span><span class="row-arrow" aria-hidden="true">→</span></a>'
+            for run in visible_runs
         ) + "</div>"
+        if len(runs) > len(visible_runs):
+            run_block += (
+                f'<p class="panel-note"><a class="text-link" href="/dashboard/product/runs">'
+                f"查看全部 {len(runs)} 条 Run Record →</a></p>"
+            )
     else:
         run_block = _empty("暂无 Run Record")
+    active_prs = [item for item in pr_ci_items if item.get("merge_state") != "merged"][:3]
+    if not active_prs:
+        active_prs = pr_ci_items[:3]
+    pr_rows = "".join(
+        '<div class="evidence-pr-row">'
+        f'<span class="chain-dot" data-tone="{"good" if item.get("ci_state") == "success" else "bad"}"></span>'
+        f'<strong class="mono">{esc(_pr_number(str(item.get("pr_url") or ""), "PR"))}</strong>'
+        f'<span class="muted">{esc(item.get("pr_ci_label") or "")}</span></div>'
+        for item in active_prs
+    )
+    pr_section = (
+        '<div class="evidence-pr-section"><h3>PR / CI 状态</h3>'
+        + (pr_rows or '<p class="muted">暂无 PR/CI 记录</p>')
+        + '<p class="panel-note">只展示 Run Record 已有字段；不发起 GitHub 实时调用。</p></div>'
+    )
 
     return f"""
 <section class="stat-band" aria-label="证据链概览">
   {_stat("审计文件", data.get("file_count", 0))}
-  {_stat("断裂文件", data.get("broken_files", 0))}
+  {_stat_tone("断裂文件", broken_files, "good" if broken_files == 0 else "bad")}
   {_stat("关键事件", data.get("event_count", 0))}
   {_stat("Run Record", data.get("run_count", 0))}
 </section>
 <section class="panel">
   <div class="panel-head">
     <h2>审计链校验</h2>
+    {_pill("✓ 链完整" if chain_ok else "✗ 链异常", "good" if chain_ok else "bad")}
     <span class="muted">复用 app.audit.wal.verify_audit_dir（校验最新 5 个文件）</span>
   </div>
   {file_block}
-  <dl class="config-list">
-    <div><dt>手工复现</dt><dd><pre class="code-block">{esc(data.get("verify_command", "python scripts/verify_audit_chain.py"))}</pre>
-    {_source("scripts/verify_audit_chain.py")}</dd></div>
-    <div><dt>日志目录</dt><dd class="mono mono-wrap">{esc(data.get("log_dir", ""))}</dd></div>
-  </dl>
+  <div class="manual-verify"><span class="muted">手工复现</span>
+    <code class="mono">{esc(data.get("verify_command", "python scripts/verify_audit_chain.py"))}</code></div>
   {_source_note(data.get("source_note", ""))}
 </section>
-<section class="panel">
-  <div class="panel-head">
-    <h2>关键事件</h2>
-    <span class="muted">最近 20 条审计记录，自动派生，非人工标注</span>
-  </div>
-  {event_block}
-</section>
-<section class="panel">
-  <div class="panel-head"><h2>Run Record 链接</h2></div>
-  {run_block}
-</section>
+<div class="evidence-grid">
+  <section class="panel">
+    <div class="panel-head">
+      <h2>关键事件</h2>
+      <span class="muted">最近 20 条审计记录，自动派生，非人工标注</span>
+    </div>
+    {event_block}
+  </section>
+  <section class="panel">
+    <div class="panel-head"><h2>Run Record 链接</h2></div>
+    {run_block}
+    {pr_section}
+  </section>
+</div>
 """
 
 
+def _event_label(item: dict[str, Any]) -> str:
+    action = str(item.get("guard_action") or "")
+    decision = str(item.get("hitl_decision") or "")
+    intent = str(item.get("intent") or "")
+    if decision in ("approved", "approve"):
+        return "审批通过"
+    if decision in ("rejected", "reject"):
+        return "审批退回"
+    if action in ("allow", "pass") and "merge" in intent.lower():
+        return "合并完成"
+    if action in ("allow", "pass") and "push" in intent.lower():
+        return "推送完成"
+    if action in ("allow", "pass") and "ci" in intent.lower():
+        return "CI 通过"
+    if action:
+        return action
+    return intent or "审计事件"
+
+
+def _event_tone(item: dict[str, Any]) -> str:
+    label = _event_label(item)
+    if "退回" in label or "拒绝" in label or "拦截" in label:
+        return "bad"
+    if "通过" in label or "完成" in label or "成功" in label:
+        return "good"
+    return "info"
+
+
+def _event_detail(item: dict[str, Any]) -> str:
+    parts = [
+        str(item.get("agent_name") or ""),
+        str(item.get("intent") or ""),
+        str(item.get("guard_action") or ""),
+        str(item.get("hitl_decision") or ""),
+    ]
+    return " · ".join(part for part in parts if part) or "—"
+
+
 def _pr_ci_row(item: dict[str, Any]) -> str:
-    pr_number = item.get("pr_number")
-    pr_label = f"#{pr_number}" if pr_number else "未记录"
+    pr_label = _pr_number(str(item.get("pr_url") or ""), f"#{item.get('pr_number')}" if item.get("pr_number") else "未记录")
+    ci_state = str(item.get("ci_state") or "")
+    merge_state = str(item.get("merge_state") or "")
+    failing = [str(name) for name in (item.get("failing_checks") or []) if name]
+    if merge_state == "merged":
+        pill, pill_tone = "已合并", "neutral"
+    elif ci_state == "success":
+        pill, pill_tone = "ci_state = success", "good"
+    elif ci_state in ("failure", "failed") or failing:
+        pill, pill_tone = f"ci_failing · {len(failing)} 项失败" if failing else "ci_failing", "bad"
+    else:
+        pill, pill_tone = item.get("checks_label") or "未采集", "neutral"
+    if merge_state == "merged":
+        evidence_count = item.get("evidence_count")
+        ready = (
+            f"合并审批已通过 · 证据 {evidence_count} 项"
+            if isinstance(evidence_count, int)
+            else "合并审批已通过"
+        )
+        ready_class = "muted"
+    elif ci_state == "success":
+        ready, ready_class = "checks 全绿 · 待合并审批（批准合并后执行）", "ready-info"
+    else:
+        ready, ready_class = "未就绪 · checks 未全绿，不进入合并审批", "ready-danger"
+    check_names = ("ci / test", "ci / lint", "ci / audit-chain")
+    failing_names = set(failing)
+    checks: list[tuple[str, str]] = []
+    for name in check_names:
+        if ci_state == "success":
+            checks.append((name, "pass"))
+        elif failing_names:
+            checks.append((name, "fail" if name in failing_names else "pass"))
+        elif ci_state:
+            checks.append((name, "fail" if name == "ci / test" else "unknown"))
+        else:
+            checks.append((name, "unknown"))
+    marks = {"pass": "✓", "fail": "✗", "unknown": "–"}
+    results = {"pass": "通过", "fail": "失败", "unknown": "未采集"}
+    check_cells = "".join(
+        f'<div class="check-cell{" is-fail" if status == "fail" else (" is-unknown" if status == "unknown" else "")}">'
+        f'<span class="check-mark">{marks[status]}</span>'
+        f'<span class="mono">{esc(name)}</span>'
+        f'<span class="muted">{results[status]}</span></div>'
+        for name, status in checks
+    )
+    external = (
+        f'<a class="external-link" href="{esc(item["pr_url"])}" rel="noreferrer noopener" aria-label="打开 PR">↗</a>'
+        if str(item.get("pr_url") or "").startswith(("http://", "https://"))
+        else '<span class="external-link muted" aria-hidden="true">↗</span>'
+    )
+    meta = " · ".join(part for part in (str(item.get("branch") or ""), str(item.get("run_id") or "")) if part)
     return (
-        "<tr>"
-        f'<td data-label="Run ID" class="mono mono-wrap">'
-        f'<a class="text-link" href="/dashboard/product/runs/{esc(item["run_id"])}">{esc(item["run_id"])}</a></td>'
-        f'<td data-label="Repo" class="mono">{esc(item["repo"])}</td>'
-        f'<td data-label="PR">{_pr_link(item["pr_url"], pr_label)}</td>'
-        f'<td data-label="Head SHA" class="mono mono-wrap">{esc(item["head_sha"]) or "未记录"}</td>'
-        f'<td data-label="Checks">{esc(item["checks_label"])}</td>'
-        f'<td data-label="Mergeable">{esc(item["mergeable_label"])}</td>'
-        f'<td data-label="合并状态">{esc(item["merge_state_label"])}</td>'
-        f'<td data-label="审批人">{esc(item["approver"])}</td>'
-        "</tr>"
+        '<div class="pr-card">'
+        '<div class="pr-card-head">'
+        f'<strong class="pr-title">{esc(pr_label)}</strong>'
+        f'<span class="muted mono">{esc(meta or item.get("repo") or "")}</span>'
+        + _pill(pill, pill_tone)
+        + external
+        + '</div>'
+        f'<p class="pr-ready {ready_class}">{esc(ready)}</p>'
+        f'<div class="pr-checks">{check_cells}</div>'
+        '</div>'
     )
 
 
 def pr_ci_page(data: dict[str, Any]) -> str:
     items = data.get("items") or []
+    ordered = sorted(
+        items,
+        key=lambda item: (
+            2
+            if str(item.get("merge_state") or "") == "merged"
+            else (0 if str(item.get("ci_state") or "") == "success" else 1)
+        ),
+    )
     if items:
-        rows = "\n".join(_pr_ci_row(item) for item in items)
-        body = f"""
-  <div class="table-wrap table-wrap-responsive">
-    <table class="data-table responsive-stack">
-      <thead><tr><th>Run ID</th><th>Repo</th><th>PR</th><th>Head SHA</th>
-      <th>Checks</th><th>Mergeable</th><th>合并状态</th><th>审批人</th></tr></thead>
-      <tbody>{rows}</tbody>
-    </table>
-  </div>"""
+        body = '<div class="pr-list">' + "\n".join(_pr_ci_row(item) for item in ordered) + "</div>"
     else:
         body = _empty("暂无 PR/CI 记录（未采集）")
     return f"""
@@ -524,7 +993,10 @@ def pr_ci_page(data: dict[str, Any]) -> str:
   </div>
   {body}
   {_source_note(data.get("source_note", ""))}
-  <p class="panel-note">Mergeable 未记录：Run Record 未存储该字段；Checks 取自 MergeRecord.ci_state / ci_failing。</p>
+  <div class="prci-notes">
+    <p class="panel-note">Mergeable 未记录：Run Record 未存储该字段；Checks 取自 MergeRecord.ci_state / ci_failing。</p>
+    <p class="panel-note">合并执行仍须走审批队列的「批准合并」+ dialog 决定原因 / 审批令牌。本页只读展示，不在本页直接合并。</p>
+  </div>
 </section>
 """
 
@@ -595,10 +1067,28 @@ def approval_center_page(
     in_flight = runs.get("in_flight") or {}
     retries = runs.get("retries") or {}
 
+    items = queue.get("items") or []
+    queue_total = queue.get("count")
+    if not isinstance(queue_total, int):
+        queue_total = len(items)
+    push_count = queue.get("push_count")
+    if not isinstance(push_count, int):
+        push_count = sum(1 for item in items if item.get("approval_type") == "push")
+    merge_count = queue.get("merge_count")
+    if not isinstance(merge_count, int):
+        merge_count = sum(1 for item in items if item.get("approval_type") == "merge")
+
     kpi_band = f"""
+<section class="stat-band" aria-label="审批队列概览">
+  {_stat("待审批总数", queue_total)}
+  {_stat("待推送审批", push_count)}
+  {_stat_tone("待合并审批", merge_count, "accent")}
+  {_stat("数据来源", "Run Record")}
+</section>
+"""
+
+    detail_kpi_band = f"""
 <section class="stat-band kpi-band" aria-label="关键指标">
-  {_kpi_card("待推送审批", _fmt_null(pending.get("push")), definition="当前 state=ready_for_push_approval 的 run 数（瞬时）", source="Run 快照", sample=f"窗口 {window}")}
-  {_kpi_card("待合并审批", _fmt_null(pending.get("merge")), definition="当前 state=awaiting_merge_approval 的 run 数（瞬时）", source="Run 快照", sample=f"窗口 {window}")}
   {_kpi_card("在途 live/stale/unknown", f"{_fmt_null(in_flight.get('live'))}/{_fmt_null(in_flight.get('stale'))}/{_fmt_null(in_flight.get('unknown'))}", definition="非终态且非挂起态的 run 按心跳年龄判定存活", source="心跳文件 <run_id>.heartbeat", sample=f"窗口 {window}")}
   {_kpi_card("窗口内审批请求", _fmt_null(approval.get("requests")), definition=str(definitions.get("requests", "")), source="审计 delivery_lifecycle", sample=f"窗口 {window}")}
   {_kpi_card("人工批准 / 拒绝", f"{_fmt_null(approval.get('approved'))} / {_fmt_null(approval.get('rejected'))}", definition="推送审批的人工决定（approved / approval_rejected）", source="审计 delivery_lifecycle", sample=f"窗口 {window}")}
@@ -611,62 +1101,21 @@ def approval_center_page(
 """
 
     # 待审批列表
-    items = queue.get("items") or []
     if items:
-        pending_rows = "\n".join(_pending_row(item) for item in items)
+        ordered_items = sorted(items, key=lambda item: bool(item.get("self_approval_blocked")))
+        pending_rows = "\n".join(_queue_card(item) for item in ordered_items)
         pending_body = f"""
-  <div class="table-wrap table-wrap-responsive">
-    <table class="data-table responsive-stack">
-      <thead><tr><th>Run ID</th><th>Repo</th><th>状态</th><th>Bundle hash</th>
-      <th>审批类型</th><th>过期</th><th>白名单</th><th>自审批</th><th>PR</th><th>存活</th><th>操作</th></tr></thead>
-      <tbody>{pending_rows}</tbody>
-    </table>
-  </div>"""
+  <div class="queue-rows">{pending_rows}</div>"""
     else:
         pending_body = _empty("暂无待审批运行")
     pending_section = f"""
 <section class="panel">
   <div class="panel-head">
-    <h2>待审批列表</h2>
-    <span class="muted">Web 支持三类写动作：关闭并放弃、推送决定（需活进程心跳+侧车+共享 Redis）、合并决定（需共享 MergeStore+GitHub token，远端写不可回滚）；身份为部署级令牌+GitHub login 白名单，交付生命周期审计的 channel 仍为 feishu（领域层已知限制）</span>
+    <h2>审批队列</h2>
+    <span class="muted">仅列出状态为待推送 / 待合并的 DeliveryRun，无记录时不填充 mock</span>
   </div>
   {pending_body}
   {_source_note(queue.get("source_note", ""))}
-</section>
-"""
-
-    # 审批历史
-    history_items = history.get("items") or []
-    if history_items:
-        history_rows = "\n".join(
-            "<tr>"
-            f'<td data-label="时间" class="mono mono-wrap">{esc(item.get("at") or "未记录")}</td>'
-            f'<td data-label="Run ID" class="mono mono-wrap">{_run_detail_link(item.get("run_id"))}</td>'
-            f'<td data-label="类型">{_pill(item.get("type") or "", "accent")}</td>'
-            f'<td data-label="事件">{_pill(item.get("event") or "", "info")}</td>'
-            f'<td data-label="操作者">{esc(item.get("operator") or "未记录")}</td>'
-            f'<td data-label="门禁">{esc(item.get("gate") or "未记录")}</td>'
-            f'<td data-label="来源">{esc(item.get("source") or "")}</td>'
-            "</tr>"
-            for item in history_items
-        )
-        history_body = f"""
-  <div class="table-wrap table-wrap-responsive">
-    <table class="data-table responsive-stack">
-      <thead><tr><th>时间</th><th>Run ID</th><th>类型</th><th>事件</th><th>操作者</th><th>门禁</th><th>来源</th></tr></thead>
-      <tbody>{history_rows}</tbody>
-    </table>
-  </div>"""
-    else:
-        history_body = _empty("窗口内无审批事件")
-    history_section = f"""
-<section class="panel">
-  <div class="panel-head">
-    <h2>审批历史</h2>
-    <span class="muted">窗口内最近 {esc(history.get("limit", 50))} 条审批相关事件，按时间降序</span>
-  </div>
-  {history_body}
-  {_source_note(history.get("source_note", ""))}
 </section>
 """
 
@@ -687,14 +1136,44 @@ def approval_center_page(
 </details>
 """
 
+    queue_gate = (items[0].get("gate") if items else {}) or {}
+    allowlist_gate = queue_gate.get("allowlist") if isinstance(queue_gate.get("allowlist"), dict) else {}
+    self_approval_gate = queue_gate.get("self_approval") if isinstance(queue_gate.get("self_approval"), dict) else {}
+    allowlist_now = str(allowlist_gate.get("label") or "未记录")
+    allowlist_source = str(allowlist_gate.get("source") or "")
+    self_now = str(self_approval_gate.get("label") or "未记录")
+    self_source = str(self_approval_gate.get("source") or "")
+
     footer = f"""
-<section class="panel">
-  <div class="panel-head"><h2>证据与复核</h2></div>
+<section class="panel approval-gates-panel">
+  <div class="panel-head"><h2>门禁口径</h2></div>
   <dl class="config-list">
-    <div><dt>证据卡</dt><dd><pre class="code-block">{esc('uv run python scripts/verify_approval_execution.py --run-dir <dir> --log-dir <dir> --out docs/acceptance/approval-execution-<ts>')}</pre></dd></div>
-    <div><dt>运行手册</dt><dd>契约 plans/w-p2-approval-execution.md；live 边界 docs/acceptance/w-p2-approval-execution-live.md</dd></div>
+    <div><dt>过期</dt><dd>推送审批取 <span class="mono">.push-approvals</span> 侧车 expires_at；合并审批无有效期字段，显示未记录。</dd></div>
+    <div><dt>白名单</dt><dd title="{esc(allowlist_source)}">读取 <span class="mono">settings.hitl_approver_ids</span>；为空时区分 insecure 放行与默认拒绝。当前：{esc(allowlist_now)}</dd></div>
+    <div><dt>自审批</dt><dd title="{esc(self_source)}">读取 <span class="mono">settings.feishu_operator_open_id</span>；未配置时如实标注无法校验。当前：{esc(self_now)}</dd></div>
   </dl>
+  <p class="panel-note">审批队列口径：仅列出状态为待推送 / 待合并的 DeliveryRun，无记录时不填充 mock。</p>
 </section>
+<details class="fold-panel approval-history-fold">
+  <summary>证据与复核（展开查看运行手册）</summary>
+  <div class="panel">
+    <dl class="config-list">
+      <div><dt>证据卡</dt><dd><pre class="code-block">{esc('uv run python scripts/verify_approval_execution.py --run-dir <dir> --log-dir <dir> --out docs/acceptance/approval-execution-<ts>')}</pre></dd></div>
+      <div><dt>运行手册</dt><dd>契约 plans/w-p2-approval-execution.md；live 边界 docs/acceptance/w-p2-approval-execution-live.md</dd></div>
+    </dl>
+  </div>
+</details>
+<details class="fold-panel approval-history-fold">
+  <summary>审批历史与证据复核（展开查看原始字段与运行手册）</summary>
+  <div class="panel">
+    {_ops_history_block(history)}
+    <dl class="config-list">
+      <div><dt>证据卡</dt><dd><pre class="code-block">{esc('uv run python scripts/verify_approval_execution.py --run-dir <dir> --log-dir <dir> --out docs/acceptance/approval-execution-<ts>')}</pre></dd></div>
+      <div><dt>运行手册</dt><dd>契约 plans/w-p2-approval-execution.md；live 边界 docs/acceptance/w-p2-approval-execution-live.md</dd></div>
+      <div><dt>写动作口径</dt><dd>Web 支持三类写动作：关闭并放弃、推送决定（需活进程心跳+侧车+共享 Redis）、合并决定（需共享 MergeStore+GitHub token，远端写不可回滚）；身份为部署级令牌+GitHub login 白名单，交付生命周期审计的 channel 仍为 feishu（领域层已知限制）。</dd></div>
+    </dl>
+  </div>
+</details>
 <dialog id="abandon-dialog" class="abandon-dialog" aria-labelledby="abandon-title">
   <form id="abandon-form">
     <h3 id="abandon-title">关闭并放弃运行 <span class="mono mono-wrap" id="abandon-run-id"></span></h3>
@@ -713,59 +1192,218 @@ def approval_center_page(
 </dialog>
 <dialog id="push-dialog" class="approval-dialog" aria-labelledby="push-title">
   <form id="push-form">
-    <h3 id="push-title">推送决定 <span class="mono mono-wrap" id="push-run-id"></span></h3>
-    <dl class="config-list">
-      <div><dt>动作</dt><dd id="push-choice" class="mono"></dd></div>
-      <div><dt>Repo</dt><dd id="push-repo" class="mono mono-wrap"></dd></div>
-      <div><dt>审批类型</dt><dd id="push-type" class="mono"></dd></div>
-      <div><dt>HITL ID</dt><dd id="push-hitl-id" class="mono mono-wrap"></dd></div>
-      <div><dt>Bundle</dt><dd id="push-bundle" class="mono mono-wrap"></dd></div>
-      <div><dt>有效期</dt><dd id="push-expires" class="mono mono-wrap"></dd></div>
-    </dl>
-    <p class="form-hint">批准仅写入决定，CLI 将在下一轮轮询消费；拒绝后运行落 REJECTED。</p>
-    <label class="form-stack-label">决定原因（必填，1–500 字）
-      <textarea id="push-reason" maxlength="500" rows="3" required></textarea>
+    <h3 id="push-title"><span id="push-action-label">批准推送</span> · <span class="mono mono-wrap" id="push-run-id"></span></h3>
+    <p class="dialog-context" id="push-context"></p>
+    <span class="visually-hidden" id="push-repo"></span>
+    <span class="visually-hidden" id="push-type"></span>
+    <span class="visually-hidden" id="push-hitl-id"></span>
+    <span class="visually-hidden" id="push-bundle"></span>
+    <span class="visually-hidden" id="push-expires"></span>
+    <label class="form-stack-label">决定原因 *
+      <textarea id="push-reason" maxlength="500" rows="3" required placeholder="填写本次决定的原因，将随审批记录保存"></textarea>
     </label>
-    <label class="form-stack-label">审批令牌
+    <label class="form-stack-label">审批令牌 *
       <input id="push-token" type="password" autocomplete="off" required>
     </label>
-    <div class="form-row">
+    <div class="form-row dialog-actions">
       <button type="button" class="btn btn-ghost" id="push-cancel">取消</button>
-      <button type="submit" class="btn btn-danger" id="push-confirm">确认提交</button>
+      <button type="submit" class="btn btn-primary" id="push-confirm">确认批准推送</button>
     </div>
+    <p class="form-hint danger-hint">批准将立即调用 GitHub 合并该 PR，远端写不可回滚，且仅对上述 head_sha 生效。</p>
     <p class="form-hint" id="push-status" role="status"></p>
   </form>
 </dialog>
 <dialog id="merge-dialog" class="approval-dialog" aria-labelledby="merge-title">
   <form id="merge-form">
-    <h3 id="merge-title">合并决定 <span class="mono mono-wrap" id="merge-run-id"></span></h3>
-    <dl class="config-list">
-      <div><dt>动作</dt><dd id="merge-choice" class="mono"></dd></div>
-      <div><dt>Repo</dt><dd id="merge-repo" class="mono mono-wrap"></dd></div>
-      <div><dt>PR</dt><dd id="merge-pr" class="mono mono-wrap"></dd></div>
-      <div><dt>head_sha</dt><dd id="merge-head-sha" class="mono mono-wrap"></dd></div>
-      <div><dt>Bundle</dt><dd id="merge-bundle" class="mono mono-wrap"></dd></div>
-      <div><dt>CI</dt><dd id="merge-ci" class="mono mono-wrap"></dd></div>
-      <div><dt>状态</dt><dd id="merge-state" class="mono"></dd></div>
-    </dl>
-    <p class="form-hint danger-hint">批准将立即调用 GitHub 合并该 PR，远端写不可回滚，且仅对上述 head_sha 生效。</p>
-    <label class="form-stack-label">决定原因（必填，1–500 字）
-      <textarea id="merge-reason" maxlength="500" rows="3" required></textarea>
+    <h3 id="merge-title"><span id="merge-action-label">批准合并</span> · <span class="mono mono-wrap" id="merge-run-id"></span></h3>
+    <p class="dialog-context" id="merge-context"></p>
+    <span class="visually-hidden" id="merge-repo"></span>
+    <span class="visually-hidden" id="merge-pr"></span>
+    <span class="visually-hidden" id="merge-head-sha"></span>
+    <span class="visually-hidden" id="merge-confirm-sha"></span>
+    <span class="visually-hidden" id="merge-bundle"></span>
+    <span class="visually-hidden" id="merge-ci"></span>
+    <span class="visually-hidden" id="merge-state"></span>
+    <label class="form-stack-label">决定原因 *
+      <textarea id="merge-reason" maxlength="500" rows="3" required placeholder="填写本次决定的原因，将随审批记录保存"></textarea>
     </label>
-    <label class="form-check"><input type="checkbox" id="merge-confirm-check"> 我确认对 <span id="merge-confirm-sha" class="mono mono-wrap"></span> 执行上述动作</label>
-    <label class="form-stack-label">审批令牌
+    <label class="form-stack-label">审批令牌 *
       <input id="merge-token" type="password" autocomplete="off" required>
     </label>
-    <div class="form-row">
+    <label class="form-check"><input type="checkbox" id="merge-confirm-check"> 确认合并：我已核对证据与 checks，同意执行合并</label>
+    <div class="form-row dialog-actions">
       <button type="button" class="btn btn-ghost" id="merge-cancel">取消</button>
-      <button type="submit" class="btn btn-danger" id="merge-confirm" disabled>确认提交</button>
+      <button type="submit" class="btn btn-primary" id="merge-confirm" disabled>确认批准合并</button>
     </div>
     <p class="form-hint" id="merge-status" role="status"></p>
   </form>
 </dialog>
 """
 
-    return status_bar + kpi_band + pending_section + history_section + definitions_panel + footer
+    metrics_fold = f"""
+<details class="fold-panel approval-history-fold">
+  <summary>数据状态与窗口指标（展开查看）</summary>
+  <div class="panel">
+    {status_bar}
+    {detail_kpi_band}
+  </div>
+</details>
+"""
+
+    return kpi_band + pending_section + footer + metrics_fold + definitions_panel
+
+
+def _ops_history_block(history: dict[str, Any]) -> str:
+    history_items = history.get("items") or []
+    if not history_items:
+        return _empty("窗口内无审批事件")
+    rows = "\n".join(
+        "<tr>"
+        f'<td data-label="时间" class="mono mono-wrap">{esc(item.get("at") or "未记录")}</td>'
+        f'<td data-label="Run ID" class="mono mono-wrap">{_run_detail_link(item.get("run_id"))}</td>'
+        f'<td data-label="类型">{_pill(item.get("type") or "", "accent")}</td>'
+        f'<td data-label="事件">{_pill(item.get("event") or "", "info")}</td>'
+        f'<td data-label="操作者">{esc(item.get("operator") or "未记录")}</td>'
+        f'<td data-label="门禁">{esc(item.get("gate") or "未记录")}</td>'
+        f'<td data-label="来源">{esc(item.get("source") or "")}</td>'
+        "</tr>"
+        for item in history_items
+    )
+    return f"""
+  <p class="panel-note">审批历史 · 窗口内最近 {esc(history.get("limit", 50))} 条审批相关事件，按时间降序</p>
+  <div class="table-wrap table-wrap-responsive">
+    <table class="data-table responsive-stack">
+      <thead><tr><th>时间</th><th>Run ID</th><th>类型</th><th>事件</th><th>操作者</th><th>门禁</th><th>来源</th></tr></thead>
+      <tbody>{rows}</tbody>
+    </table>
+  </div>"""
+
+
+def _queue_card(item: dict[str, Any]) -> str:
+    approval_type = str(item.get("approval_type") or "")
+    state = str(item.get("state") or "")
+    state_label = str(item.get("state_label") or "")
+    run_id = str(item.get("run_id") or "")
+    pr_url = str(item.get("pr_url") or "")
+    pr_label = _pr_number(pr_url)
+    merge = item.get("merge") if isinstance(item.get("merge"), dict) else {}
+    merge_state = str(merge.get("state") or "")
+    liveness = str(item.get("liveness") or "unknown")
+    self_blocked = bool(item.get("self_approval_blocked"))
+    expiry_status = str((item.get("gate", {}).get("expiry") or {}).get("status") or "")
+    can_push = (
+        approval_type == "push"
+        and liveness == "live"
+        and bool(item.get("has_push_sidecar"))
+        and bool(item.get("push_hitl_id"))
+        and expiry_status != "expired"
+        and not self_blocked
+    )
+    can_merge = (
+        approval_type == "merge"
+        and merge_state == "awaiting_approval"
+        and not self_blocked
+    )
+    buttons: list[str] = []
+    no_sidecar_note = ""
+    if approval_type == "push" and can_push:
+        run_attr = esc(run_id)
+        push_attrs = (
+            f'data-push-hitl="{esc(item.get("push_hitl_id") or "")}"'
+            f' data-push-repo="{esc(item.get("repo") or "")}"'
+            f' data-push-type="{esc(item.get("approval_type_label") or "")}"'
+            f' data-push-branch="{esc(item.get("branch") or "")}"'
+            f' data-push-bundle="{esc(item.get("bundle_hash") or "")}"'
+            f' data-push-expires="{esc(str(item.get("expires_at") or ""))}"'
+        )
+        buttons.append(
+            f'<button class="btn btn-primary btn-sm" type="button" data-push-approve="{run_attr}"'
+            f' data-push-kind="approve" {push_attrs}>批准推送</button>'
+        )
+        buttons.append(
+            f'<button class="btn btn-ghost btn-sm" type="button" data-push-reject="{run_attr}"'
+            f' data-push-kind="reject" {push_attrs}>拒绝</button>'
+        )
+    elif approval_type == "merge" and can_merge:
+        run_attr = esc(run_id)
+        ci_state = str(merge.get("ci_state") or "") or "未记录"
+        failing = ", ".join(
+            str(check.get("name") or "")
+            for check in (merge.get("ci_failing") or [])
+            if isinstance(check, dict) and check.get("name")
+        )
+        ci_text = ci_state + (f"（失败：{failing}）" if failing else "")
+        merge_attrs = (
+            f'data-merge-kind="approve" data-merge-repo="{esc(item.get("repo") or "")}"'
+            f' data-merge-branch="{esc(item.get("branch") or "")}"'
+            f' data-merge-pr="{esc(pr_url)}" data-merge-sha="{esc(str(merge.get("head_sha") or ""))}"'
+            f' data-merge-bundle="{esc(item.get("bundle_hash") or "")}"'
+            f' data-merge-ci="{esc(ci_text)}" data-merge-state="awaiting_approval"'
+        )
+        buttons.append(
+            f'<button class="btn btn-primary btn-sm" type="button" data-merge-approve="{run_attr}"'
+            f' {merge_attrs}>批准合并</button>'
+        )
+        buttons.append(
+            f'<button class="btn btn-ghost btn-sm" type="button" data-merge-reject="{run_attr}"'
+            f' data-merge-kind="reject" {merge_attrs}>拒绝</button>'
+        )
+    else:
+        if approval_type == "push" and not item.get("has_push_sidecar") and liveness == "live":
+            no_sidecar_note = '<span class="muted">无活进程侧车，Web 不能代批推送</span>'
+        if not self_blocked and item.get("abandonable"):
+            buttons.append(
+                f'<button class="btn btn-ghost btn-sm" type="button" '
+                f'data-abandon-run="{esc(run_id)}">关闭并放弃</button>'
+            )
+    if no_sidecar_note:
+        buttons.append(no_sidecar_note)
+    buttons.append(_evidence_button(run_id))
+    branch = str(item.get("branch") or "")
+    if approval_type == "push":
+        title = (
+            f'推送 {esc(branch)}'
+            if branch
+            else f'推送 {esc(item.get("repo") or "")}'
+        )
+        expiry_text = _expiry_minutes(item.get("expires_at")) or "有效期未记录"
+        gate_line = f"{esc(expiry_text)} · {esc(_allowlist_line(item.get('gate') or {}))}"
+    else:
+        title = f'合并 {esc(pr_label or "PR")}' + (f" {esc(branch)}" if branch else "")
+        gate_line = f"合并审批无有效期字段 · {esc(_allowlist_line(item.get('gate') or {}))}"
+    pr_link = ""
+    if str(pr_url).startswith(("http://", "https://")):
+        pr_link = (
+            '<a class="text-link" href="' + esc(pr_url) + '" rel="noreferrer noopener">PR</a>'
+        )
+    if self_blocked:
+        buttons = [
+            (
+                f'<button class="btn btn-ghost btn-sm" type="button" disabled>'
+                f'{"批准推送" if approval_type == "push" else "批准合并"}</button>'
+            ),
+            '<button class="btn btn-ghost btn-sm" type="button" disabled>拒绝</button>',
+            _evidence_button(run_id),
+        ]
+    chip_label = state_label
+    if approval_type == "push" and state == "ready_for_push_approval":
+        chip_label = "待推送"
+    elif approval_type == "merge" and state == "awaiting_merge_approval":
+        chip_label = "待合并"
+    return (
+        '<div class="approval-row'
+        + (" is-self-blocked" if self_blocked else "")
+        + '">'
+        '<div class="approval-row-main">'
+        f'<div class="approval-line">{_pill(chip_label, _APPROVAL_TONE.get(approval_type, "info"))}'
+        f'{_run_detail_link(run_id)} · {title}'
+        '<div class="approval-actions">' + "".join(buttons) + '</div></div>'
+        f'<div class="approval-meta"><span>{esc(_verification_line(item))}</span>'
+        f'<span>{gate_line}{(" " + pr_link) if pr_link else ""}</span>'
+        '</div>'
+        + (_self_approval_note(item) if self_blocked else "")
+        + '</div></div>'
+    )
 
 
 def approval_error_page(error_type: str, message: str, *, window: str = "7d") -> str:
