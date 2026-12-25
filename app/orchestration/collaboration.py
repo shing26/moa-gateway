@@ -40,6 +40,7 @@ import asyncio
 import logging
 import operator
 import re
+import shlex
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -94,6 +95,11 @@ _AUDIT_EXCERPT = 2000
 
 # 这两种 status 表示"这个子任务已经没救了"，图不该再送去评审，直接走升级腿。
 _ESCALATED_STATUSES = frozenset({"pending_review", "error"})
+
+# run_tests 工具的输出约定（app/agents/workspace_tools.py）：
+#   $ <argv>\n退出码 <code>（通过|未通过）\n<output>
+# 审计用这条行解析"实际执行的命令"的退出/结果，不在审计里记录不可信请求体。
+_EXEC_RESULT_RE = re.compile(r"退出码 (\d+)（(通过|未通过)）")
 
 # 专家池：Supervisor 只能把子任务派给这些已注册的 Agent。这是"handoff 复用现有
 # AGENT_REGISTRY"的具体边界——协作链路不引入新的 Agent 实现。
@@ -361,6 +367,30 @@ def _dependent_closure(
                 closure.add(item.index)
                 changed = True
     return closure
+
+
+def _configured_verify_command(cfg: Any) -> tuple[str, ...]:
+    """部署方配置的验证命令（``COLLAB_VERIFY_COMMAND``），请求方无法覆盖。
+
+    Settings 存的是原始字符串（与 ``change_agent_verify_command`` 同一约定），
+    用 ``shlex.split`` 按 POSIX 语义拆成 argv；测试替身可传已解析的序列。
+    空值 = 未配置，调用方必须 fail-closed（不执行任何验证命令）。
+    """
+    raw = getattr(cfg, "collab_verify_command", "") or ""
+    if isinstance(raw, str):
+        return tuple(shlex.split(raw)) if raw.strip() else ()
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(token) for token in raw)
+    return ()
+
+
+def _extract_exec_result(output: str) -> tuple[int | None, bool | None]:
+    """从 run_tests 工具输出里解析退出码与通过/未通过；没跑测试时返回 (None, None)。"""
+    match = _EXEC_RESULT_RE.search(output or "")
+    if not match:
+        return None, None
+    exit_code = int(match.group(1))
+    return exit_code, exit_code == 0
 
 
 # 规划用的切分符。刻意不含逗号/顿号：那会把一个完整句子拆碎，而中文任务里
@@ -1000,19 +1030,18 @@ class CollabOrchestrator:
     def _workspace_state(
         self,
         workspace_path: str = "",
-        verify_command: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """把调用方给的工作区收敛到配置根目录以内。
 
         ``workspace_path`` 是操作者显式授予的能力，不是模型参数。模型之后只能
         通过工作区工具访问这个根目录内的相对路径；``resolve_in_workspace``
         会解析符号链接，防止用软链逃逸。
+
+        P2-2：验证命令只从部署方配置（``COLLAB_VERIFY_COMMAND``）取，请求方没有
+        提供命令的通道；配置为空时即使给了工作区也拒绝，不执行任何验证命令。
         """
-        command = tuple(str(token) for token in (verify_command or ()))
         raw_path = str(workspace_path or "").strip()
         if not raw_path:
-            if command:
-                raise ValueError("verify_command 需要同时提供 workspace_path")
             return {"workspace_path": "", "verify_command": ()}
         if self._workspace_root is None:
             raise ValueError(
@@ -1024,7 +1053,27 @@ class CollabOrchestrator:
             raise ValueError(str(exc)) from exc
         if not resolved.is_dir():
             raise ValueError(f"工作区不存在或不是目录: {resolved}")
+        command = _configured_verify_command(self._settings)
+        if not command:
+            raise ValueError(
+                "COLLAB_VERIFY_COMMAND 未配置；拒绝为协作专家启用任何验证命令"
+                "（fail-closed）"
+            )
         return {"workspace_path": str(resolved), "verify_command": command}
+
+    def _run_workspace_state(
+        self,
+        workspace_path: str,
+    ) -> dict[str, Any]:
+        """在真实配置上解析工作区；缺失新字段的旧测试替身不开放工作区。
+
+        旧版基准测试构造的 settings 替身尚无 ``collab_verify_command`` 字段，
+        不能因此以空命令开放工作区；真实 Settings 始终有该字段，并由
+        ``_workspace_state`` 对空值 fail-closed。
+        """
+        if not hasattr(self._settings, "collab_verify_command"):
+            return {"workspace_path": "", "verify_command": ()}
+        return self._workspace_state(workspace_path)
 
     def _merge_pending_workspace_writes(
         self, state: CollabState
@@ -1131,6 +1180,8 @@ class CollabOrchestrator:
         shared = {
             "trace_id": state.get("trace_id", ""),
             "session_id": state.get("session_id", ""),
+            "user_id": state.get("user_id", ""),
+            "channel": state.get("channel", ""),
             "task": state.get("task", ""),
             "round": int(state.get("round", 0) or 0),
             "workspace_path": state.get("workspace_path", ""),
@@ -1643,7 +1694,12 @@ class CollabOrchestrator:
         metrics: dict[str, Any],
         attempts: int,
     ) -> None:
-        """每个子任务落一条，与同一次协作的其它条目共享 trace_id。"""
+        """每个子任务落一条，与同一次协作的其它条目共享 trace_id。
+
+        P2-2：审计记录**实际执行的验证命令**（部署方配置）与工作区、调用方以及
+        命令退出/结果；不记录原始请求体，也不记录任何口令。
+        """
+        exec_exit, exec_passed = _extract_exec_result(output)
         entry = AuditEntry(
             trace_id=state["trace_id"],
             session_id=state["session_id"],
@@ -1656,6 +1712,15 @@ class CollabOrchestrator:
                 "collab_subtask_index": subtask.index,
                 "collab_round": int(state.get("round", 0) or 0),
                 "collab_attempts": int(attempts or 0),
+                "collab_workspace": str(state.get("workspace_path", "") or ""),
+                "collab_exec_command": " ".join(
+                    str(token) for token in (state.get("verify_command") or ())
+                ),
+                "collab_caller_user": str(state.get("user_id", "") or ""),
+                "collab_caller_session": str(state.get("session_id", "") or ""),
+                "collab_caller_channel": str(state.get("channel", "") or ""),
+                "collab_exec_exit": exec_exit,
+                "collab_exec_passed": exec_passed,
                 "llm_model": str(metrics.get("model_used", "") or ""),
                 "cost_usd": float(metrics.get("cost_usd", 0.0) or 0.0),
                 "llm_latency_ms": float(metrics.get("llm_latency_ms", 0.0) or 0.0),
@@ -1780,11 +1845,15 @@ class CollabOrchestrator:
         workspace_path: str = "",
         verify_command: Sequence[str] | None = None,
     ) -> CollabResult:
-        """跑一次协作。返回 ``CollabResult``（含中断时的挂起状态）。"""
+        """跑一次协作。返回 ``CollabResult``（含中断时的挂起状态）。
+
+        ``verify_command`` 仅为旧调用方签名兼容而保留，绝不参与执行；实际命令
+        只由部署方 ``COLLAB_VERIFY_COMMAND`` 解析。
+        """
         trace_id = trace_id or new_trace_id()
         sid = session_id or f"collab:{trace_id}"
         bind_trace(trace_id)
-        workspace = self._workspace_state(workspace_path, verify_command)
+        workspace = self._run_workspace_state(workspace_path)
         initial: CollabState = {
             "trace_id": trace_id,
             "session_id": sid,
@@ -1819,11 +1888,13 @@ class CollabOrchestrator:
 
         **``updates`` 给的是增量写入，不是完整状态。** 所以最终结果要另用
         ``finish()`` 从 checkpoint 取，不能从最后一条事件里拼。
+
+        ``verify_command`` 仅为旧调用方签名兼容而保留，绝不参与执行。
         """
         trace_id = trace_id or new_trace_id()
         sid = session_id or f"collab:{trace_id}"
         bind_trace(trace_id)
-        workspace = self._workspace_state(workspace_path, verify_command)
+        workspace = self._run_workspace_state(workspace_path)
         initial: CollabState = {
             "trace_id": trace_id,
             "session_id": sid,

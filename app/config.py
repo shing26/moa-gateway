@@ -198,6 +198,9 @@ class Settings:
         self.collab_max_subtasks: int = _parse_int(
             os.getenv("COLLAB_MAX_SUBTASKS"), 4, name="COLLAB_MAX_SUBTASKS"
         )
+        # 部署方配置的验证命令（P2-2）。请求体不得提供 verify_command，实际执行的
+        # 命令只从这里来；留空 = 不启用任何验证命令（工作区请求将被 4xx 拒绝）。
+        self.collab_verify_command: str = os.getenv("COLLAB_VERIFY_COMMAND", "")
         # 工作区工具的宿主边界。空值 = 协作入口不允许传 workspace_path；
         # 只有显式配置一个根目录后，请求才能把该目录内的子目录交给专家。
         self.collab_workspace_root: str = os.getenv("COLLAB_WORKSPACE_ROOT", "")
@@ -601,6 +604,20 @@ class Settings:
             raise ValueError(
                 f"COLLAB_MAX_SUBTASKS 必须为正整数，得到 {self.collab_max_subtasks}"
             )
+        # P2-2 fail-closed：协作端点在鉴权白名单保护下（/api/ 前缀）。口令为空或
+        # 显式开启 GATEWAY_ALLOW_INSECURE 时协作会无鉴权放行，启动期直接拒绝，
+        # 绝不允许静默以开放状态运行。
+        if self.collab_enabled:
+            from app.middleware.auth import insecure_mode_enabled
+
+            if not self.dashboard_password or insecure_mode_enabled(
+                self.gateway_allow_insecure
+            ):
+                raise ValueError(
+                    "COLLAB_ENABLED=1 需要受保护的管理口令：DASHBOARD_PASSWORD 为空或 "
+                    "GATEWAY_ALLOW_INSECURE=1 时协作端点无鉴权放行，"
+                    "禁止启动（fail-closed）"
+                )
 
     def to_redis_config(self) -> dict[str, Any]:
         return {

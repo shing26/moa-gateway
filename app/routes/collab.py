@@ -101,6 +101,19 @@ def _unavailable() -> JSONResponse:
 async def run_collab(body: CollabRunRequest, request: Request) -> JSONResponse:
     if not settings.collab_enabled:
         return _unavailable()
+    # P2-2：请求体的 verify_command 一律显式拒绝。实际执行的验证命令只来自
+    # 部署方配置（COLLAB_VERIFY_COMMAND），客户端没有任何提供命令的通道。
+    if body.verify_command:
+        return JSONResponse(
+            {
+                "error": ErrorCode.VALIDATION_ERROR.value,
+                "message": (
+                    "verify_command 不接受客户端提供；验证命令只能由部署方通过 "
+                    "COLLAB_VERIFY_COMMAND 配置"
+                ),
+            },
+            status_code=400,
+        )
     orchestrator = _collab()
     if orchestrator is None:
         return _unavailable()
@@ -120,7 +133,6 @@ async def run_collab(body: CollabRunRequest, request: Request) -> JSONResponse:
             target=body.target.strip(),
             user_id=body.user_id.strip(),
             workspace_path=body.workspace_path.strip(),
-            verify_command=body.verify_command,
         )
     except ValueError as exc:
         return JSONResponse(

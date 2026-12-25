@@ -56,6 +56,7 @@ def _cfg() -> types.SimpleNamespace:
         collab_llm="litellm",
         collab_max_rounds=2,
         collab_max_subtasks=2,
+        collab_verify_command=(sys.executable, "-c", "print('1 passed')"),
         collab_workspace_root="",
         hitl_enabled=False,
         default_role="operator",
@@ -103,7 +104,6 @@ async def test_local_ollama_collaboration_smoke(tmp_path) -> None:
         trace_id="collab-live-smoke",
         session_id="collab-live-smoke",
         workspace_path=str(tmp_path),
-        verify_command=[sys.executable, "-c", "print('1 passed')"],
     )
 
     rendered_outputs = "\n".join(result.per_agent_outputs.values())

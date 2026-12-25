@@ -1,3 +1,8 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from app.config import Settings, settings
@@ -31,6 +36,8 @@ def _clean_env(monkeypatch):
         "GATEWAY_PORT",
         "APP_PORT",
         "GATEWAY_ALLOW_INSECURE",
+        "COLLAB_ENABLED",
+        "COLLAB_VERIFY_COMMAND",
         "CODE_REVIEW_MERGE_ENABLED",
         "CODE_REVIEW_MERGE_CHANNEL",
         "DELIVERY_TOPOLOGY",
@@ -270,6 +277,71 @@ def test_merge_enabled_with_shared_db_boots(monkeypatch):
 def test_merge_disabled_without_db_still_boots(monkeypatch):
     """默认关闭时不该因为没配库就拒绝启动。"""
     assert Settings().code_review_merge_enabled is False
+
+
+def test_collab_verify_command_default_is_empty() -> None:
+    """P2-2：未配置 COLLAB_VERIFY_COMMAND 时不得有任何可执行的验证命令。"""
+    assert Settings().collab_verify_command == ""
+
+
+def test_collab_verify_command_env_override(monkeypatch) -> None:
+    monkeypatch.setenv("COLLAB_VERIFY_COMMAND", "python -m pytest tests/unit -q")
+    assert Settings().collab_verify_command == "python -m pytest tests/unit -q"
+
+
+def test_collab_enabled_with_empty_dashboard_password_fails_closed(
+    monkeypatch,
+) -> None:
+    """P2-2：COLLAB_ENABLED=1 且口令为空时协作端点无鉴权放行，启动期必须拒绝。"""
+    monkeypatch.setenv("COLLAB_ENABLED", "1")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "")
+    with pytest.raises(ValueError, match="COLLAB_ENABLED"):
+        Settings()
+
+
+def test_collab_enabled_with_insecure_mode_fails_closed(monkeypatch) -> None:
+    """P2-2：显式 GATEWAY_ALLOW_INSECURE=1 时即使有口令也拒绝启动协作。"""
+    monkeypatch.setenv("COLLAB_ENABLED", "1")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "pw-123")  # nosec B105
+    monkeypatch.setenv("GATEWAY_ALLOW_INSECURE", "1")
+    with pytest.raises(ValueError, match="COLLAB_ENABLED"):
+        Settings()
+
+
+def test_collab_enabled_with_password_and_no_insecure_boots(monkeypatch) -> None:
+    """口令非空且未开 insecure 时协作可以安全启动。"""
+    monkeypatch.setenv("COLLAB_ENABLED", "1")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "pw-123")  # nosec B105
+    s = Settings()
+    assert s.collab_enabled is True
+    assert s.dashboard_password == "pw-123"
+
+
+def test_collab_enabled_empty_password_fails_startup_import() -> None:
+    """P2-2：启动入口导入配置时必须拒绝 COLLAB_ENABLED=1 + 空口令。"""
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env.update(
+        {
+            "COLLAB_ENABLED": "1",
+            "DASHBOARD_PASSWORD": "",
+            "GATEWAY_ALLOW_INSECURE": "0",
+        }
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", "import app.main"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+    assert proc.returncode != 0
+    assert "COLLAB_ENABLED" in proc.stderr
 
 
 def test_delivery_defaults_are_single_and_bounded() -> None:

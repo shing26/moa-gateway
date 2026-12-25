@@ -152,7 +152,7 @@ uv run python scripts/run_change_demo.py --fail   # 验证失败，出口被挡�
 * **受控意图路由**：`route` 节点完成意图解析（正则 → 微模型 → 路由 LLM 三级降级），`execute` 节点把任务分发至专家池（`coder` / `general` / `review`，复用 `AGENT_REGISTRY`，不引入新的 Agent 实现）。
 * **Send 扇出与依赖波次**（`app/orchestration/collaboration.py`，ADR-022）：Supervisor 规划后，`dispatch` 只派 `depends_on` 已完成的 ready 子任务；同层 `execute_expert` 在同一 superstep 并发执行，完成后回到 `dispatch` 解锁下一层 → Critic 反思 → **有界** revise 回边（`COLLAB_MAX_ROUNDS=2` / `COLLAB_MAX_SUBTASKS=4`）→ 汇总后汇入同一条 guard/HITL/审计链。
 * **并发写收敛至单点裁决**：`status` / `raw_output` 等 LastValue 通道被多个 worker 并发写会直接 `InvalidUpdateError`（第一版实测正是这么崩的）。现在并发 worker 只碰带 reducer 的通道（`failure_reasons` / `outputs` / `completed_round`），"是否升级、升成什么"由下游单个节点裁决；Critic 打回会重跑 `targets` 及其全部下游，无关分支保留。
-* **业务专家可用工作区工具**：显式提供 `workspace_path` 与固定 `verify_command` 后，`coder` / `general` 获得 `read_file` / `write_file` / `list_files` / `search` / `run_tests`；宿主边界由 `COLLAB_WORKSPACE_ROOT` 决定，模型侧仍只能访问工作区内相对路径。
+* **业务专家可用工作区工具**：显式提供 `workspace_path` 后，`coder` / `general` 获得 `read_file` / `write_file` / `list_files` / `search` / `run_tests`；宿主边界由 `COLLAB_WORKSPACE_ROOT` 决定，模型侧仍只能访问工作区内相对路径。验证命令**只来自部署方配置** `COLLAB_VERIFY_COMMAND`（P2-2：请求体不再接受 `verify_command`，配置为空时带工作区的请求被拒绝）。
 * **默认关闭、显式入口**：`COLLAB_ENABLED=false`，不进意图路由；入口是 `POST /api/v1/collab`、`python -m app.cli collab` 与演示脚本。协作挂起活在 LangGraph checkpoint，由 `resume()` 放行（飞书卡片回调不服务协作）。
 
 ### 3. Evaluate + Guard 双层运行时防御与 HITL
@@ -314,7 +314,7 @@ uv run python scripts/doctor.py # 环境诊断：Python / .env / 端口 / Redis 
 > [!TIP]
 > **Windows 用户**：请用 `python -m app` 启动（而不是直接 `uvicorn`）——它会在 Uvicorn 建 loop 前切换到 Selector 事件循环，psycopg 的异步 pgvector 连接池需要它。
 
-- 持久化依赖用仓库 Compose 起：`docker compose -f docker-compose.dev.yml up -d redis postgres`（Redis `6380` / pgvector `5433` / 应用 `8081`，避开常用端口）。
+- 持久化依赖用仓库 Compose 起：`docker compose -f docker-compose.dev.yml up -d redis postgres`（Redis `6380` / pgvector `5433` / 应用 `8081`，避开常用端口）。**该 compose 仅限本地开发（dev-only，不用于生产）**：三个已发布端口只绑定 `127.0.0.1`；Postgres 不再有默认口令，需先设 `POSTGRES_PASSWORD`（`${POSTGRES_PASSWORD:?}` 强制要求），并与 `.env` 里的 `VECTOR_DB_DSN` / `CODE_REVIEW_DATABASE_URL` 口令一致；Redis 仅靠 loopback 绑定避免对外暴露，同样不用于生产。
 - ⚠️ **别在 `.worktrees\*` 里直接 `docker compose up`**：项目名按当前目录推导，会新建 `<目录名>-postgres-1` 和一个空数据卷，连到的不是同一套数据。要手动起就显式带 `-p moa-gateway`，否则用下面的一键脚本（它固定从仓库根调用）。
 - 演示前一键起停：`powershell -ExecutionPolicy Bypass -File scripts\start_stack.ps1`（按序拉起容器 → Ollama → 应用，等 `/healthz` 通过）。
 - 访问入口：`/dashboard`（管理后台；产品视图见 `/dashboard/product/approvals`（审批与交付运营中心，ADR-045，写端点仅白名单 abandon / push-decision / merge-decision 三个 POST，其余视图仍只读）、`/runs`、`/evidence`、`/pr-ci`）、`/dashboard/chat`（自主任务对话）、`/health` 与 `/healthz`（健康检查）。
@@ -463,7 +463,7 @@ GitHub Actions CI（Python 3.13）主链依次执行：pytest → ruff → 防�
 - **HITL 不跨重启**：会话状态在进程内、挂起记录在 Redis，重启后未决审批按 ADR-012 惰性作废（审计 `hitl_expired`）并告知用户——这是有意为之，要么接外部状态存储，要么承认它只在进程生命周期内有效。
 - **同会话是排队的，不是并行的**：`MoAPipeline.run` 整个请求生命周期独占该会话（先到先处理，跨会话完全并行）——同会话并发投喂过去会撞出 `invalid_state_transition` 500，现在改为排队。代价是同一会话里一条慢请求会挡住下一条（LLM 超时上限之内）；不限流的匿名请求共用同一把锁（ADR-016 §五）。
 - **OTel 是预留接口，不是链路**：生产代码当前 1 处 `start_as_current_span`（`app/channels/webhook.py`），未声明 exporter 依赖，设了端点也只落到 console；补齐 exporter 已于 11-20 定方向但未落地，旧文“2 个 span”作废。
-- **协作链路边界**（ADR-022）：不进意图路由、不驱动会话 FSM；checkpointer 默认是单机 SQLite（`COLLAB_CHECKPOINT_PATH`，显式注入其它实现或 `:memory:` 可覆盖），CLI 的 mock 快捷路径仍用进程内 `InMemorySaver`；`COLLAB_LLM=litellm` 解析失败会降级规则式 mock；`depends_on` 已按依赖波次真实调度，工作区工具必须显式配置 `COLLAB_WORKSPACE_ROOT`。
+- **协作链路边界**（ADR-022）：不进意图路由、不驱动会话 FSM；checkpointer 默认是单机 SQLite（`COLLAB_CHECKPOINT_PATH`，显式注入其它实现或 `:memory:` 可覆盖），CLI 的 mock 快捷路径仍用进程内 `InMemorySaver`；`COLLAB_LLM=litellm` 解析失败会降级规则式 mock；`depends_on` 已按依赖波次真实调度，工作区工具必须显式配置 `COLLAB_WORKSPACE_ROOT` 与 `COLLAB_VERIFY_COMMAND`（缺任一即拒绝工作区请求，fail-closed）。
 - **成本量化本地不可验**：`avg_cost_usd` 恒 0（本地 Ollama 不计费）；`hitl_feedback` 4 条全是本地模拟种子，介入率无统计意义。
 - **评测基线**：`docs/acceptance/eval-baseline-v1.md` / `v2.md` 留了 26 例多轮基线与 Wilson 区间；单次报告仍覆盖写、不入库，结论未回流到决策点——这是"改进闭环"缺失的如实记录。
 - 更完整的边界与残留项见各 ADR 的「后果 / 残留」节与 `delivery/` 文档；所有密钥经环境变量注入，`.env` / `logs/` / `data/` / `evals/reports/` 不入库。
