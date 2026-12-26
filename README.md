@@ -152,8 +152,8 @@ uv run python scripts/run_change_demo.py --fail   # 验证失败，出口被挡�
 * **受控意图路由**：`route` 节点完成意图解析（正则 → 微模型 → 路由 LLM 三级降级），`execute` 节点把任务分发至专家池（`coder` / `general` / `review`，复用 `AGENT_REGISTRY`，不引入新的 Agent 实现）。
 * **Send 扇出与依赖波次**（`app/orchestration/collaboration.py`，ADR-022）：Supervisor 规划后，`dispatch` 只派 `depends_on` 已完成的 ready 子任务；同层 `execute_expert` 在同一 superstep 并发执行，完成后回到 `dispatch` 解锁下一层 → Critic 反思 → **有界** revise 回边（`COLLAB_MAX_ROUNDS=2` / `COLLAB_MAX_SUBTASKS=4`）→ 汇总后汇入同一条 guard/HITL/审计链。
 * **并发写收敛至单点裁决**：`status` / `raw_output` 等 LastValue 通道被多个 worker 并发写会直接 `InvalidUpdateError`（第一版实测正是这么崩的）。现在并发 worker 只碰带 reducer 的通道（`failure_reasons` / `outputs` / `completed_round`），"是否升级、升成什么"由下游单个节点裁决；Critic 打回会重跑 `targets` 及其全部下游，无关分支保留。
-* **业务专家可用工作区工具**：显式提供 `workspace_path` 后，`coder` / `general` 获得 `read_file` / `write_file` / `list_files` / `search` / `run_tests`；宿主边界由 `COLLAB_WORKSPACE_ROOT` 决定，模型侧仍只能访问工作区内相对路径。验证命令**只来自部署方配置** `COLLAB_VERIFY_COMMAND`（P2-2：请求体不再接受 `verify_command`，配置为空时带工作区的请求被拒绝）。
-* **默认关闭、显式入口**：`COLLAB_ENABLED=false`，不进意图路由；入口是 `POST /api/v1/collab`、`python -m app.cli collab` 与演示脚本。协作挂起活在 LangGraph checkpoint，由 `resume()` 放行（飞书卡片回调不服务协作）。
+* **业务专家可用工作区工具**：显式提供 `workspace_path` 后，`coder` / `general` 获得 `read_file` / `write_file` / `list_files` / `search` / `run_tests`；宿主边界由 `COLLAB_WORKSPACE_ROOT` 决定，模型侧仍只能访问工作区内相对路径。验证命令**只来自部署方配置** `COLLAB_VERIFY_COMMAND`（SEC-A2 P2-2，PR #226 / merge `51cddf6`：请求体不再接受 `verify_command`，配置为空时带工作区的请求被拒绝；审计记录的命令 / 退出码 / 通过状态只取真实 `run_tests` 工具执行元数据，不解析模型输出文本）。
+* **默认关闭、显式入口**：`COLLAB_ENABLED=false`，不进意图路由；入口是 `POST /api/v1/collab`、`python -m app.cli collab` 与演示脚本。`COLLAB_ENABLED=1` 时若管理后台口令为空或开启 `GATEWAY_ALLOW_INSECURE=1`，启动期 fail-closed 拒绝（SEC-A2 P2-2，PR #226 / merge `51cddf6`）。协作挂起活在 LangGraph checkpoint，由 `resume()` 放行（飞书卡片回调不服务协作）。
 
 ### 3. Evaluate + Guard 双层运行时防御与 HITL
 
@@ -314,19 +314,19 @@ uv run python scripts/doctor.py # 环境诊断：Python / .env / 端口 / Redis 
 > [!TIP]
 > **Windows 用户**：请用 `python -m app` 启动（而不是直接 `uvicorn`）——它会在 Uvicorn 建 loop 前切换到 Selector 事件循环，psycopg 的异步 pgvector 连接池需要它。
 
-- 持久化依赖用仓库 Compose 起：`docker compose -f docker-compose.dev.yml up -d redis postgres`（Redis `6380` / pgvector `5433` / 应用 `8081`，避开常用端口）。**该 compose 仅限本地开发（dev-only，不用于生产）**：三个已发布端口只绑定 `127.0.0.1`；Postgres 不再有默认口令，需先设 `POSTGRES_PASSWORD`（`${POSTGRES_PASSWORD:?}` 强制要求），并与 `.env` 里的 `VECTOR_DB_DSN` / `CODE_REVIEW_DATABASE_URL` 口令一致；Redis 仅靠 loopback 绑定避免对外暴露，同样不用于生产。
+- 持久化依赖用仓库 Compose 起：`docker compose -f docker-compose.dev.yml up -d redis postgres`（Redis `6380` / pgvector `5433` / 应用 `8081`，避开常用端口）。**该 compose 仅限本地开发（dev-only，不用于生产；SEC-A2 P2-3，PR #226 / merge `51cddf6`）**：三个已发布端口只绑定 `127.0.0.1`；Postgres 不再有默认口令，需先设 `POSTGRES_PASSWORD`（`${POSTGRES_PASSWORD:?}` 强制要求），并与 `.env` 里的 `VECTOR_DB_DSN` / `CODE_REVIEW_DATABASE_URL` 口令一致；Redis 仅靠 loopback 绑定避免对外暴露，同样不用于生产。
 - ⚠️ **别在 `.worktrees\*` 里直接 `docker compose up`**：项目名按当前目录推导，会新建 `<目录名>-postgres-1` 和一个空数据卷，连到的不是同一套数据。要手动起就显式带 `-p moa-gateway`，否则用下面的一键脚本（它固定从仓库根调用）。
 - 演示前一键起停：`powershell -ExecutionPolicy Bypass -File scripts\start_stack.ps1`（按序拉起容器 → Ollama → 应用，等 `/healthz` 通过）。
-- 访问入口：`/dashboard`（管理后台；产品视图见 `/dashboard/product/approvals`（审批与交付运营中心，ADR-045，写端点仅白名单 abandon / push-decision / merge-decision 三个 POST，其余视图仍只读）、`/runs`、`/evidence`、`/pr-ci`）、`/dashboard/chat`（自主任务对话）、`/health` 与 `/healthz`（健康检查）。
+- 访问入口：`/dashboard`（管理后台；产品视图见 `/dashboard/product/approvals`（审批队列，ADR-045 审批与交付运营中心，写端点仅白名单 abandon / push-decision / merge-decision 三个 POST，其余视图仍只读）、`/dashboard/product/runs`、`/dashboard/product/evidence`、`/dashboard/product/pr-ci`）、`/dashboard/chat`（自主任务对话）、`/health` 与 `/healthz`（健康检查）。
 
 > [!TIP]
 > **换目标仓库不改主配置**：`config/repos/<owner>/<repo>.toml` 保存单个目标仓库的知识配置（ADR-041）。
 
 ---
 
-> **Dashboard 现状**：`/dashboard` 已提供只读产品界面——审批队列、DeliveryRun 详情、证据链、PR/CI 状态（`/dashboard/product/approvals`、`/runs`、`/evidence`、`/pr-ci`），原有维护页折叠在「维护者工具」中。
+> **Dashboard 现状**：`/dashboard` 已提供产品界面——审批队列（含白名单写端点）、DeliveryRun 列表与详情、证据链、PR/CI 状态（`/dashboard/product/approvals`、`/dashboard/product/runs`、`/dashboard/product/runs/{run_id}`、`/dashboard/product/evidence`、`/dashboard/product/pr-ci`），其余视图只读，原有维护页折叠在「维护者工具」中。五页已于 2026-12-24 按样板完成视觉对齐与 390px 移动档修复（PR #225 / merge `ea5302d`；逐项核对表见 `docs/assets/wdva/CHECKLIST.md`，截图使用隔离演示数据、不入生产）。
 >
-> 审批中心已落地（12-10 冻结契约，证据 `docs/acceptance/approval-center-20261210T113554Z/report.md` pass）：`/dashboard/product/approvals` 为审批与交付运营中心（ADR-045），写端点仅白名单 abandon / push-decision / merge-decision 三个 POST，其余视图仍只读。
+> 审批队列已落地（ADR-045 审批与交付运营中心；12-10 冻结契约，证据 `docs/acceptance/approval-center-20261210T113554Z/report.md` pass）：`/dashboard/product/approvals` 写端点仅白名单 abandon / push-decision / merge-decision 三个 POST，其余视图仍只读。
 >
 > `design-preview/` 保留 2026-11 的 3 视图重设计草案（可信度总览 / 事件台 / 状态库）与 `HANDOFF.md`，这 3 个视图本身仍未实现；目录里的 `ui-screenshots/` 则是 2026-12-01 已实现产品界面的真实截图（含改前/改后对照）。
 
@@ -437,6 +437,15 @@ Actions job logs，脱敏、限量后生成本地 JSON / Markdown / `DeliveryReq
 bundle hash 与人工审批，PR 创建后进入现有合并通道。Verifier 是预注册实验 S1，
 默认关闭。CI 失败已有只读诊断（ADR-032），但仍转人工，不自动修复。
 
+Warden 交付链另有一个 10 节点 LangGraph 对照实现
+`apps/code_review_pipeline/delivery/langgraph_flow.py`（PR #224 / merge `a6823c9`）：
+仅用于与自建 FSM `DeliveryFlow` 逐字段对拍（3 个确定性场景 `diff_count=0`）及 HITL
+`interrupt()` / `Command(resume=...)` 演示，入口
+`uv run --extra langgraph python scripts/wd_lg1_warden_demo.py`，证据见
+`docs/acceptance/wd-lg-1-20261223/report.md`；不被任何产品路由、CLI 或 `ENGINE` 分支调用，
+主链仍是 `DeliveryFlow`。默认 `InMemorySaver` 只在本进程内有效、重启不存活；可选 SQLite
+checkpointer 仅作跨进程恢复演示，不是生产持久化（跨进程事实源仍是 `DeliveryRun` 记录）。
+
 ---
 
 ## 🧪 质量保障与门禁
@@ -458,7 +467,7 @@ GitHub Actions CI（Python 3.13）主链依次执行：pytest → ruff → 防�
 ## 📏 口径与边界
 
 - **红队 100% 是防漂移不变量**：用例与策略正则出自同一设计者，100% 证明"没有漂移"，不是泛化能力的证据；它的作用是防回归。
-- **意图 Eval 只测正则表**：50 条中 46 条（92%）正则直出、4 条落默认意图——该维度不注入 LLM，"默认值命中默认值"；模型兜底路径的稳定性由 `intent_consistency` 维度单独测（预热后 55/55 一致）。
+- **意图 Eval 只测正则表**：50 条中 46 条（92%）正则直出、4 条落默认意图——该维度不注入 LLM，"默认值命中默认值"；模型兜底路径的稳定性由 `intent_consistency` 维度单独测。本轮复核：`evals/datasets/intent_consistency.jsonl` 当前 20 条 × `CONSISTENCY_REPEATS=5`（`evals/run_evals.py`）= 100 次调用；历史实测为 2026-09-22 的 11 条 × 5 次、单独预热后 55/55 一致（`docs/adr/adr-011-intent-consistency-and-degradation-visibility.md`；同轮完整活体跑 0.9091、2 次冷启动降级），当前 20 条口径尚未在本机重跑，`--offline` 下该维度标 `skipped`。
 - **e2e 的 `intent_match` 是"与数据集标签的偏离率"，不是路由准确率**；judge 均分随机器 / 模型变化，不写死数字。
 - **HITL 不跨重启**：会话状态在进程内、挂起记录在 Redis，重启后未决审批按 ADR-012 惰性作废（审计 `hitl_expired`）并告知用户——这是有意为之，要么接外部状态存储，要么承认它只在进程生命周期内有效。
 - **同会话是排队的，不是并行的**：`MoAPipeline.run` 整个请求生命周期独占该会话（先到先处理，跨会话完全并行）——同会话并发投喂过去会撞出 `invalid_state_transition` 500，现在改为排队。代价是同一会话里一条慢请求会挡住下一条（LLM 超时上限之内）；不限流的匿名请求共用同一把锁（ADR-016 §五）。
@@ -473,5 +482,5 @@ GitHub Actions CI（Python 3.13）主链依次执行：pytest → ruff → 防�
 <div align="center">
 <sub><b>Python 3.13 · FastAPI · LangGraph · Redis · pgvector · Elasticsearch · uv</b></sub>
 <br>
-<sub>本 README 的每个定量声明都可用上文命令在本地复现（bench 曲线那条真花钱） · 架构决策归档于 docs/adr/（45 份）</sub>
+<sub>本 README 的定量声明附实测口径与复跑入口（bench 曲线那条真花钱）；数据集变更后未重跑的旧实测已就地标注，不冒充当前结果 · 架构决策归档于 docs/adr/（45 份）</sub>
 </div>
