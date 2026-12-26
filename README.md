@@ -356,12 +356,12 @@ moa-gateway/
 ├── delivery/    # 定位与减法清单（对外口径的单一来源）+ 交付材料摘要
 ├── docs/
 │   ├── adr/                           # ADR-002 ~ ADR-046
-│   ├── archive/                       # 历史文档 9 份（未按此实施，见 archive/README.md）
+│   ├── archive/                       # 历史文档 10 份（未按此实施，见 archive/README.md）
 │   ├── multi-agent-collaboration.md # 协作链路架构与并发写治理说明
 │   ├── multi-agent-experiment-bench.md # Experiment/Trial/Run Record 契约与复跑语义
 │   ├── multi-agent-experiment-conclusions.md # 剂量实验结论归档（已冻结）
 │   └── retrieval-evaluation.md      # 检索 gold set、度量基线与精排止损归档
-├── evals/       # 数据集与 run_evals.py（intent / guard / e2e / retrieval / hitl_feedback）
+├── evals/       # 数据集与 run_evals.py（intent / intent_consistency / guard / tool_selection / e2e / retrieval / hitl_feedback）
 ├── scripts/     # 演示与验收：run_collaboration / rag_case / compare_rerank / doctor / redteam …
 └── tests/       # 单元、契约、双引擎 Parity 与外部存储集成测试
 ```
@@ -462,7 +462,7 @@ GitHub Actions CI（Python 3.13）主链依次执行：pytest → ruff → 防�
 - **e2e 的 `intent_match` 是"与数据集标签的偏离率"，不是路由准确率**；judge 均分随机器 / 模型变化，不写死数字。
 - **HITL 不跨重启**：会话状态在进程内、挂起记录在 Redis，重启后未决审批按 ADR-012 惰性作废（审计 `hitl_expired`）并告知用户——这是有意为之，要么接外部状态存储，要么承认它只在进程生命周期内有效。
 - **同会话是排队的，不是并行的**：`MoAPipeline.run` 整个请求生命周期独占该会话（先到先处理，跨会话完全并行）——同会话并发投喂过去会撞出 `invalid_state_transition` 500，现在改为排队。代价是同一会话里一条慢请求会挡住下一条（LLM 超时上限之内）；不限流的匿名请求共用同一把锁（ADR-016 §五）。
-- **OTel 是预留接口，不是链路**：生产代码当前 1 处 `start_as_current_span`（`app/channels/webhook.py`），未声明 exporter 依赖，设了端点也只落到 console；补齐 exporter 已于 11-20 定方向但未落地，旧文“2 个 span”作废。
+- **OTel 是预留接口，不是链路**：生产代码当前 1 处 `start_as_current_span`（`app/routes/webhook.py`），未声明 exporter 依赖，设了端点也只落到 console；补齐 exporter 已于 11-20 定方向但未落地，旧文“2 个 span”作废。
 - **协作链路边界**（ADR-022）：不进意图路由、不驱动会话 FSM；checkpointer 默认是单机 SQLite（`COLLAB_CHECKPOINT_PATH`，显式注入其它实现或 `:memory:` 可覆盖），CLI 的 mock 快捷路径仍用进程内 `InMemorySaver`；`COLLAB_LLM=litellm` 解析失败会降级规则式 mock；`depends_on` 已按依赖波次真实调度，工作区工具必须显式配置 `COLLAB_WORKSPACE_ROOT` 与 `COLLAB_VERIFY_COMMAND`（缺任一即拒绝工作区请求，fail-closed）。
 - **成本量化本地不可验**：`avg_cost_usd` 恒 0（本地 Ollama 不计费）；`hitl_feedback` 4 条全是本地模拟种子，介入率无统计意义。
 - **评测基线**：`docs/acceptance/eval-baseline-v1.md` / `v2.md` 留了 26 例多轮基线与 Wilson 区间；单次报告仍覆盖写、不入库，结论未回流到决策点——这是"改进闭环"缺失的如实记录。

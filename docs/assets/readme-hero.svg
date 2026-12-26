@@ -53,7 +53,7 @@
       <text x="494" y="236" fill="#CBD5E1">审计链可质证</text>
     </g>
 
-    <text x="0" y="296" font-family="ui-monospace,'Cascadia Code',Consolas,monospace" font-size="11" letter-spacing="0.6" fill="#526273">Python 3.12 · FastAPI · FSM + LangGraph parity · pgvector · Redis</text>
+    <text x="0" y="296" font-family="ui-monospace,'Cascadia Code',Consolas,monospace" font-size="11" letter-spacing="0.6" fill="#526273">Python 3.13 · FastAPI · FSM + LangGraph parity · pgvector · Redis</text>
   </g>
 
   <g transform="translate(824 56)">
