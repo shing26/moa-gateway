@@ -128,11 +128,12 @@ HTTP（需鉴权，`/api/` 前缀本来就在受保护侧）：
 curl -X POST localhost:8000/api/v1/collab -H 'X-Gateway-Token: $TOKEN' \
      -d '{"task":"...","session_id":"web:demo"}'
 
-# 显式给专家一个工作区与固定验证命令（路径必须落在 COLLAB_WORKSPACE_ROOT 内）
+# 显式给专家一个工作区（路径必须落在 COLLAB_WORKSPACE_ROOT 内）。
+# 验证命令只取部署方配置 COLLAB_VERIFY_COMMAND；请求体不要发送 verify_command，
+# 非空值会被 400 拒绝。
 curl -X POST localhost:8000/api/v1/collab -H 'X-Gateway-Token: $TOKEN' \
      -H 'Content-Type: application/json' \
-     -d '{"task":"读取项目并运行验证","workspace_path":"demo-project",
-          "verify_command":["python","-m","pytest","-q"]}'
+     -d '{"task":"读取项目并运行验证","workspace_path":"demo-project"}'
 
 curl localhost:8000/api/v1/collab/pending/<trace_id> -H 'X-Gateway-Token: $TOKEN'
 curl -X POST localhost:8000/api/v1/collab/approve -H 'X-Gateway-Token: $TOKEN' \

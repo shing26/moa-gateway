@@ -28,6 +28,15 @@
 - `tests/unit/test_sec_a2_collab_command.py`（新增：命令注入收敛 + 审计字段断言）
 - `plans/SEC-A2.md`
 
+### 本轮整改追加（独立复验 FAIL）
+
+独立 Verifier 复验发现 P1：`collaboration.py` 用正则从模型自由文本解析退出码/通过状态，且未真实执行时仍无条件审计配置命令，模型文本可伪造审计结果。追加以下路径，仅用于把真实 `run_tests` 的工具执行结果以结构化元数据传到审计层，并修正过期文档：
+
+- `app/agents/stubs.py`（在真实工具循环中把 `run_tests` 的结构化执行元数据写入 `agent_local_slot`）
+- `app/agents/workspace_tools.py`（`run_tests` 产出实际 argv、exit_code、passed 的结构化元数据）
+- `app/agents/tool_contract.py`（为 `ToolCallOutcome` 增加可选 metadata 透传字段，保持既有 `str` 返回值兼容）
+- `docs/multi-agent-collaboration.md`（仅修正仍教客户端发送 `verify_command` 的过期段落）
+
 ## 2. Acceptance criteria
 
 - Targeted tests and the existing full suite are green; report exact commands + results.
@@ -35,14 +44,17 @@
 - `docker compose -f docker-compose.dev.yml config` validates (if Docker is available; otherwise a static test asserts the required properties).
 - Branch pushed, one PR opened against `main`, PR left unmerged.
 - Commit is scoped to the Allowed paths; report HEAD SHA and `git status --short`.
+- 整改轮附加（不弱化上述任何验收项）：`collab_exec_command` / `collab_exec_exit` / `collab_exec_passed` 只来自真实 `run_tests` 工具执行的结构化元数据，模型输出文本不能伪造；无真实执行时命令为空且 exit/passed 为 `None`；真实执行成功或失败后再由模型输出自然语言总结，审计仍与真实结果一致；多次实际执行记录最后一次；文档不再教客户端发送 `verify_command`。
 
 ## 3. Verification commands
 
 在冻结计划时按仓库现状（CI `.github/workflows/ci.yml`、`pyproject.toml`）选定；Docker 在本机不可用（`docker` 命令不存在），compose 校验走静态测试：
 
 ```sh
-# 最窄相关测试（collab / config / compose / 启动）
-uv run pytest tests/unit/test_collab_routes.py tests/unit/test_collaboration.py tests/unit/test_config.py tests/unit/test_sec_a2_collab_command.py tests/unit/test_sec_a2_compose_hardening.py -q
+# 最窄相关测试（collab / config / compose / 启动 / 实验 CLI）
+uv run pytest tests/unit/test_collab_routes.py tests/unit/test_collaboration.py tests/unit/test_config.py tests/unit/test_sec_a2_collab_command.py tests/unit/test_sec_a2_compose_hardening.py tests/unit/test_run_experiment_cli.py -q
+# 协作 checkpoint / 配置一致性回归（本轮补充）
+uv run pytest tests/unit/test_collaboration_checkpoint.py tests/unit/test_config_consistency.py -q
 # 全量单测（与 CI 一致）
 uv run pytest tests/unit -v
 # lint（CI: ruff check .）
@@ -51,6 +63,10 @@ uv run ruff check .
 uv run bandit -r app -q -s B105,B107,B110,B112,B324
 # 启动导入检查（CI）
 uv run python -c "import app.main"
+# 源补丁脚本检查（CI）
+uv run python scripts/check_no_source_patch.py
+# lock 一致性
+uv lock --check
 # compose 静态断言（Docker 不可用时的替代）
 uv run pytest tests/unit/test_sec_a2_compose_hardening.py -q
 ```

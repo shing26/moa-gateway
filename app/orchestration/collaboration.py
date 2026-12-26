@@ -96,11 +96,6 @@ _AUDIT_EXCERPT = 2000
 # 这两种 status 表示"这个子任务已经没救了"，图不该再送去评审，直接走升级腿。
 _ESCALATED_STATUSES = frozenset({"pending_review", "error"})
 
-# run_tests 工具的输出约定（app/agents/workspace_tools.py）：
-#   $ <argv>\n退出码 <code>（通过|未通过）\n<output>
-# 审计用这条行解析"实际执行的命令"的退出/结果，不在审计里记录不可信请求体。
-_EXEC_RESULT_RE = re.compile(r"退出码 (\d+)（(通过|未通过)）")
-
 # 专家池：Supervisor 只能把子任务派给这些已注册的 Agent。这是"handoff 复用现有
 # AGENT_REGISTRY"的具体边界——协作链路不引入新的 Agent 实现。
 EXPERT_KEYS: tuple[str, ...] = ("coder", "general", "review")
@@ -382,15 +377,6 @@ def _configured_verify_command(cfg: Any) -> tuple[str, ...]:
     if isinstance(raw, (list, tuple)):
         return tuple(str(token) for token in raw)
     return ()
-
-
-def _extract_exec_result(output: str) -> tuple[int | None, bool | None]:
-    """从 run_tests 工具输出里解析退出码与通过/未通过；没跑测试时返回 (None, None)。"""
-    match = _EXEC_RESULT_RE.search(output or "")
-    if not match:
-        return None, None
-    exit_code = int(match.group(1))
-    return exit_code, exit_code == 0
 
 
 # 规划用的切分符。刻意不含逗号/顿号：那会把一个完整句子拆碎，而中文任务里
@@ -1347,7 +1333,16 @@ class CollabOrchestrator:
                 "tool_arg_rejections": rejections,
             }
         )
-        await self._audit_subtask(state, subtask, output, metrics, attempts)
+        raw_execution = envelope.agent_local_slot.get("verify_execution")
+        verify_execution = raw_execution if isinstance(raw_execution, dict) else None
+        await self._audit_subtask(
+            state,
+            subtask,
+            output,
+            metrics,
+            attempts,
+            verify_execution=verify_execution,
+        )
         return updates
 
     async def _node_critic(self, state: CollabState) -> dict[str, Any]:
@@ -1693,13 +1688,40 @@ class CollabOrchestrator:
         output: str,
         metrics: dict[str, Any],
         attempts: int,
+        *,
+        verify_execution: dict[str, Any] | None = None,
     ) -> None:
         """每个子任务落一条，与同一次协作的其它条目共享 trace_id。
 
-        P2-2：审计记录**实际执行的验证命令**（部署方配置）与工作区、调用方以及
-        命令退出/结果；不记录原始请求体，也不记录任何口令。
+        P2-2：审计记录**实际执行的验证命令**与工作区、调用方以及命令退出/结果；
+        不记录原始请求体，也不记录任何口令。
+
+        ``collab_exec_*`` 只取 ``run_tests`` 工具真实执行后产出的结构化元数据，
+        绝不解析模型自由文本，所以模型写"退出码 0（通过）"不能伪造结果。没有
+        真实执行时命令为空、exit/passed 为 ``None``。同一子任务多次真实执行时，
+        工具循环记录最后一次实际执行，审计即记录该次。
         """
-        exec_exit, exec_passed = _extract_exec_result(output)
+        exec_command = ""
+        exec_exit: int | None = None
+        exec_passed: bool | None = None
+        if (
+            isinstance(verify_execution, dict)
+            and verify_execution.get("tool") == "run_tests"
+        ):
+            argv = verify_execution.get("argv")
+            exit_code = verify_execution.get("exit_code")
+            passed = verify_execution.get("passed")
+            if (
+                isinstance(argv, (list, tuple))
+                and argv
+                and all(isinstance(token, str) for token in argv)
+                and not isinstance(exit_code, bool)
+                and isinstance(exit_code, int)
+                and isinstance(passed, bool)
+            ):
+                exec_command = " ".join(argv)
+                exec_exit = exit_code
+                exec_passed = passed
         entry = AuditEntry(
             trace_id=state["trace_id"],
             session_id=state["session_id"],
@@ -1713,9 +1735,7 @@ class CollabOrchestrator:
                 "collab_round": int(state.get("round", 0) or 0),
                 "collab_attempts": int(attempts or 0),
                 "collab_workspace": str(state.get("workspace_path", "") or ""),
-                "collab_exec_command": " ".join(
-                    str(token) for token in (state.get("verify_command") or ())
-                ),
+                "collab_exec_command": exec_command,
                 "collab_caller_user": str(state.get("user_id", "") or ""),
                 "collab_caller_session": str(state.get("session_id", "") or ""),
                 "collab_caller_channel": str(state.get("channel", "") or ""),

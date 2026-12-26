@@ -49,6 +49,24 @@ SESSION_ID_PARAM = "session_id"
 OutcomeKind = Literal["ok", "rejected", "failed"]
 
 
+class ToolOutput(str):
+    """工具返回文本，并可选携带机器可读的执行元数据。
+
+    普通工具照旧直接返回 ``str``；需要让上层记录"真实执行了什么"的工具
+    （目前是 ``run_tests``）返回本类型。元数据只由工具实现产生，不来自模型
+    参数或模型输出文本。
+    """
+
+    metadata: dict[str, Any]
+
+    def __new__(
+        cls, text: str, metadata: dict[str, Any] | None = None
+    ) -> "ToolOutput":
+        value = super().__new__(cls, text)
+        value.metadata = dict(metadata or {})
+        return value
+
+
 @dataclass(frozen=True)
 class ToolCallOutcome:
     """一次工具调用的结果。``detail`` 的含义随 ``kind`` 变化：
@@ -56,10 +74,14 @@ class ToolCallOutcome:
     * ``ok``       —— handler 的返回值原文
     * ``rejected`` —— 参数被拒的原因（简短中文，会回填给模型让它自纠）
     * ``failed``   —— handler 抛出的异常文本
+
+    ``metadata`` 只会在 handler 实际成功返回结构化 ``ToolOutput`` 时出现；
+    拒绝或执行失败都不会伪造执行元数据。
     """
 
     kind: OutcomeKind
     detail: str
+    metadata: dict[str, Any] | None = None
 
 
 def _missing_required(err: jsonschema.ValidationError) -> str:
@@ -145,13 +167,19 @@ async def call_tool(
         output = await tool.handler(**args)
     except Exception as exc:  # noqa: BLE001 - 工具失败降级成 observation 是有意设计
         return ToolCallOutcome("failed", str(exc))
-    return ToolCallOutcome("ok", str(output))
+    metadata = getattr(output, "metadata", None)
+    return ToolCallOutcome(
+        "ok",
+        str(output),
+        metadata=dict(metadata) if isinstance(metadata, dict) and metadata else None,
+    )
 
 
 __all__ = [
     "SESSION_ID_PARAM",
     "OutcomeKind",
     "ToolCallOutcome",
+    "ToolOutput",
     "call_tool",
     "validate_tool_args",
 ]

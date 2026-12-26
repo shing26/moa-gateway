@@ -24,7 +24,7 @@ from pathlib import Path
 
 from app.agents.command_runner import resolve_program, run_command
 from app.agents.subprocess_env import harden_git_argv, isolated_env
-from app.agents.tool_contract import ToolCallOutcome, call_tool
+from app.agents.tool_contract import ToolCallOutcome, ToolOutput, call_tool
 from app.agents.tools import AgentTool, ToolRegistry
 
 #: 允许 agent 追加到验证命令后面的筛选开关。**白名单**，不是黑名单：
@@ -726,8 +726,18 @@ def build_toolset(
         finally:
             await asyncio.to_thread(shutil.rmtree, temporary_parent, True)
         status = "通过" if result.passed else "未通过"
-        return (
+        text = (
             f"$ {' '.join(argv)}\n退出码 {result.exit_code}（{status}）\n{result.output}"
+        )
+        # 审计只认这里产出的真实执行元数据，不从模型最终输出文本解析结果。
+        return ToolOutput(
+            text,
+            metadata={
+                "tool": "run_tests",
+                "argv": [str(token) for token in argv],
+                "exit_code": int(result.exit_code),
+                "passed": bool(result.passed),
+            },
         )
 
     register(
