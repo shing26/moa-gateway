@@ -181,6 +181,30 @@ def _tool_runtime(envelope: AgentEnvelope):
     )
 
 
+def _verify_execution_metadata(metadata: Any) -> dict[str, Any] | None:
+    """从 ``run_tests`` 的结构化工具结果里取出审计所需字段。"""
+    if not isinstance(metadata, dict) or metadata.get("tool") != "run_tests":
+        return None
+    argv = metadata.get("argv")
+    exit_code = metadata.get("exit_code")
+    passed = metadata.get("passed")
+    if (
+        not isinstance(argv, (list, tuple))
+        or not argv
+        or not all(isinstance(token, str) for token in argv)
+        or isinstance(exit_code, bool)
+        or not isinstance(exit_code, int)
+        or not isinstance(passed, bool)
+    ):
+        return None
+    return {
+        "tool": "run_tests",
+        "argv": list(argv),
+        "exit_code": exit_code,
+        "passed": passed,
+    }
+
+
 async def execute_tool_loop(
     *,
     llm: Any,
@@ -361,6 +385,13 @@ async def execute_tool_loop(
                         outcome_kind = outcome.kind
                         if outcome.kind == "ok":
                             observation = outcome.detail
+                            if tool.name == "run_tests":
+                                execution = _verify_execution_metadata(outcome.metadata)
+                                if execution is not None:
+                                    # 多次真实执行时记录最后一次实际执行；拒绝或
+                                    # 异常不会覆盖。全程无真实执行则键不存在，
+                                    # 审计命令为空且 exit/passed 为 None。
+                                    slot["verify_execution"] = execution
                         elif outcome.kind == "rejected":
                             observation = f'{{"error": "参数被拒：{outcome.detail}"}}'
                             slot["tool_arg_rejections_total"] = int(

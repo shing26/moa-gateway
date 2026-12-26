@@ -81,6 +81,12 @@ for name in ("FEISHU_VERIFICATION_TOKEN", "FEISHU_ENCRYPT_KEY", "HITL_APPROVER_I
     os.environ[name] = ""
 os.environ["GATEWAY_ALLOW_INSECURE"] = "1"
 
+# 协作链路的配置同理由：开发者 .env 若开着 COLLAB_ENABLED 或配了
+# COLLAB_VERIFY_COMMAND，会让协作相关单测继承本机配置。置空 = 未配置
+# （fail-closed 相关测试各自显式 monkeypatch）。
+for name in ("COLLAB_ENABLED", "COLLAB_VERIFY_COMMAND"):
+    os.environ[name] = ""
+
 # 向量库集成测试：未配置 VECTOR_DB_DSN 时跳过需要真实 PG 连接的测试。
 # 这些测试验证的是 pgvector client 的行为，不是业务逻辑，跳过不影响单元测试覆盖。
 _needs_vector_db = pytest.mark.skipif(

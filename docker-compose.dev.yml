@@ -1,8 +1,15 @@
+# dev-only（仅限本地开发，not for production，不用于生产）
+#
+# 暴露面已缩减（P2-3）：
+#   * 三个已发布端口（6380 / 5433 / 8081）只绑定 127.0.0.1（loopback）；
+#   * Postgres 不再提供默认回退口令，必须显式设置 POSTGRES_PASSWORD
+#     （${POSTGRES_PASSWORD:?} 强制要求）；
+#   * Redis 通过 loopback 端口绑定避免对外暴露，未设口令，同样仅限 dev。
 services:
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]
-    ports: ["${REDIS_PORT:-6380}:6379"]
+    ports: ["127.0.0.1:${REDIS_PORT:-6380}:6379"]
     volumes:
       - redis_data:/data
     healthcheck:
@@ -13,10 +20,10 @@ services:
 
   postgres:
     image: pgvector/pgvector:pg16
-    ports: ["${POSTGRES_PORT:-5433}:5432"]
+    ports: ["127.0.0.1:${POSTGRES_PORT:-5433}:5432"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-gateway}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gateway}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
       POSTGRES_DB: ${POSTGRES_DB:-gateway}
     volumes:
       - gateway_pgdata:/var/lib/postgresql/data
@@ -32,7 +39,7 @@ services:
 
   gateway:
     build: .
-    ports: ["${GATEWAY_PORT:-8081}:8080"]
+    ports: ["127.0.0.1:${GATEWAY_PORT:-8081}:8080"]
     environment:
       - ENV=dev
       - MOA_ENV=dev

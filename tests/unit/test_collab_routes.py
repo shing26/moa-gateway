@@ -104,7 +104,8 @@ def test_run_returns_the_full_result_shape(monkeypatch) -> None:
     assert fake.ran[0]["channel"] == "web"
 
 
-def test_run_passes_explicit_workspace_configuration(monkeypatch) -> None:
+def test_run_rejects_client_supplied_verify_command(monkeypatch) -> None:
+    """P2-2：请求体的 verify_command 一律显式拒绝，客户端没有提供命令的通道。"""
     from app.config import settings
 
     fake = _FakeOrchestrator()
@@ -120,9 +121,53 @@ def test_run_passes_explicit_workspace_configuration(monkeypatch) -> None:
             },
         )
 
+    assert res.status_code == 400
+    assert "verify_command" in res.json()["message"]
+    assert fake.ran == []
+
+
+def test_run_does_not_forward_verify_command_to_orchestrator(monkeypatch) -> None:
+    """路由不再把任何验证命令传给编排器；命令只由部署方配置解析。"""
+    from app.config import settings
+
+    fake = _FakeOrchestrator()
+    monkeypatch.setattr(settings, "collab_enabled", True, raising=False)
+    monkeypatch.setattr(collab_route, "_orchestrator", fake)
+    with app_client(app) as client:
+        res = client.post(
+            "/api/v1/collab",
+            json={
+                "task": "读取项目并验证",
+                "workspace_path": "D:/HermesData/moa-gateway",
+            },
+        )
+
     assert res.status_code == 200
     assert fake.ran[0]["workspace_path"] == "D:/HermesData/moa-gateway"
-    assert fake.ran[0]["verify_command"] == ["python", "-m", "pytest", "-q"]
+    assert "verify_command" not in fake.ran[0]
+
+
+def test_run_returns_400_when_workspace_command_is_not_configured(
+    monkeypatch,
+) -> None:
+    """P2-2：部署方未配验证命令时，带 workspace 的请求 fail-closed。"""
+    from app.config import settings
+
+    class _RejectingOrchestrator(_FakeOrchestrator):
+        async def run(self, **kwargs):
+            await super().run(**kwargs)
+            raise ValueError("COLLAB_VERIFY_COMMAND 未配置")
+
+    monkeypatch.setattr(settings, "collab_enabled", True, raising=False)
+    monkeypatch.setattr(collab_route, "_orchestrator", _RejectingOrchestrator())
+    with app_client(app) as client:
+        res = client.post(
+            "/api/v1/collab",
+            json={"task": "读取项目并验证", "workspace_path": "D:/HermesData/moa-gateway"},
+        )
+
+    assert res.status_code == 400
+    assert "COLLAB_VERIFY_COMMAND" in res.json()["message"]
 
 
 def test_pending_lookup_404_for_unknown_trace(monkeypatch) -> None:

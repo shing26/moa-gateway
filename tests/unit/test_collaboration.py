@@ -79,6 +79,7 @@ def _cfg(**overrides):
         "collab_llm": "mock",
         "collab_max_rounds": 2,
         "collab_max_subtasks": 4,
+        "collab_verify_command": "python -m pytest -q",
         "hitl_enabled": False,
         "default_role": "operator",
     }
@@ -1082,7 +1083,7 @@ def test_workspace_path_must_stay_inside_the_configured_root(tmp_path) -> None:
     )
 
     with pytest.raises(ValueError, match="越出工作区"):
-        orch._workspace_state(str(outside), ())
+        orch._workspace_state(str(outside))
 
 
 @pytest.mark.asyncio
