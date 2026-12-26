@@ -1133,10 +1133,21 @@
           document.getElementById('push-hitl-id').textContent = currentPush.hitl_id;
           document.getElementById('push-repo').textContent = btn.getAttribute('data-push-repo') || '—';
           document.getElementById('push-type').textContent = btn.getAttribute('data-push-type') || '—';
-          choice.textContent = pushDecision === 'approve' ? '批准推送' : '拒绝';
+          if (choice) choice.textContent = pushDecision === 'approve' ? '批准推送' : '拒绝';
+          var pushActionLabel = document.getElementById('push-action-label');
+          if (pushActionLabel) pushActionLabel.textContent = pushDecision === 'approve' ? '批准推送' : '拒绝';
           document.getElementById('push-bundle').textContent = btn.getAttribute('data-push-bundle') || '—';
           document.getElementById('push-expires').textContent = btn.getAttribute('data-push-expires') || '未记录';
           document.getElementById('push-run-id').textContent = currentRunId;
+          var pushExpires = Number(btn.getAttribute('data-push-expires') || '');
+          var pushExpiresText = pushExpires
+            ? ' · expires_at 剩余 ' + Math.max(0, Math.round((pushExpires - Date.now() / 1000) / 60)) + ' 分钟'
+            : '';
+          document.getElementById('push-context').textContent =
+            '推送 ' + (btn.getAttribute('data-push-branch') || btn.getAttribute('data-push-repo') || '—')
+            + ' · ' + (btn.getAttribute('data-push-type') || '推送审批') + pushExpiresText;
+          document.getElementById('push-confirm').textContent =
+            pushDecision === 'approve' ? '确认批准推送' : '确认拒绝';
           reason.value = '';
           token.value = '';
           statusEl.textContent = '';
@@ -1167,7 +1178,7 @@
           headers: { 'Content-Type': 'application/json', 'X-HITL-Approver-Token': tokenValue },
           body: JSON.stringify({
             hitl_id: currentPush && currentPush.hitl_id || document.getElementById('push-hitl-id').textContent,
-            decision: currentPush && currentPush.decision || (choice.textContent === '批准推送' ? 'approve' : 'reject'),
+            decision: currentPush && currentPush.decision || 'reject',
             reason: reasonText
           })
         }).then(function (res) {
@@ -1205,7 +1216,9 @@
           currentMergeRunId = btn.getAttribute('data-merge-approve') || btn.getAttribute('data-merge-reject') || '';
           var decision = btn.getAttribute('data-merge-kind') || 'reject';
           currentMerge = { run_id: currentMergeRunId, decision: decision, head_sha: btn.getAttribute('data-merge-sha') || '' };
-          mergeChoice.textContent = decision === 'approve' ? '批准合并' : '拒绝';
+          if (mergeChoice) mergeChoice.textContent = decision === 'approve' ? '批准合并' : '拒绝';
+          var mergeActionLabel = document.getElementById('merge-action-label');
+          if (mergeActionLabel) mergeActionLabel.textContent = decision === 'approve' ? '批准合并' : '拒绝';
           document.getElementById('merge-run-id').textContent = currentMergeRunId;
           document.getElementById('merge-repo').textContent = btn.getAttribute('data-merge-repo') || '—';
           document.getElementById('merge-pr').textContent = btn.getAttribute('data-merge-pr') || '—';
@@ -1214,6 +1227,14 @@
           document.getElementById('merge-bundle').textContent = btn.getAttribute('data-merge-bundle') || '—';
           document.getElementById('merge-ci').textContent = btn.getAttribute('data-merge-ci') || '未记录';
           document.getElementById('merge-state').textContent = btn.getAttribute('data-merge-state') || 'awaiting_approval';
+          var mergeCi = btn.getAttribute('data-merge-ci') || '';
+          var mergeCiText = mergeCi.indexOf('success') === 0 ? 'checks 全绿' : (mergeCi || 'checks 未记录');
+          document.getElementById('merge-context').textContent =
+            '合并 ' + (btn.getAttribute('data-merge-pr') || '—').replace(/^.*\/pull\//, 'PR #')
+            + (btn.getAttribute('data-merge-branch') ? ' ' + btn.getAttribute('data-merge-branch') : '')
+            + ' · ' + mergeCiText;
+          document.getElementById('merge-confirm').textContent =
+            decision === 'approve' ? '确认批准合并' : '确认拒绝';
           mergeReason.value = '';
           mergeToken.value = '';
           confirmCheck.checked = false;
