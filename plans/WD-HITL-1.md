@@ -71,7 +71,21 @@
 - 不合并、不部署、不发布、不打 tag、不删分支；Implementer 不自宣验收通过；不修改先前证据原件。
 
 ## 5. 实现记录（实现后按实填）
-- 持久化位置与键：待实现后填写。
-- TTL 取值与对齐说明：待实现后填写。
-- 降级内存语义：待实现后填写。
-- 清理时机：待实现后填写。
+- 持久化位置与键：复用现有 `SessionStore` 的 `RedisHitlStorage` 路径（`app/engine.py`，未新增第二套存储）；
+  键为 `moa:hitl_session:<session_id>`（与挂起 HITL 记录 `moa:hitl:<hitl_id>` 分开命名空间），
+  值为 `StateContext` 的 JSON 快照（`schema` / `session_id` / `trace_id` / `state` /
+  `retry_count` / `state_stack` / `metadata` / `hitl_pending`）。
+  写入时机：`Engine._handle_event_locked` 处理 `Event.NEEDS_HUMAN` 后。
+  恢复时机：`decide_hitl` 在 `_session_states` 缺失时先读快照并校验（必须 `SUSPENDED` 且
+  `hitl_pending=true`、`session_id` 一致），再应用 `HUMAN_APPROVED`/`HUMAN_REJECTED`。
+- TTL 取值与对齐说明：不设更短独立 TTL，复用底层存储默认 TTL——`RedisHitlStorage.DEFAULT_TTL = 3600` 秒
+  （或构造参数 `ttl` 覆盖值），与 `store_hitl` 写出的挂起记录同一有效期；实现上对持久化
+  `set` 传 `ttl=getattr(storage, "ttl", None)`。`test_hitl_restart_persistence.py` 断言默认 3600s
+  与自定义 120s 两种配置下会话状态 TTL 均等于挂起记录 TTL。
+- 降级内存语义：`SessionStore._has_durable_storage()` 要求 `_storage is not None` 且
+  `using_memory` 为假；无持久存储或 Redis 已降级为进程内存时**跳过持久化**；若写入过程中
+  发生降级则删除进程内存副本。`get_session_state` 在降级时返回 `None`，因此模拟重启后
+  仍按失效处理（`expired=True`）。storage 读/写异常与损坏载荷均记 warning 并视为不可用/
+  失效，不崩溃。
+- 清理时机：`HUMAN_APPROVED` / `HUMAN_REJECTED` 应用成功后、`RESET` / `CANCEL` 事件、
+  `Engine.reset_session()` 以及 `decide_hitl` 判失效时删除持久化快照；TTL 作为兜底。
