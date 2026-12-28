@@ -228,6 +228,10 @@ class RedisHitlStorage:
 class SessionStore:
     """Manages HITL requests pending human approval."""
 
+    # 持久化 FSM 会话状态的键前缀：与挂起 HITL 记录的 ``moa:hitl:<hitl_id>``
+    # 分开命名空间，避免与 trace_id 相撞。值是该会话的 StateContext JSON 快照。
+    SESSION_KEY_PREFIX = "moa:hitl_session"
+
     def __init__(self, storage: Any = None) -> None:
         self._pending_hitl: dict[str, HitlRequest] = {}
         self._storage = None
@@ -250,6 +254,95 @@ class SessionStore:
         if self._storage is None:
             return True
         return bool(getattr(self._storage, "using_memory", False))
+
+    @classmethod
+    def session_key(cls, session_id: str) -> str:
+        return f"{cls.SESSION_KEY_PREFIX}:{session_id}"
+
+    def _has_durable_storage(self) -> bool:
+        """是否存在跨进程权威的底层存储（无存储或已降级为进程内存时为假）。"""
+        return self._storage is not None and not self.using_memory
+
+    def store_session_state(self, session_id: str, context: StateContext) -> None:
+        """Persist an FSM context snapshot while a HITL request is pending.
+
+        **TTL 对齐**：不单独定义更短的 TTL，而是复用底层存储的默认有效期
+        （``RedisHitlStorage.DEFAULT_TTL == 3600`` 秒，构造参数 ``ttl`` 可覆盖），
+        与 ``store_hitl`` 写入的挂起记录一致，保证会话状态不会先于审批记录过期。
+
+        没有持久存储、或 Redis 已降级为进程内存时跳过：进程内存中的副本不能
+        跨重启存活，写进去只会伪装成"已持久化"。任何序列化/写入错误只告警，
+        不阻断当前请求（审批仍可在本进程内存内完成）。
+        """
+        if not self._has_durable_storage():
+            return
+        try:
+            payload = _encode_session_state(context)
+        except (TypeError, ValueError, RecursionError) as exc:
+            logger.warning(
+                "fsm session state not persisted (unserializable) session_id=%s: %s",
+                session_id, exc,
+            )
+            return
+        key = self.session_key(session_id)
+        ttl = getattr(self._storage, "ttl", None)
+        try:
+            self._storage.set(key, payload, ttl=ttl)
+        except Exception as exc:  # noqa: BLE001 - 持久化是旁路：写入失败只告警，不能拖垮请求
+            logger.warning(
+                "fsm session state persist failed session_id=%s: %s", session_id, exc
+            )
+            return
+        if self.using_memory:
+            # 本次写入期间 Redis 失败并降级：数据只落在进程内存里，不能当作跨重启持久化。
+            try:
+                self._storage.delete(key)
+            except Exception as exc:  # noqa: BLE001 - 清理内存副本失败只告警
+                logger.warning(
+                    "fsm session state fallback cleanup failed session_id=%s: %s",
+                    session_id, exc,
+                )
+            return
+        logger.info(
+            "fsm session state persisted session_id=%s state=%s ttl=%s",
+            session_id, context.state.value, ttl,
+        )
+
+    def get_session_state(self, session_id: str) -> StateContext | None:
+        """Load a persisted FSM context; missing/corrupt/unavailable → ``None``."""
+        if not self._has_durable_storage():
+            return None
+        key = self.session_key(session_id)
+        try:
+            raw = self._storage.get(key)
+        except Exception as exc:  # noqa: BLE001 - 读失败按不可用处理，decide_hitl 会判失效
+            logger.warning(
+                "fsm session state read failed session_id=%s: %s", session_id, exc
+            )
+            return None
+        if raw is None:
+            return None
+        if self.using_memory:
+            # 读取期间发生降级：拿到的只可能是进程内存副本，不是跨进程权威数据。
+            return None
+        try:
+            return _decode_session_state(session_id, raw)
+        except (TypeError, ValueError, RecursionError) as exc:
+            logger.warning(
+                "fsm session state corrupt session_id=%s: %s", session_id, exc
+            )
+            return None
+
+    def remove_session_state(self, session_id: str) -> None:
+        """Best-effort cleanup so a stale FSM snapshot cannot be replayed."""
+        if self._storage is None:
+            return
+        try:
+            self._storage.delete(self.session_key(session_id))
+        except Exception as exc:  # noqa: BLE001 - 清理失败只告警，TTL 仍会兜底
+            logger.warning(
+                "fsm session state cleanup failed session_id=%s: %s", session_id, exc
+            )
 
     def store_hitl(self, session_id: str, request: HitlRequest) -> None:
         hitl_id = request.trace_id or session_id
@@ -319,6 +412,69 @@ class SessionStore:
             self._pending_hitl.clear()
         else:
             self._storage.clear()
+
+
+_SESSION_STATE_SCHEMA = 1
+
+
+def _encode_session_state(context: StateContext) -> str:
+    """Serialize a ``StateContext`` snapshot for the durable HITL session store."""
+    metadata = dict(context.metadata)
+    state_stack = metadata.get("state_stack", [])
+    if not isinstance(state_stack, list):
+        state_stack = []
+    payload = {
+        "schema": _SESSION_STATE_SCHEMA,
+        "session_id": context.session_id,
+        "trace_id": context.trace_id,
+        "state": context.state.value,
+        "retry_count": context.retry_count,
+        "state_stack": list(state_stack),
+        "metadata": metadata,
+        "hitl_pending": bool(metadata.get("hitl_pending", False)),
+    }
+    return json.dumps(payload)
+
+
+def _decode_session_state(session_id: str, raw: str) -> StateContext:
+    """Decode a persisted FSM snapshot; raise on corrupt/incompatible payloads."""
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise TypeError("payload is not a JSON object")
+    state_value = data.get("state")
+    if not isinstance(state_value, str):
+        raise TypeError("missing state")
+    state = State(state_value)
+    if state is not State.SUSPENDED:
+        raise ValueError(f"state {state.value!r} is not awaiting human approval")
+    if data.get("session_id") != session_id:
+        raise ValueError("session_id mismatch")
+    metadata = data.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise TypeError("metadata is not a JSON object")
+    state_stack = data.get("state_stack", metadata.get("state_stack", []))
+    if not isinstance(state_stack, list) or not all(
+        isinstance(item, str) for item in state_stack
+    ):
+        raise ValueError("state_stack is not a list of strings")
+    retry_count = data.get("retry_count", 0)
+    if isinstance(retry_count, bool) or not isinstance(retry_count, int) or retry_count < 0:
+        raise ValueError("retry_count is not a non-negative integer")
+    trace_id = data.get("trace_id")
+    if trace_id is not None and not isinstance(trace_id, str):
+        raise ValueError("trace_id is not a string")
+    hitl_pending = data.get("hitl_pending", metadata.get("hitl_pending"))
+    if hitl_pending is not True:
+        raise ValueError("session state is not awaiting human approval")
+    restored_metadata = dict(metadata)
+    restored_metadata["state_stack"] = list(state_stack)
+    return StateContext(
+        state=state,
+        session_id=session_id,
+        trace_id=trace_id,
+        retry_count=retry_count,
+        metadata=restored_metadata,
+    )
 
 
 @dataclass
@@ -461,10 +617,19 @@ class Engine:
                 state_stack = state_stack[:-1]
         ctx.metadata["state_stack"] = state_stack
         self._session_states[event.session_id] = ctx
+        if event.event == Event.NEEDS_HUMAN:
+            # 挂起审批时把 FSM 上下文落到持久存储：进程重启后 decide_hitl 才能恢复。
+            self.session_store.store_session_state(event.session_id, ctx)
+        elif event.event in (
+            Event.HUMAN_APPROVED, Event.HUMAN_REJECTED, Event.RESET, Event.CANCEL
+        ):
+            # 审批已落定或会话被重置/取消：清掉持久化快照，避免陈旧状态重放。
+            self.session_store.remove_session_state(event.session_id)
         return SessionState(session_id=event.session_id, context=ctx, state_stack=state_stack)
 
     def reset_session(self, session_id: str) -> None:
         self._session_states.pop(session_id, None)
+        self.session_store.remove_session_state(session_id)
 
     async def decide_hitl(
         self, *, session_id: str, trace_id: str, approve: bool
@@ -476,23 +641,42 @@ class Engine:
         此时 ``INIT + HUMAN_APPROVED`` 是非法迁移——此前表现为 webhook 路径 500、
         飞书路径"处理审批时出错了"，而用户再点一次仍然失败，卡片变成点一次错一次的砖。
 
-        正确语义是"这套审批已失效"：调用方据此**消耗掉**挂起记录、明确告知用户重新
-        发起，并写 ``guard_action="hitl_expired"`` 审计。两个回调入口（飞书 /
-        webhook）共用本函数，避免两边语义漂移。
+        为避免重启后审批失效，会话到达 ``NEEDS_HUMAN`` 时 FSM 上下文已随挂起记录
+        写入同一持久存储（``SessionStore.store_session_state``）。本函数在内存状态
+        缺失时先恢复该快照，再推进 ``HUMAN_APPROVED`` / ``HUMAN_REJECTED``；成功
+        后清理持久化快照，保证同一审批的第二次决策不会重复生效。
+
+        仍无状态（从未持久化、TTL 过期、存储降级/异常、载荷损坏）时保持原语义：
+        这套审批已失效——调用方据此**消耗掉**挂起记录、明确告知用户重新发起，并写
+        ``guard_action="hitl_expired"`` 审计。两个回调入口（飞书 / webhook）共用本
+        函数，避免两边语义漂移。
         """
         event = Event.HUMAN_APPROVED if approve else Event.HUMAN_REJECTED
-        try:
-            result = await self.handle_event(MoAEvent(
-                trace_id=trace_id, event=event, session_id=session_id, text="",
-                context={"source": "hitl_callback"},
-            ))
-        except InvalidStateTransitionException:
-            logger.warning(
-                "hitl decision cannot be applied (session state lost) session=%s trace=%s",
-                session_id, trace_id,
-            )
-            return None, True
-        return result.context, False
+        async with self.session_lock(session_id):
+            if session_id not in self._session_states:
+                restored = self.session_store.get_session_state(session_id)
+                if restored is not None:
+                    self._session_states[session_id] = restored
+                    logger.info(
+                        "hitl decision restored persisted session state "
+                        "session=%s trace=%s state=%s",
+                        session_id, trace_id, restored.state.value,
+                    )
+            try:
+                result = await self.handle_event(MoAEvent(
+                    trace_id=trace_id, event=event, session_id=session_id, text="",
+                    context={"source": "hitl_callback"},
+                ))
+            except InvalidStateTransitionException:
+                logger.warning(
+                    "hitl decision cannot be applied (session state lost) session=%s trace=%s",
+                    session_id, trace_id,
+                )
+                # 走到这里说明该会话当前并不在等待人工审批（如已重置或已处理过），
+                # 残留的持久化快照不能再被后续决策恢复出来。
+                self.session_store.remove_session_state(session_id)
+                return None, True
+            return result.context, False
 
     def peek(self, session_id: str) -> StateContext | None:
         """Read-only view of a session's FSM context.
