@@ -1,0 +1,60 @@
+# ADR-047：飞书渠道审批层（长连接、统一闸门与证据链）
+
+- 状态：已接受（2027-01-02，WD-CHANNEL-1 契约实现）
+- 关联：ADR-021（审批门控合并）、ADR-042（飞书推送审批）、ADR-019（审计链）、ADR-046（Web 审批执行面）
+- 契约：`plans/WD-CHANNEL-1.md`
+
+## 背景
+
+Warden 的推送/合并审批分散在 HTTP 回调、飞书卡片与 Web 端点三条路径，口径不一致：
+身份与自审批校验各自实现；卡片回传值可能被伪造；过期/重复点击与 gate 错配没有统一
+拒绝原因；渠道决策没有进入同一份哈希链审计，也无法按 run_id / hitl_id 回读证据。
+
+## 决策
+
+1. **零公网暴露的长连接**：渠道接收走飞书官方 SDK 长连接（出站 WSS，
+   `lark_oapi.ws.Client`），心跳/重连由 SDK 承担；不新增回调地址、端口或隧道。
+   显式开关 `FEISHU_LONG_CONNECTION_ENABLED`（默认关）；缺 `FEISHU_APP_ID` /
+   `FEISHU_APP_SECRET` 或 SDK 不可用时状态为 `credentials_missing` /
+   `sdk_unavailable`（fail-closed），日志只记录定位字段，不打印 secret/token。
+   既有 `/feishu/event` 与 `/webhook/callback` HTTP 路径保留且不回归。
+2. **一套共用处理逻辑与闸门**：长连接事件与 HTTP 回调都归一为 `CardAction`，
+   经 `evaluate_card_action` 同一闸门后再进入 `_process_card_action`：
+   - 来源必须可信（验签回调 / SDK 长连接）；身份缺失 fail-closed。
+   - 操作者 open_id 必须在 `HITL_APPROVER_IDS` 内，否则 `not_allowlisted` 且**不消耗单据**。
+   - 卡片回传的 `gate` 只用于与单据真实类型比对，不匹配即 `wrong_gate`。
+   - 推送与合并是两张单、两个 decision；推送绑定 run/bundle（及 HEAD），
+     合并绑定 MergeRecord/run 的 HEAD 与 bundle，不一致为 `bundle_mismatch` / `head_mismatch`。
+   - `approver ≠ operator`：operator 只从服务端单据/run 读取（不信任卡片回传）；
+     `FEISHU_IDENTITY_MAP` 显式声明 `open_id=canonical`，同一人 `self_approval`，
+     无法证明不同人 `operator_unverified`（fail-closed）。
+   - 过期 `expired`（不改状态为通过、不执行推送/合并）；原子 `pop_hitl` 认领，
+     并发/重复得到 `already_claimed` / `already_decided`，只生效一次、不重复审计。
+   - `event_id` 去重账本拦住重投；无 event_id 时按卡片+动作+操作者去重。
+3. **证据摘要卡片**：推送与合并卡片分别标记 `gate=push` / `gate=merge`，
+   证据摘要从 run / MergeRecord / PR 只读数据派生（run_id、repo、branch/PR、完整
+   HEAD SHA、bundle_hash/patch_hash、验证退出码与 verifier 结论、测试摘要、变更文件数、
+   发起方/operator、过期时间）。按钮 value 只带单据标识（hitl_id/gate/trace_id），
+   不携带可伪造的决策或身份。批准/拒绝/过期/作废后尽力更新卡片终态；改卡失败只告警，
+   不影响已生效决策与审计。旧的聊天 HITL 卡、通知卡与失败升级卡保持兼容。
+4. **审计与证据链打通**：每次渠道动作经 `app.audit.channel_audit` 写入既有哈希链
+   （`agent_name=channel_approval`），字段含 channel/gate/decision/effective_decision/
+   result/reason/approver_open_id/operator/run_id/trace_id/hitl_id/bundle_hash/head_sha/
+   message_id/event_id/gate_mode/identity_verified/时间戳；旧记录缺字段按空串兼容。
+   证据链 API `GET /dashboard/api/product/evidence?run_id=...|hitl_id=...` 投影渠道字段，
+   只读脚本 `scripts/read_channel_evidence.py --run-id|--hitl-id` 回读渠道事件、
+   证据链记录、run 快照摘要与链校验结果。
+
+## 配置
+
+- `FEISHU_LONG_CONNECTION_ENABLED`：长连接开关（默认 0）。
+- `FEISHU_IDENTITY_MAP`：显式 open_id 到规范身份映射（逗号分隔 `open_id=canonical`）。
+- `FEISHU_MERGE_APPROVAL_TTL_S`：合并审批卡有效期（默认 3600 秒）。
+- 既有：`FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_VERIFICATION_TOKEN` /
+  `HITL_APPROVER_IDS` / `FEISHU_OPERATOR_OPEN_ID`。
+
+## 边界
+
+`GATEWAY_ALLOW_INSECURE=1` 仅保留给既有单测回归，真单与负向实测不得走 insecure 放行；
+审计 `gate_mode` 若为 `insecure_*` 不算通过证据。本层不做多渠道平台、不做公网回调、
+不改变交付状态机与合并闸门语义。

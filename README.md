@@ -14,7 +14,7 @@
 
 [![CI](https://github.com/shing26/moa-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/shing26/moa-gateway/actions/workflows/ci.yml) [![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff) [![Security: Bandit](https://img.shields.io/badge/security-bandit-yellow.svg)](https://github.com/PyCQA/bandit)
 
-<sub><b>45</b> 份 ADR · <b>23</b> 条 gold set · <b>10</b> 节点拓扑 · <b>4</b> 条零网络演示 · <b>6</b> 维离线评测 · 自动化测试门禁</sub>
+<sub><b>46</b> 份 ADR · <b>23</b> 条 gold set · <b>10</b> 节点拓扑 · <b>4</b> 条零网络演示 · <b>6</b> 维离线评测 · 自动化测试门禁</sub>
 
 <p align="center">
   <a href="#-60-秒上手"><b>60 秒上手</b></a> •
@@ -355,7 +355,7 @@ moa-gateway/
 ├── bench/       # 已冻结：agent 原语、harness、预算与 L0–L3 剂量实验（历史证据，不再扩场景）
 ├── delivery/    # 定位与减法清单（对外口径的单一来源）+ 交付材料摘要
 ├── docs/
-│   ├── adr/                           # ADR-002 ~ ADR-046
+│   ├── adr/                           # ADR-002 ~ ADR-047
 │   ├── archive/                       # 历史文档 10 份（未按此实施，见 archive/README.md）
 │   ├── multi-agent-collaboration.md # 协作链路架构与并发写治理说明
 │   ├── multi-agent-experiment-bench.md # Experiment/Trial/Run Record 契约与复跑语义
@@ -370,7 +370,7 @@ moa-gateway/
 
 ## 📑 核心架构决策记录 (ADR)
 
-项目所有核心演化遵循「决策先行、代码在后」原则，完整归档于 `docs/adr/`（adr-002 ~ adr-046）：
+项目所有核心演化遵循「决策先行、代码在后」原则，完整归档于 `docs/adr/`（adr-002 ~ adr-047）：
 
 | ADR 编号 | 核心决策主题 | 关键设计与约束 |
 | :---: | :--- | :--- |
@@ -392,6 +392,7 @@ moa-gateway/
 | **ADR-044** | 受保护证据路径的运行时硬阻断 | 交付管线出口拦截对验收记录、评测用例与基线证据的改写，把「事后会判」升级为「出口会拦」 |
 | **ADR-045** | 审批与交付运营中心 | 只读聚合 `app/services/approval_metrics.py` + 三个白名单写端点 `POST …/abandon`（仅无活进程持有的运行，本地终态、不碰远端）、`POST …/push-decision`、`POST …/merge-decision`（Web 推送/合并决定通道见 ADR-046）；冻结契约 `plans/w-p1-approval-center.md`，两轮 live 验收 pass |
 | **ADR-046** | 审批执行面（Web 推送决定与合并决定通道） | 仅新增两个 POST：`/dashboard/api/product/runs/{run_id}/push-decision` 与 `/merge-decision`，连同 `abandon` 构成精确三个 POST 白名单（其余 405）；推送复用飞书侧车 + 共享 Redis + `pop_hitl` 原子认领，合并直接驱动 `MergeExecutor.execute`，fail-closed 依赖共享 PostgresMergeStore 与 GitHub token，要求 `reason` 与精确 `head_sha`；复用 `GITHUB_APPROVER_LOGINS` / `HITL_WEB_APPROVER_LABEL`，自审批/未验证作者 409；冻结契约 `plans/w-p2-approval-execution.md`（v1.0） |
+| **ADR-047** | 飞书渠道审批层（长连接、统一闸门与证据链） | 官方 SDK 长连接（出站 WSS，零公网暴露，显式开关、缺凭据/SDK fail-closed）；HTTP 回调与长连接共用 `CardAction` + 统一闸门（白名单不消耗单据、`approver≠operator`、push/merge 分开批、bundle/HEAD 绑定、过期、原子认领幂等）；推送/合并证据摘要卡（完整 SHA/hash、按钮只带单据标识、终态更新）；渠道事件写入既有审计链并经证据链 API 与 `scripts/read_channel_evidence.py` 回读；契约 `plans/WD-CHANNEL-1.md` |
 
 ---
 

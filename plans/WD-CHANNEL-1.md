@@ -88,5 +88,6 @@ Warden 收窄为 **Agent 交付渠道审批层**：Agent 产出证据 → 推到
 
 ## 当前状态
 - 开工回执：item / run / worktree / branch / dispatch 见下方评论。
+- 证据回读命令：`.venv/Scripts/python.exe scripts/read_channel_evidence.py --run-id <run_id>`（或 `--hitl-id <hitl_id>`）；证据链只读查询：`GET /dashboard/api/product/evidence?run_id=<run_id>` / `?hitl_id=<hitl_id>`。
 
 Done means: 飞书长连接真接 + 证据摘要审批卡（批准/拒绝）+ approver≠operator/推送与合并分开批/自批拒绝/超时/重复点击闸门 + 渠道事件入审计链并与证据链打通；Shing 本人飞书真单批准与负向实测证据落 item；独立 Codex Verifier PASS 绑 HEAD；Shing 在 item 批准并回读后才合并 PR（仅合并，不部署/发布/tag/删分支）

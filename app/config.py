@@ -59,6 +59,28 @@ def _parse_es_hosts(value: str | None) -> list[str]:
     return hosts
 
 
+def _parse_identity_map(value: str | None) -> dict[str, str]:
+    """Parse an explicit ``open_id=canonical`` list (comma separated).
+
+    Unknown/malformed entries are ignored with a warning rather than guessed.
+    """
+    result: dict[str, str] = {}
+    if not value:
+        return result
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        open_id, sep, canonical = item.partition("=")
+        open_id = open_id.strip()
+        canonical = canonical.strip()
+        if not sep or not open_id or not canonical:
+            logger.warning("FEISHU_IDENTITY_MAP 条目 %r 缺少 open_id=canonical，已忽略", item)
+            continue
+        result[open_id] = canonical
+    return result
+
+
 def _parse_sentinel_hosts(value: str | None) -> list[tuple[str, int]]:
     if not value:
         return []
@@ -381,6 +403,23 @@ class Settings:
         self.feishu_operator_open_id: str = (
             os.getenv("FEISHU_OPERATOR_OPEN_ID", "") or ""
         ).strip()
+        # 飞书官方 SDK 长连接（WD-CHANNEL-1）：显式开关，默认关。
+        # 打开但缺 FEISHU_APP_ID/SECRET 时由长连接服务 fail-closed（不假装在线）。
+        self.feishu_long_connection_enabled: bool = _parse_bool(
+            os.getenv("FEISHU_LONG_CONNECTION_ENABLED"), False
+        )
+        # 显式的人类身份映射：`open_id=canonical`，逗号分隔。
+        # canonical 形如 `github:login` / `human:name` / `agent:id`。未声明的映射
+        # 一律不猜：approver 与 operator 无法证明不同人时 fail-closed。
+        self.feishu_identity_map: dict[str, str] = _parse_identity_map(
+            os.getenv("FEISHU_IDENTITY_MAP", "")
+        )
+        # 合并审批卡的有效期（秒）。过期后点击被拒（expired）并置卡失效。
+        self.feishu_merge_approval_ttl_s: int = _parse_int(
+            os.getenv("FEISHU_MERGE_APPROVAL_TTL_S"),
+            3600,
+            name="FEISHU_MERGE_APPROVAL_TTL_S",
+        )
         # 审批卡收件目标；未单独配置时沿用合并审批会话。
         self.delivery_approval_chat_id: str = (
             os.getenv("DELIVERY_APPROVAL_CHAT_ID", "") or ""
