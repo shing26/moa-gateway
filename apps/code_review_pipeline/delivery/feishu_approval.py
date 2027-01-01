@@ -125,20 +125,41 @@ class PushApprovalCard:
     expires_at: str
     applicant: str = ""
     channel: str = "feishu"
+    head_sha: str = ""
+    operator: str = ""
+    verifier_conclusion: str = ""
+    test_summary: str = ""
+    gate: str = "push"
+    hitl_id: str = ""
+
+    def _button_value(self, action: str) -> dict[str, Any]:
+        value: dict[str, Any] = {
+            "action": action,
+            "hitl_id": self.hitl_id or self.trace_id,
+            "gate": self.gate,
+            "trace_id": self.trace_id,
+        }
+        return value
 
     def _lines(self) -> list[str]:
         lines = [
             f"**Run**: {self.run_id}",
             f"**仓库**: {self.repo}",
             f"**分支**: {self.branch}",
+            f"**HEAD SHA**: `{self.head_sha or '未记录'}`",
             f"**Bundle**: `{self.bundle_hash}`",
             f"**Patch**: `{self.patch_hash}`",
             f"**验证退出码**: {self.verify_exit_code}",
+            f"**验证结论**: {self.verifier_conclusion or '未记录'}",
+            f"**测试摘要**: {self.test_summary or '未记录'}",
             f"**变更文件**: {self.file_count}",
             f"**过期**: {self.expires_at}",
         ]
-        if self.applicant:
-            lines.append(f"**操作者**: {self.applicant}")
+        operator = self.operator or self.applicant
+        if operator:
+            lines.append(f"**发起方/操作者**: {operator}")
+        if self.applicant and self.applicant != operator:
+            lines.append(f"**申请人**: {self.applicant}")
         return lines
 
     def to_card_payload(self) -> dict[str, Any]:
@@ -160,21 +181,13 @@ class PushApprovalCard:
                         {
                             "tag": "button",
                             "text": {"tag": "plain_text", "content": "批准推送"},
-                            "value": {
-                                "action": "approve",
-                                "session_id": self.session_id,
-                                "trace_id": self.trace_id,
-                            },
+                            "value": self._button_value("approve"),
                             "type": "primary",
                         },
                         {
                             "tag": "button",
                             "text": {"tag": "plain_text", "content": "拒绝"},
-                            "value": {
-                                "action": "reject",
-                                "session_id": self.session_id,
-                                "trace_id": self.trace_id,
-                            },
+                            "value": self._button_value("reject"),
                             "type": "danger",
                         },
                     ],
@@ -224,7 +237,17 @@ class FeishuPushApprovalPort:
             else getattr(run_store, "_directory", None)
         )
 
-    async def request(self, *, run_id: str, bundle: Any) -> Any:
+    async def request(
+        self,
+        *,
+        run_id: str,
+        bundle: Any,
+        operator_identity: str = "",
+        operator_kind: str = "",
+        head_sha: str = "",
+        verifier_conclusion: str = "",
+        test_summary: str = "",
+    ) -> Any:
         cfg = self._settings
         if not bool(getattr(cfg, "feishu_push_approval_enabled", False)):
             raise PushApprovalUnavailable(
@@ -250,7 +273,25 @@ class FeishuPushApprovalPort:
                 "HITL_APPROVER_IDS 未配置，且未显式 GATEWAY_ALLOW_INSECURE=1；"
                 "拒绝启用飞书推送审批"
             )
-        if not str(getattr(cfg, "feishu_operator_open_id", "") or "").strip() and not insecure:
+        operator_login = str(await self._github.get_authenticated_login())
+        ticket_operator = str(operator_identity or "").strip()
+        ticket_kind = str(operator_kind or "").strip()
+        if not ticket_operator:
+            ticket_operator = f"github:{operator_login}"
+        if not ticket_kind:
+            ticket_kind = "agent" if ticket_operator.startswith("agent:") else "human"
+        identity_map = getattr(cfg, "feishu_identity_map", None) or {}
+        operator_open_id = str(getattr(cfg, "feishu_operator_open_id", "") or "").strip()
+        if ticket_kind == "agent":
+            # 显式 Agent operator 不是某个飞书用户：不能让旧的
+            # FEISHU_OPERATOR_OPEN_ID 回退把它误认成审批人本人。
+            operator_open_id = ""
+        if (
+            ticket_kind != "agent"
+            and not operator_open_id
+            and not identity_map
+            and not insecure
+        ):
             raise PushApprovalUnavailable(
                 "FEISHU_OPERATOR_OPEN_ID 未配置，无法验证 approver ≠ operator"
             )
@@ -260,7 +301,6 @@ class FeishuPushApprovalPort:
                 "飞书推送审批需要 CLI 与回调服务共享同一份存储"
             )
 
-        operator_login = str(await self._github.get_authenticated_login())
         try:
             run = self._run_store.load(run_id)
         except Exception as exc:  # noqa: BLE001 - 读不到 run 是基础设施错误，不能伪造一条审批
@@ -268,6 +308,38 @@ class FeishuPushApprovalPort:
                 f"无法读取 DeliveryRun {run_id!r}: {type(exc).__name__}: {exc}"
             ) from exc
         repo = str(getattr(getattr(run, "request", None), "repo", "") or "")
+        resolved_head_sha = str(head_sha or "").strip()
+        if not resolved_head_sha:
+            push_outcome = getattr(run, "push", None)
+            pr = getattr(push_outcome, "pull_request", None) if push_outcome else None
+            if pr is not None:
+                resolved_head_sha = str(getattr(pr, "head_sha", "") or "")
+        if not resolved_head_sha:
+            merge_outcome = getattr(run, "merge", None)
+            if merge_outcome is not None:
+                resolved_head_sha = str(getattr(merge_outcome, "head_sha", "") or "")
+        if not resolved_head_sha:
+            resolved_head_sha = str(getattr(bundle, "base_sha", "") or "")
+        resolved_verifier = str(verifier_conclusion or "").strip()
+        if not resolved_verifier:
+            verdicts = getattr(run, "verifier_verdicts", None) or ()
+            if verdicts:
+                last = verdicts[-1]
+                decision_text = str(getattr(last, "decision", "") or "")
+                reason_text = str(getattr(last, "reason", "") or "")[:120]
+                resolved_verifier = (
+                    f"{decision_text}: {reason_text}" if reason_text else decision_text
+                )
+        resolved_tests = str(test_summary or "").strip()
+        if not resolved_tests:
+            verification = getattr(run, "verification", None)
+            if verification is not None:
+                resolved_tests = (
+                    f"exit={getattr(verification, 'exit_code', -1)} "
+                    f"cmd={' '.join(str(x) for x in getattr(verification, 'command', ()) or ())[:120]}"
+                )
+            else:
+                resolved_tests = f"verify_exit_code={int(getattr(bundle, 'verify_exit_code', -1))}"
 
         timeout_s = max(1, int(getattr(cfg, "feishu_push_approval_timeout_s", 1800)))
         hitl_id = str(self._id_factory())
@@ -284,13 +356,24 @@ class FeishuPushApprovalPort:
             "verify_exit_code": int(getattr(bundle, "verify_exit_code", -1)),
             "file_count": len(getattr(bundle, "files", ()) or ()),
             "operator_login": operator_login,
+            "operator_identity": ticket_operator,
+            "operator_kind": ticket_kind,
+            "operator_open_id": operator_open_id,
+            "gate": "push",
+            "hitl_id": hitl_id,
+            "head_sha": resolved_head_sha,
+            "verifier_conclusion": resolved_verifier,
+            "test_summary": resolved_tests,
             "expires_at": expires_at,
+            "timeout_s": timeout_s,
         }
         card = PushApprovalCard(
             session_id=f"delivery:{run_id}",
             # 卡片按钮回传的 trace_id 就是 pending 记录的 key：回调靠它
             # ``pop_hitl`` 认领，所以这里是 hitl_id，不是 bundle.trace_id。
             trace_id=hitl_id,
+            hitl_id=hitl_id,
+            gate="push",
             target=target,
             run_id=run_id,
             repo=repo,
@@ -301,6 +384,10 @@ class FeishuPushApprovalPort:
             file_count=payload["file_count"],
             expires_at=expires_at,
             applicant=operator_login,
+            head_sha=resolved_head_sha,
+            operator=ticket_operator,
+            verifier_conclusion=resolved_verifier,
+            test_summary=resolved_tests,
         )
         hitl = HitlRequest(
             session_id=f"delivery:{run_id}",
@@ -330,6 +417,10 @@ class FeishuPushApprovalPort:
         if not sent:
             self._session_store.remove_hitl(hitl_id)
             raise PushApprovalUnavailable("飞书推送审批卡发送失败")
+        if message_id:
+            # 卡片 id 落进单据，网关侧在过期/拒绝时也能尽力改卡。
+            hitl.delivery_payload["message_id"] = message_id
+            self._session_store.store_hitl(hitl_id, hitl)
         self._register_pending(
             hitl_id=hitl_id,
             run_id=run_id,

@@ -133,6 +133,16 @@ class EvidenceEvent(BaseModel):
     intent: str = ""
     guard_action: str = ""
     hitl_decision: str = ""
+    channel: str = ""
+    gate: str = ""
+    decision: str = ""
+    reason: str = ""
+    approver: str = ""
+    operator: str = ""
+    message_id: str = ""
+    event_id: str = ""
+    bundle_hash: str = ""
+    head_sha: str = ""
 
 
 class EvidenceRunLink(BaseModel):

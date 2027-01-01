@@ -14,6 +14,7 @@ import logging
 import time
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from app import deps
@@ -123,11 +124,30 @@ class MergeNotifier:
             logger.warning("feishu card sender not initialized; skip merge card")
             return ApprovalCardDelivery(False)
 
+        run_snapshot = self._load_run_snapshot(record)
+        operator_identity, operator_login = self._resolve_operator(
+            run_snapshot, pr_details
+        )
+        expires_at = self._approval_expires_at()
         output = self._approval_output(record, pr_details)
-        card = self._build_approval_card(record, output)
+        evidence_lines = self._evidence_lines(
+            record,
+            pr_details,
+            run_snapshot,
+            operator=operator_identity,
+            expires_at=expires_at,
+        )
+        card = self._build_approval_card(record, output, evidence_lines=evidence_lines)
         card.target = self._default_target
         # 先登记待批记录，再发卡：卡片一到用户就可能点，登记晚一步那次点击就落空。
-        self._register_pending_approval(record, output)
+        self._register_pending_approval(
+            record,
+            output,
+            operator_identity=operator_identity,
+            operator_login=operator_login,
+            run_snapshot=run_snapshot,
+            expires_at=expires_at,
+        )
         message_id = await card_sender.send_card_with_id(card)
         if message_id:
             logger.info("merge approval card sent for %s", record.task_key)
@@ -468,12 +488,19 @@ class MergeNotifier:
         return ok
 
     def _build_approval_card(
-        self, record: MergeRecord, output: str
+        self,
+        record: MergeRecord,
+        output: str,
+        *,
+        evidence_lines: tuple[str, ...] = (),
     ) -> ApprovalCard:
         """CI 绿时的审批卡片。"""
         return ApprovalCard(
             session_id=record.task_key,
             trace_id=record.task_key,
+            hitl_id=record.task_key,
+            gate="merge",
+            evidence_lines=evidence_lines,
             agent_name="merge_gate",
             intent="merge_approval",
             agent_output=output,
@@ -620,7 +647,7 @@ class MergeNotifier:
                 f"→ {pr_details['base']}\n"
                 f"作者: {pr_details['login']}\n"
                 f"PR  : #{record.pr_number} {pr_details['html_url']}\n"
-                f"SHA : {record.head_sha[:12]}\n"
+                f"SHA : {record.head_sha}\n"
                 f"CI  : {record.ci_state or 'success'}\n"
                 f"批准后: 以 merge commit 合并到 {pr_details['base']}，"
                 "并写入审计（审批人 + 时间）"
@@ -631,7 +658,133 @@ class MergeNotifier:
             f"CI: {record.ci_state or 'success'}"
         )
 
-    def _register_pending_approval(self, record: MergeRecord, output: str) -> None:
+    @staticmethod
+    def _load_run_snapshot(record: MergeRecord) -> Any | None:
+        """Read the DeliveryRun snapshot for evidence summary (display-only)."""
+        run_id = str(getattr(record, "run_id", "") or "")
+        if not run_id:
+            return None
+        try:
+            from app.config import settings
+            from apps.code_review_pipeline.delivery.run_store import DeliveryRunStore
+
+            return DeliveryRunStore(settings.delivery_run_record_dir).load(run_id)
+        except Exception:  # noqa: BLE001 - 证据摘要读不到 run 只降级显示，不影响发卡
+            logger.warning(
+                "failed to load delivery run snapshot for %s", record.task_key,
+                exc_info=True,
+            )
+            return None
+
+    @staticmethod
+    def _resolve_operator(
+        run_snapshot: Any | None, pr_details: dict[str, Any] | None
+    ) -> tuple[str, str]:
+        login = ""
+        if isinstance(pr_details, dict):
+            login = str(pr_details.get("login") or "").strip()
+        if not login and run_snapshot is not None:
+            push = getattr(run_snapshot, "push", None)
+            pr = getattr(push, "pull_request", None) if push is not None else None
+            login = str(getattr(pr, "author", "") or "").strip() if pr is not None else ""
+        if not login:
+            return "", ""
+        return f"github:{login}", login
+
+    @staticmethod
+    def _approval_expires_at() -> str:
+        try:
+            from app.config import settings
+
+            ttl = int(getattr(settings, "feishu_merge_approval_ttl_s", 3600) or 3600)
+        except Exception:  # noqa: BLE001 - 配置不可读时回退默认 TTL
+            ttl = 3600
+        return datetime.fromtimestamp(
+            time.time() + max(60, ttl), tz=timezone.utc
+        ).isoformat()
+
+    @staticmethod
+    def _evidence_lines(
+        record: MergeRecord,
+        pr_details: dict[str, Any] | None,
+        run_snapshot: Any | None,
+        *,
+        operator: str,
+        expires_at: str,
+    ) -> tuple[str, ...]:
+        """Evidence summary derived from run/record/PR data (never hand-filled)."""
+        bundle = getattr(run_snapshot, "bundle", None) if run_snapshot is not None else None
+        branch = ""
+        if run_snapshot is not None:
+            request = getattr(run_snapshot, "request", None)
+            branch = str(getattr(request, "branch", "") or "")
+            if not branch and bundle is not None:
+                branch = str(getattr(bundle, "branch", "") or "")
+        if not branch and isinstance(pr_details, dict):
+            branch = str(pr_details.get("head_ref") or pr_details.get("branch") or "")
+        patch_hash = str(getattr(bundle, "patch_hash", "") or "") if bundle is not None else ""
+        bundle_hash = (
+            str(getattr(record, "bundle_hash", "") or "")
+            or (str(getattr(bundle, "bundle_hash", "") or "") if bundle is not None else "")
+        )
+        verify_exit: Any = None
+        verifier = ""
+        test_summary = ""
+        if run_snapshot is not None:
+            verification = getattr(run_snapshot, "verification", None)
+            if verification is not None:
+                verify_exit = getattr(verification, "exit_code", None)
+                command = " ".join(
+                    str(part) for part in (getattr(verification, "command", ()) or ())
+                )
+                test_summary = f"cmd={command[:120]}" if command else ""
+            if verify_exit is None and bundle is not None:
+                verify_exit = getattr(bundle, "verify_exit_code", None)
+            verdicts = getattr(run_snapshot, "verifier_verdicts", None) or ()
+            if verdicts:
+                last = verdicts[-1]
+                verifier = str(getattr(last, "decision", "") or "")
+                reason = str(getattr(last, "reason", "") or "")[:100]
+                if reason:
+                    verifier = f"{verifier}（{reason}）"
+        if verify_exit is None and record.transitions:
+            for item in reversed(record.transitions):
+                if isinstance(item, dict) and "verify_exit_code" in item:
+                    verify_exit = item.get("verify_exit_code")
+                    break
+        file_count: Any = None
+        if isinstance(pr_details, dict):
+            file_count = pr_details.get("changed_files")
+        if file_count is None and bundle is not None:
+            files = getattr(bundle, "files", None)
+            if files is not None:
+                file_count = len(files)
+        verify_text = (
+            f"verify exit={verify_exit}; verifier={verifier or '未记录'}; "
+            f"测试={test_summary or '未记录'}"
+        )
+        return (
+            "**证据摘要（run / 单据只读派生）**",
+            f"- Run: `{record.run_id or '未记录'}`  仓库: `{record.repo}`",
+            f"- PR/分支: #{record.pr_number} / `{branch or '未记录'}`",
+            f"- HEAD SHA: `{record.head_sha}`",
+            f"- Bundle: `{bundle_hash or '未记录'}`  Patch: `{patch_hash or '未记录'}`",
+            f"- 验证结论: {verify_text}",
+            f"- 变更文件数: {file_count if file_count is not None else '未记录'}",
+            f"- 发起方/操作者: `{operator or '未记录'}`",
+            f"- 过期: {expires_at}",
+        )
+
+    def _register_pending_approval(
+        self,
+        record: MergeRecord,
+        output: str,
+        *,
+        operator_identity: str = "",
+        operator_login: str = "",
+        run_snapshot: Any | None = None,
+        expires_at: str = "",
+    ) -> None:
         """把这条合并审批登记进 HITL 待批存储，让卡片按钮点得动。
 
         **这是审批闭环此前缺的一环**（2026-10-09 实测）：卡片按钮的 value 只带
@@ -642,6 +795,25 @@ class MergeNotifier:
         存储走 ``engine.session_store``（生产是 Redis，见 ``app/deps.py``），所以
         独立进程里的 merge worker 登记后，gateway 收回调时能认领到。
         """
+        bundle = getattr(run_snapshot, "bundle", None) if run_snapshot is not None else None
+        bundle_hash = (
+            str(getattr(record, "bundle_hash", "") or "")
+            or (str(getattr(bundle, "bundle_hash", "") or "") if bundle is not None else "")
+        )
+        run_id = str(getattr(record, "run_id", "") or "")
+        delivery_payload: dict[str, Any] = {
+            "gate": "merge",
+            "run_id": run_id,
+            "trace_id": str(getattr(record, "trace_id", "") or ""),
+            "repo": str(record.repo or ""),
+            "pr_number": int(record.pr_number),
+            "head_sha": str(record.head_sha or ""),
+            "bundle_hash": bundle_hash,
+            "operator_identity": operator_identity,
+            "operator_login": operator_login,
+            "operator_kind": "human" if operator_identity else "",
+            "expires_at": expires_at,
+        }
         request = HitlRequest(
             session_id=record.task_key,
             trace_id=record.task_key,
@@ -654,6 +826,7 @@ class MergeNotifier:
             hitl_kind="merge_approval",
             applicant="",
             reason="CI 通过，等待人工审批合并",
+            delivery_payload=delivery_payload,
         )
         self._hitl_store.store_hitl(record.task_key, request)
 

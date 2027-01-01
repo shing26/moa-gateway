@@ -11,10 +11,22 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from app.audit.channel_audit import ChannelActionAudit, record_channel_action
 from app.channels.base import ChannelMessage
 from app.channels.feishu import FeishuChannelAdapter, FeishuConfig
+from app.channels.feishu_actions import (
+    CardAction,
+    EVENT_LEDGER,
+    GateVerdict,
+    card_action_from_body,
+    evaluate_card_action,
+    parse_merge_identity,
+    ticket_gate,
+)
 from app.channels.feishu_auth import FeishuAuthConfig, FeishuTokenProvider
+from app.channels.feishu_cards import ApprovalCard, FeishuCardSender
 from app.channels.feishu_event import parse_feishu_event
+from app.channels.feishu_long_connection import FeishuLongConnection
 from app.channels.feishu_signature import verify_verification_token
 from app.config import settings
 from app.deps import (
@@ -34,6 +46,7 @@ from app.pipeline import PipelineResult
 from apps.code_review_pipeline.delivery.audit import WalDeliveryAudit
 from apps.code_review_pipeline.delivery.feishu_approval import (
     PUSH_APPROVAL_KIND,
+    read_decision,
     shared_storage_available,
     write_decision,
 )
@@ -49,6 +62,7 @@ from apps.code_review_pipeline.routing.github_provider import build_github_clien
 
 router = APIRouter()
 _adapter = None
+_long_connection: FeishuLongConnection | None = None
 _seen_events = set()
 _MAX_SEEN = 100
 # fire-and-forget 的 HITL 闭环任务必须持引用：asyncio 只保留弱引用，
@@ -121,149 +135,734 @@ async def _safe_send(target: str, text: str, trace_id: str) -> None:
     await adp.send(ChannelMessage(channel="feishu", target=target, text=text, trace_id=trace_id))
 
 
-async def _process_hitl_card(
-    action: str, trace_id: str, session_id: str, operator_id: str = ""
-) -> None:
-    """卡片按钮点击后的真实 HITL 闭环，与 /webhook/callback 同一套语义：
-    认领挂起请求 → FSM 推进 HUMAN_APPROVED / HUMAN_REJECTED → 送达或丢弃
-    输出 → 审计留痕（guard_action=hitl_approve / hitl_reject / hitl_expired）。
+_DENIED_MESSAGES: dict[str, str] = {
+    "not_allowlisted": "你没有审批该请求的权限",
+    "wrong_gate": "卡片 gate 与单据不匹配，已拒绝（wrong_gate）",
+    "self_approval": "不能批准自己发起的审批（self_approval）",
+    "operator_unverified": "无法证明操作者与审批人不同人（operator_unverified）",
+    "bundle_mismatch": "bundle 已变化或记录不存在，本次审批作废（bundle_mismatch）",
+    "head_mismatch": "HEAD 已变化，本次审批作废（head_mismatch）",
+    "expired": "该审批已过期，本次点击无效（expired）",
+    "expired_local": "该审批已失效（审批可能已处理，或服务重启过），请重新发起该请求",
+    "storage_unavailable": "审批存储不可用（Redis 未连接），本次点击未记录",
+    "already_claimed": "该审批请求已失效或已被处理",
+    "already_decided": "该审批请求已失效或已被处理",
+    "duplicate": "该审批请求已失效或已被处理",
+    "invalid_ticket": "卡片缺少有效单据标识",
+    "unknown_action": "未知卡片动作",
+    "untrusted_source": "卡片动作来源不可信",
+}
 
-    **认领用 `pop_hitl`（原子取走并删除）而非"读 → 判断 → 删"**：那张卡片被连点两次、
-    或两个回调并发到达时，第二个调用者必须拿不到 payload，否则会重复送达 + 写两条审计。
-    """
-    hitl_id = trace_id or session_id
-    started = time.time()
-    # 后台任务在独立上下文中运行：显式绑定，保证决策审计与触发审批的
-    # 请求共享同一 trace（人工决策因此可按 trace 回流评测）
-    bind_trace(trace_id or session_id)
-    if not trace_id:
-        # 没带 trace_id 时 bind_trace 退化成拿 session_id 当 trace：决策本身仍能按会话
-        # 查到，但它**join 不回**触发它的那条拦截（collect_hitl_feedback 按 trace 对齐）。
-        # 留一条 warning，让"这次审批进不了评测"是可见的，而不是无声的。
-        logger.warning(
-            "card_action 未携带 trace_id，本次决策无法按 trace 回流评测（hitl_id=%s）", hitl_id
-        )
-    duration_ms = 0.0
-    outcome = "hitl_not_found"
+_DENIED_STATUS_CODES: dict[str, int] = {
+    "not_allowlisted": 403,
+    "wrong_gate": 409,
+    "self_approval": 409,
+    "operator_unverified": 409,
+    "bundle_mismatch": 409,
+    "head_mismatch": 409,
+    "expired": 410,
+    "expired_local": 410,
+    "storage_unavailable": 503,
+    "already_claimed": 409,
+    "already_decided": 409,
+    "duplicate": 409,
+    "invalid_ticket": 400,
+    "unknown_action": 400,
+    "untrusted_source": 403,
+}
+
+
+def _card_action_target(action: CardAction, verdict: GateVerdict | None = None) -> str:
+    if verdict is not None and verdict.target:
+        return verdict.target
+    return action.chat_id or action.session_id or action.hitl_id
+
+
+def _delivery_run_lookup(run_id: str) -> Any:
+    return delivery_run_store.load(run_id)
+
+
+def _merge_record_lookup(hitl_id: str):
+    identity = parse_merge_identity(hitl_id)
+    if identity is None:
+        return None
+    return merge_store.get(identity)
+
+
+def _push_decision_exists(hitl_id: str) -> bool:
     try:
-        # 审批人闸门（`HITL_APPROVER_IDS`）。**必须在认领之前判**：不能让没有权限的人
-        # 把待审批记录点掉——那样别人就再也批不了了。白名单为空时 fail-closed
-        # （除非显式 `GATEWAY_ALLOW_INSECURE=1`），见 middleware.auth.approver_gate_error。
-        gate_error = approver_gate_error(
-            operator_id,
-            settings.hitl_approver_ids,
-            raw_insecure=settings.gateway_allow_insecure,
+        return read_decision(engine.session_store, hitl_id) is not None
+    except Exception:  # noqa: BLE001 - 查询已决标记失败按未决处理，不吞掉异常
+        return False
+
+
+def _merge_decision_exists(verdict: GateVerdict) -> bool:
+    try:
+        record = _merge_record_lookup(verdict.hitl_id)
+    except Exception:  # noqa: BLE001 - 查询合并记录失败按未决处理
+        return False
+    if record is None:
+        return False
+    state = str(getattr(record, "state", "") or "")
+    return state not in ("", "awaiting_approval")
+
+
+def _any_decision_exists(hitl_id: str) -> bool:
+    if _push_decision_exists(hitl_id):
+        return True
+    try:
+        record = _merge_record_lookup(hitl_id)
+    except Exception:  # noqa: BLE001 - 查询合并记录失败按未决处理
+        return False
+    if record is None:
+        return False
+    return str(getattr(record, "state", "") or "") not in ("", "awaiting_approval")
+
+
+def _audit_for_action(
+    action: CardAction,
+    verdict: GateVerdict,
+    *,
+    result: str,
+    effective_decision: str = "",
+) -> ChannelActionAudit:
+    duration_ms = max(0.0, round((time.time() - action.received_at) * 1000, 1))
+    return ChannelActionAudit(
+        hitl_id=verdict.hitl_id or action.hitl_id,
+        trace_id=verdict.trace_id or action.trace_id or action.hitl_id,
+        run_id=verdict.run_id,
+        session_id=action.session_id or verdict.target,
+        gate=verdict.gate or action.gate or "chat",
+        gate_mode=verdict.gate_mode,
+        decision=action.action,
+        effective_decision=effective_decision,
+        result=result,
+        reason=verdict.reason,
+        approver_open_id=action.operator_id,
+        operator=verdict.operator,
+        operator_kind=verdict.operator_kind,
+        identity_verified=verdict.identity_verified,
+        channel="feishu",
+        bundle_hash=verdict.bundle_hash,
+        head_sha=verdict.head_sha,
+        message_id=verdict.message_id or action.message_id,
+        event_id=action.event_id,
+        event_source=action.source,
+        duration_ms=duration_ms,
+    )
+
+
+def _feishu_card_sender() -> FeishuCardSender | None:
+    app_id = str(getattr(settings, "feishu_app_id", "") or "").strip()
+    app_secret = str(getattr(settings, "feishu_app_secret", "") or "").strip()
+    if not app_id or not app_secret:
+        return None
+    auth = FeishuTokenProvider(FeishuAuthConfig(app_id=app_id, app_secret=app_secret))
+    return FeishuCardSender(auth)
+
+
+async def _update_push_terminal_card(
+    hitl: Any,
+    verdict: GateVerdict,
+    *,
+    kind: str,
+    text: str,
+) -> None:
+    """Best-effort terminal card update for push approval; never changes decision."""
+    message_id = str(
+        verdict.message_id
+        or (getattr(hitl, "delivery_payload", None) or {}).get("message_id")
+        or ""
+    )
+    if not message_id:
+        return
+    sender = _feishu_card_sender()
+    if sender is None:
+        return
+    card = ApprovalCard(
+        session_id=f"delivery:{verdict.run_id}" if verdict.run_id else verdict.hitl_id,
+        trace_id=verdict.hitl_id,
+        agent_name=str(getattr(hitl, "agent_name", "") or "delivery_push_gate"),
+        intent=str(getattr(hitl, "intent", "") or PUSH_APPROVAL_KIND),
+        agent_output=text,
+        channel="feishu",
+        target=verdict.target,
+        hitl_kind=kind,
+        show_meta=False,
+        show_trace=False,
+    )
+    try:
+        await sender.update_card(message_id, card)
+    except Exception:  # noqa: BLE001 - 卡片终态是展示层，失败不影响已生效决策与审计
+        logger.warning(
+            "failed to update push approval card hitl_id=%s kind=%s",
+            verdict.hitl_id,
+            kind,
+            exc_info=True,
         )
-        if gate_error is not None:
-            logger.warning("card_action rejected: %s (hitl_id=%s)", gate_error, hitl_id)
-            await _safe_send(session_id, "你没有审批该请求的权限", trace_id)
-            outcome = "hitl_forbidden"
-            return
+
+
+async def _update_merge_expired_card(verdict: GateVerdict) -> None:
+    """Best-effort terminal card update when a merge approval click is expired."""
+    identity = parse_merge_identity(verdict.hitl_id)
+    if identity is None:
+        return
+    try:
+        record = merge_store.get(identity)
+    except Exception:  # noqa: BLE001 - 改卡前读记录失败只告警，不影响拒绝结论
+        logger.warning(
+            "failed to read merge record for expired click %s",
+            verdict.hitl_id,
+            exc_info=True,
+        )
+        return
+    if record is None:
+        return
+    try:
+        await _merge_notifier().send_resolved_card(
+            record, "failed", "审批已过期（expired）"
+        )
+    except Exception:  # noqa: BLE001 - 改卡是展示层：失败只告警，不改变拒绝与审计
+        logger.warning(
+            "failed to resolve expired merge card for %s",
+            verdict.hitl_id,
+            exc_info=True,
+        )
+
+
+async def _write_push_decision_only(
+    *,
+    hitl: Any,
+    hitl_id: str,
+    action: str,
+    decision: str,
+    reason: str,
+    gate: str,
+    identity_verified: bool,
+    operator_id: str,
+    session_id: str,
+    trace_id: str,
+    message: str,
+    notify: bool = True,
+) -> bool:
+    payload = dict(getattr(hitl, "delivery_payload", None) or {})
+    ttl_s = max(60, int(settings.feishu_push_approval_timeout_s) + 60)
+    human_latency_ms = (
+        round((time.time() - hitl.created_at) * 1000, 1)
+        if getattr(hitl, "created_at", 0.0) > 0
+        else 0.0
+    )
+    decision_payload = {
+        "decision": decision,
+        "approver": operator_id,
+        "channel": "feishu",
+        "identity_verified": bool(identity_verified),
+        "gate": gate,
+        "bundle_hash": str(payload.get("bundle_hash", "")),
+        "reason": reason,
+    }
+    stored = write_decision(
+        engine.session_store,
+        hitl_id,
+        decision_payload,
+        ttl_s=ttl_s,
+    )
+    guard_action = (
+        f"push_approval_{reason or decision}" if stored else "push_approval_write_failed"
+    )
+    await log_request(
+        None,
+        200,
+        0.0,
+        session_id=session_id,
+        agent_name=hitl.agent_name,
+        intent=hitl.intent,
+        guard_action=guard_action,
+        input_text="",
+        output_text=json.dumps(payload, ensure_ascii=False)[:2000],
+        hitl_decision=decision if stored else "error",
+        hitl_duration_ms=human_latency_ms,
+        hitl_kind=hitl.hitl_kind,
+        hitl_operator=operator_id,
+    )
+    if not stored:
+        message = "审批决定未能写入共享存储（Redis 未连接），请检查后重试"
+    if notify:
+        reply_target = getattr(hitl, "target", "") or session_id
+        await _safe_send(reply_target, message, trace_id)
+    return bool(stored)
+
+
+async def _process_hitl_card(
+    action: str,
+    trace_id: str,
+    session_id: str,
+    operator_id: str = "",
+    *,
+    hitl_id: str = "",
+    gate: str = "",
+    message_id: str = "",
+    chat_id: str = "",
+    event_id: str = "",
+    source: str = "http_callback",
+    value: dict[str, Any] | None = None,
+    reply_mode: str = "feishu",
+) -> JSONResponse:
+    """Backwards-compatible entry; all paths normalize into one canonical action."""
+    resolved_hitl_id = hitl_id or trace_id or session_id
+    card_action = CardAction(
+        action=action,
+        hitl_id=resolved_hitl_id,
+        gate=gate,
+        trace_id=trace_id,
+        session_id=session_id,
+        operator_id=operator_id,
+        message_id=message_id,
+        chat_id=chat_id or session_id,
+        event_id=event_id,
+        source=source,
+        value=dict(value or {}),
+    )
+    return await _process_card_action(card_action, reply_mode=reply_mode)
+
+
+async def _process_card_action(
+    card_action: CardAction, *, reply_mode: str = "feishu"
+) -> JSONResponse:
+    """Canonical card-action pipeline shared by long connection and HTTP callbacks."""
+    trace_id = card_action.trace_id or card_action.hitl_id or card_action.session_id
+    hitl_id = card_action.hitl_id or trace_id
+    target = _card_action_target(card_action)
+    notify = reply_mode == "feishu"
+    started = time.time()
+    outcome = "channel_action_rejected"
+    bind_trace(trace_id)
+    if not card_action.trace_id and hitl_id:
+        logger.warning(
+            "card_action 未携带 trace_id，本次决策无法按 trace 回流评测（hitl_id=%s）",
+            hitl_id,
+        )
+    if card_action.event_id and not EVENT_LEDGER.mark_action(card_action):
+        logger.info(
+            "card_action duplicate event_id=%s hitl_id=%s ignored",
+            card_action.event_id,
+            hitl_id,
+        )
+        existing = None
+        try:
+            existing = engine.session_store.get_hitl(hitl_id)
+        except Exception:  # noqa: BLE001 - 重复事件降级审计只补定位字段
+            existing = None
+        duplicate_verdict = GateVerdict(
+            allowed=False,
+            reason="duplicate",
+            gate=(card_action.gate or "").strip().lower()
+            or (ticket_gate(existing) if existing is not None else "chat"),
+            hitl=existing,
+            hitl_id=hitl_id,
+            trace_id=trace_id,
+            run_id=str((getattr(existing, "delivery_payload", None) or {}).get("run_id", ""))
+            if existing is not None
+            else "",
+            message_id=card_action.message_id,
+        )
+        await record_channel_action(
+            _audit_for_action(card_action, duplicate_verdict, result="denied")
+        )
+        return JSONResponse({"status": "duplicate"}, status_code=409)
+    try:
+        verdict = evaluate_card_action(
+            card_action,
+            settings_obj=settings,
+            get_hitl=engine.session_store.get_hitl,
+            run_lookup=_delivery_run_lookup,
+            merge_lookup=_merge_record_lookup,
+            decision_exists=_any_decision_exists,
+        )
+        if not verdict.allowed:
+            reason = verdict.reason
+            if reason in ("already_claimed", "already_decided"):
+                # 并发/连点/已决后的第一次点击：写一条 denied 审计（D.1/D.2，
+                # 原因即 already_*/duplicate），但绝不写第二条生效决定（C.4）。
+                await record_channel_action(
+                    _audit_for_action(card_action, verdict, result="denied")
+                )
+                message = _DENIED_MESSAGES.get(reason, "该审批请求已失效或已被处理")
+                if notify:
+                    await _safe_send(target, message, trace_id)
+                return JSONResponse(
+                    {"status": reason, "message": message},
+                    status_code=_DENIED_STATUS_CODES.get(reason, 409),
+                )
+            consumed = None
+            if verdict.consume_for_denial and verdict.hitl_id:
+                consumed = engine.session_store.pop_hitl(verdict.hitl_id)
+                if consumed is None:
+                    message = "该审批请求已失效或已被处理"
+                    claimed = GateVerdict(
+                        allowed=False,
+                        reason=(
+                            "already_decided"
+                            if _any_decision_exists(verdict.hitl_id)
+                            else "already_claimed"
+                        ),
+                        gate=verdict.gate,
+                        gate_mode=verdict.gate_mode,
+                        hitl_id=verdict.hitl_id,
+                        trace_id=verdict.trace_id,
+                        run_id=verdict.run_id,
+                        bundle_hash=verdict.bundle_hash,
+                        head_sha=verdict.head_sha,
+                        message_id=verdict.message_id,
+                        target=verdict.target,
+                    )
+                    await record_channel_action(
+                        _audit_for_action(card_action, claimed, result="denied")
+                    )
+                    if notify:
+                        await _safe_send(target, message, trace_id)
+                    return JSONResponse(
+                        {"status": "already_claimed", "message": message},
+                        status_code=409,
+                    )
+            message = _DENIED_MESSAGES.get(reason, "该审批被拒绝")
+            if verdict.gate == "push" and verdict.effective_decision and consumed is not None:
+                stored = await _write_push_decision_only(
+                    hitl=consumed,
+                    hitl_id=verdict.hitl_id,
+                    action=card_action.action,
+                    decision=verdict.effective_decision,
+                    reason=reason,
+                    gate=verdict.gate_mode,
+                    identity_verified=verdict.identity_verified,
+                    operator_id=card_action.operator_id,
+                    session_id=card_action.session_id,
+                    trace_id=trace_id,
+                    message=message,
+                    notify=notify,
+                )
+                await _update_push_terminal_card(
+                    consumed,
+                    verdict,
+                    kind="push_resolved_expired" if verdict.expired else "push_resolved_rejected",
+                    text=(
+                        "⏰ 审批已过期，未推送"
+                        if verdict.expired
+                        else f"🚫 审批被拒绝（{reason}）"
+                    ),
+                )
+                if stored:
+                    outcome = "push_denied_decision_recorded"
+            await record_channel_action(
+                _audit_for_action(
+                    card_action,
+                    verdict,
+                    result="denied",
+                    effective_decision=verdict.effective_decision,
+                )
+            )
+            if verdict.gate == "merge" and verdict.expired:
+                await _update_merge_expired_card(verdict)
+            if notify and not (
+                verdict.gate == "push"
+                and verdict.effective_decision
+                and consumed is not None
+            ):
+                await _safe_send(target, message, trace_id)
+            logger.info(
+                "card_action denied reason=%s hitl_id=%s event_id=%s source=%s",
+                reason,
+                hitl_id,
+                card_action.event_id,
+                card_action.source,
+            )
+            return JSONResponse(
+                {"status": reason, "message": message},
+                status_code=_DENIED_STATUS_CODES.get(reason, 409),
+            )
+
+        if verdict.gate == "push" and not shared_storage_available(engine.session_store):
+            verdict.allowed = False
+            verdict.reason = "storage_unavailable"
+            await record_channel_action(
+                _audit_for_action(card_action, verdict, result="denied")
+            )
+            message = _DENIED_MESSAGES["storage_unavailable"]
+            if notify:
+                await _safe_send(target, message, trace_id)
+            return JSONResponse(
+                {"status": "storage_unavailable", "message": message},
+                status_code=503,
+            )
+
         hitl = engine.session_store.pop_hitl(hitl_id)
         if hitl is None:
-            # 不存在 / 已失效 / 已被（并发的另一次点击）认领，三种情况同一处理：
-            # 不送达、不写决策审计。
-            logger.warning("card_action hitl not available hitl_id=%s", hitl_id)
-            await _safe_send(session_id, "该审批请求已失效或已被处理", trace_id)
-            return
-        # ADR-021 合并审批分叉：merge_approval 不走聊天 FSM，直接执行合并
-        if hitl.hitl_kind == "merge_approval":
-            # 提前把 outcome 落定，否则 finally 那条 "card_action closed" 会打印
-            # 初始值 hitl_not_found——成功合并的日志看起来像"没找到审批"（误导排查）。
-            outcome = f"merge_{action}"
-            return await _handle_merge_approval(
-                hitl_id=hitl_id,
-                action=action,
-                operator_id=operator_id,
-                session_id=session_id,
-                trace_id=trace_id,
-                created_at=hitl.created_at,
+            if verdict.gate == "push":
+                reason = "already_decided" if _push_decision_exists(hitl_id) else "already_claimed"
+            elif verdict.gate == "merge":
+                reason = "already_decided" if _merge_decision_exists(verdict) else "already_claimed"
+            else:
+                reason = "already_claimed"
+            claimed = GateVerdict(
+                allowed=False,
+                reason=reason,
+                gate=verdict.gate,
+                gate_mode=verdict.gate_mode,
+                hitl_id=verdict.hitl_id,
+                trace_id=verdict.trace_id,
+                run_id=verdict.run_id,
+                bundle_hash=verdict.bundle_hash,
+                head_sha=verdict.head_sha,
+                message_id=verdict.message_id,
+                target=verdict.target,
             )
-        if hitl.hitl_kind == PUSH_APPROVAL_KIND:
-            # A1：回调只记录决定，推送仍由操作者机器上的 CLI 用其 PAT 执行。
-            outcome = f"push_approval_{action}"
-            return await _handle_push_approval_decision(
+            await record_channel_action(
+                _audit_for_action(card_action, claimed, result="denied")
+            )
+            message = _DENIED_MESSAGES[reason]
+            logger.warning("card_action hitl not available hitl_id=%s reason=%s", hitl_id, reason)
+            if notify:
+                await _safe_send(target, message, trace_id)
+            return JSONResponse({"status": reason, "message": message}, status_code=409)
+
+        verdict.hitl = hitl
+        if verdict.gate == "merge":
+            response = await _handle_merge_approval(
+                hitl_id=hitl_id,
+                action=card_action.action,
+                operator_id=card_action.operator_id,
+                session_id=card_action.session_id or target,
+                trace_id=card_action.trace_id or hitl_id,
+                created_at=getattr(hitl, "created_at", 0.0),
+                verdict=verdict,
+                card_action=card_action,
+                notify=notify,
+            )
+            if response.status_code == 200:
+                await record_channel_action(
+                    _audit_for_action(
+                        card_action,
+                        verdict,
+                        result="applied",
+                        effective_decision=card_action.action,
+                    )
+                )
+            elif response.status_code == 409:
+                verdict.reason = "stale"
+                await record_channel_action(
+                    _audit_for_action(card_action, verdict, result="denied")
+                )
+            else:
+                verdict.reason = "merge_execution_failed"
+                await record_channel_action(
+                    _audit_for_action(card_action, verdict, result="denied")
+                )
+            outcome = f"merge_{card_action.action}"
+            return response
+
+        if verdict.gate == "push":
+            result = await _handle_push_approval_decision(
                 hitl=hitl,
                 hitl_id=hitl_id,
-                action=action,
-                operator_id=operator_id,
-                session_id=session_id,
-                trace_id=trace_id,
+                action=card_action.action,
+                operator_id=card_action.operator_id,
+                session_id=card_action.session_id,
+                trace_id=card_action.trace_id or hitl_id,
+                verdict=verdict,
+                card_action=card_action,
+                notify=notify,
             )
-        ctx, expired = await engine.decide_hitl(
-            session_id=session_id, trace_id=trace_id, approve=(action == "approve"),
+            effective = "approve" if card_action.action == "approve" else "reject"
+            if result.get("stored"):
+                await record_channel_action(
+                    _audit_for_action(
+                        card_action,
+                        verdict,
+                        result="applied",
+                        effective_decision=effective,
+                    )
+                )
+                kind = (
+                    "push_resolved_approved"
+                    if effective == "approve"
+                    else "push_resolved_rejected"
+                )
+                await _update_push_terminal_card(
+                    hitl,
+                    verdict,
+                    kind=kind,
+                    text=(
+                        f"✅ 已批准推送（审批人 {card_action.operator_id}）"
+                        if effective == "approve"
+                        else f"🚫 已拒绝推送（审批人 {card_action.operator_id}）"
+                    ),
+                )
+                outcome = f"push_approval_{effective}"
+            else:
+                verdict.reason = "decision_write_failed"
+                await record_channel_action(
+                    _audit_for_action(card_action, verdict, result="denied")
+                )
+                outcome = "push_approval_write_failed"
+            return JSONResponse(
+                {
+                    "status": result.get("status", outcome),
+                    "decision": effective if result.get("stored") else "",
+                    "hitl_id": hitl_id,
+                },
+                status_code=200 if result.get("stored") else 503,
+            )
+
+        response = await _handle_chat_card_action(
+            card_action=card_action,
+            verdict=verdict,
+            hitl=hitl,
+            started=started,
+            notify=notify,
         )
-        # 审计字段 `hitl_duration_ms` 的语义必须与 /webhook/callback 一致：那里算的是
-        # "从挂起到人工决定"的**真实时延**，而这里此前塞的是**回调处理耗时**（毫秒级）
-        # —— 同名两义，且 dashboard 的"人工审批耗时分布"读的正是该字段（2026-09-23 修）。
-        # `duration_ms` 仍保留给日志/outcome，表示本次处理耗时。
-        human_latency_ms = (
-            round((time.time() - hitl.created_at) * 1000, 1) if hitl.created_at > 0 else 0.0
-        )
-        if expired:
-            # 重启后挂起记录还在、FSM 会话状态已丢：告知并结束（记录已被 pop 消耗）。
-            duration_ms = round((time.time() - started) * 1000, 1)
-            await log_request(
-                None, 200, duration_ms, session_id=session_id,
-                agent_name=hitl.agent_name, intent=hitl.intent,
-                guard_action="hitl_expired", input_text="",
-                output_text=hitl.agent_output[:2000], hitl_decision=action,
-                hitl_duration_ms=human_latency_ms, hitl_kind=hitl.hitl_kind,
-                hitl_operator=operator_id,
-            )
-            await _safe_send(
-                session_id,
-                "该审批已失效（审批可能已处理，或服务重启过），请重新发起该请求",
-                trace_id,
-            )
-            outcome = "hitl_expired"
-            return
-        # 本地格式化在送达之前（纯本地操作，不产生副作用）；而挂起记录已在上面的
-        # pop 里认领 —— 若此处格式化或随后发送失败，该记录不会回来，用户需重新发起。
-        # 这是"单次决策"的代价：与之相比重复送达是更坏的语义。
-        if action == "approve":
-            adapted = adapter.adapt(hitl.agent_output, channel=hitl.channel, target=hitl.target)
-            final_text = adapted.text or hitl.agent_output
-            body = "✅ 已批准，以下是输出：\n" + final_text
-        else:
-            final_text = "已拒绝，输出已按你的选择丢弃"
-            body = "❌ 已拒绝，输出已按你的选择丢弃"
-        # 聊天 HITL 决策已落定：把该轮待审批草稿原地换成最终文本并摘掉
-        # pending_review 标记。此前只有 Dashboard Web 审批会写回，飞书会话的
-        # 草稿因此永久残留，还会持续进入后续轮次的模型上下文。写回是旁路：
-        # 失败只告警，不能影响已生效的审批闭环与送达。
-        try:
-            memory.resolve_pending(
-                hitl.session_id or session_id, trace_id or hitl_id, final_text
-            )
-        except Exception:  # noqa: BLE001 - 历史写回旁路：失败只告警，审批结果已经生效
-            logger.warning(
-                "feishu hitl history write-back failed session=%s trace=%s",
-                hitl.session_id or session_id, hitl_id, exc_info=True,
-            )
-        duration_ms = round((time.time() - started) * 1000, 1)
-        await log_request(
-            None, 200, duration_ms, session_id=session_id,
-            agent_name=hitl.agent_name, intent=hitl.intent,
-            guard_action=f"hitl_{action}", input_text="",
-            output_text=hitl.agent_output[:2000], hitl_decision=action,
-            hitl_duration_ms=human_latency_ms, hitl_kind=hitl.hitl_kind,
-            hitl_operator=operator_id,
-        )
-        await _safe_send(session_id, body, trace_id)
-        outcome = f"hitl_{action}"
+        return response
     except Exception:  # noqa: BLE001 - 卡片动作处理：任意失败记录并回告用户，回调必须闭环
         outcome = "hitl_error"
-        logger.exception("card_action hitl processing failed trace=%s action=%s", trace_id, action)
+        logger.exception(
+            "card_action processing failed trace=%s action=%s",
+            trace_id,
+            card_action.action,
+        )
         try:
-            await _safe_send(session_id, "处理审批时出错了，请稍后重试", trace_id)
-        except Exception:  # noqa: BLE001 - 错误通知失败：任意异常只记录，不能掩盖原始错误
+            if notify:
+                await _safe_send(target, "处理审批时出错了，请稍后重试", trace_id)
+        except Exception:  # noqa: BLE001 - 错误通知失败只记录，不能掩盖原始错误
             logger.exception("card_action error notify also failed trace=%s", trace_id)
+        return JSONResponse(
+            {"status": "error", "message": "处理审批时出错了，请稍后重试"},
+            status_code=500,
+        )
     finally:
         logger.info(
             "card_action closed trace=%s action=%s outcome=%s duration_ms=%s",
-            trace_id, action, outcome, duration_ms,
+            trace_id,
+            card_action.action,
+            outcome,
+            round((time.time() - started) * 1000, 1),
         )
+
+
+async def _handle_chat_card_action(
+    *,
+    card_action: CardAction,
+    verdict: GateVerdict,
+    hitl: Any,
+    started: float,
+    notify: bool,
+) -> JSONResponse:
+    """Existing chat HITL semantics, after the shared gate/atomic claim."""
+    trace_id = card_action.trace_id or hitl.trace_id or verdict.hitl_id
+    session_id = hitl.session_id or card_action.session_id
+    action = card_action.action
+    duration_ms = 0.0
+    ctx, expired = await engine.decide_hitl(
+        session_id=session_id,
+        trace_id=card_action.trace_id or verdict.hitl_id,
+        approve=(action == "approve"),
+    )
+    human_latency_ms = (
+        round((time.time() - hitl.created_at) * 1000, 1)
+        if getattr(hitl, "created_at", 0.0) > 0
+        else 0.0
+    )
+    if expired:
+        duration_ms = round((time.time() - started) * 1000, 1)
+        await log_request(
+            None,
+            200,
+            duration_ms,
+            session_id=session_id,
+            agent_name=hitl.agent_name,
+            intent=hitl.intent,
+            guard_action="hitl_expired",
+            input_text="",
+            output_text=hitl.agent_output[:2000],
+            hitl_decision=action,
+            hitl_duration_ms=human_latency_ms,
+            hitl_kind=hitl.hitl_kind,
+            hitl_operator=card_action.operator_id,
+        )
+        verdict.reason = "expired"
+        verdict.expired = True
+        await record_channel_action(
+            _audit_for_action(card_action, verdict, result="denied", effective_decision="")
+        )
+        if notify:
+            await _safe_send(
+                session_id,
+                _DENIED_MESSAGES["expired_local"],
+                trace_id,
+            )
+        return JSONResponse(
+            {"status": "expired", "message": _DENIED_MESSAGES["expired_local"]},
+            status_code=410,
+        )
+    if action == "approve":
+        adapted = adapter.adapt(hitl.agent_output, channel=hitl.channel, target=hitl.target)
+        final_text = adapted.text or hitl.agent_output
+        body = "✅ 已批准，以下是输出：\n" + final_text
+    else:
+        final_text = "已拒绝，输出已按你的选择丢弃"
+        body = "❌ 已拒绝，输出已按你的选择丢弃"
+    try:
+        memory.resolve_pending(
+            hitl.session_id or session_id, trace_id, final_text
+        )
+    except Exception:  # noqa: BLE001 - 历史写回旁路：失败只告警，审批结果已经生效
+        logger.warning(
+            "feishu hitl history write-back failed session=%s trace=%s",
+            hitl.session_id or session_id,
+            trace_id,
+            exc_info=True,
+        )
+    duration_ms = round((time.time() - started) * 1000, 1)
+    await log_request(
+        None,
+        200,
+        duration_ms,
+        session_id=session_id,
+        agent_name=hitl.agent_name,
+        intent=hitl.intent,
+        guard_action=f"hitl_{action}",
+        input_text="",
+        output_text=hitl.agent_output[:2000],
+        hitl_decision=action,
+        hitl_duration_ms=human_latency_ms,
+        hitl_kind=hitl.hitl_kind,
+        hitl_operator=card_action.operator_id,
+    )
+    verdict.reason = ""
+    await record_channel_action(
+        _audit_for_action(
+            card_action,
+            verdict,
+            result="applied",
+            effective_decision=action,
+        )
+    )
+    if notify:
+        await _safe_send(session_id, body, trace_id)
+    if action == "approve":
+        return JSONResponse(
+            {
+                "trace_id": trace_id,
+                "state": getattr(ctx, "state", None).value if ctx is not None else "",
+                "text": final_text,
+                "status": "approved",
+            }
+        )
+    return JSONResponse(
+        {
+            "trace_id": trace_id,
+            "state": getattr(ctx, "state", None).value if ctx is not None else "",
+            "status": "rejected",
+        }
+    )
 
 
 async def _handle_push_approval_decision(
@@ -274,136 +873,91 @@ async def _handle_push_approval_decision(
     operator_id: str,
     session_id: str,
     trace_id: str,
-) -> None:
-    """A1 推送审批回调：校验身份与 bundle 绑定，写 decision，不执行推送。
+    verdict: GateVerdict | None = None,
+    card_action: CardAction | None = None,
+    notify: bool = True,
+) -> dict[str, Any]:
+    """A1 推送审批回调：只写 decision，不执行推送。
 
-    白名单在 ``pop_hitl`` 之前已由 ``approver_gate_error`` 判定（无权限的点击
-    不消耗记录）。这里只剩下：共享存储、bundle 绑定、自审批三态。
+    身份、gate、过期、bundle/HEAD 与 approver≠operator 已由统一闸门判定；
+    本函数只负责写共享 decision 与回告，保留旧内部调用的兼容回退。
     """
     payload = dict(getattr(hitl, "delivery_payload", None) or {})
-    run_id = str(payload.get("run_id", ""))
-    pending_hash = str(payload.get("bundle_hash", ""))
     reply_target = getattr(hitl, "target", "") or session_id
-    ttl_s = max(60, int(settings.feishu_push_approval_timeout_s) + 60)
-    base_gate = "allowlist" if settings.hitl_approver_ids else "insecure_allowlist_empty"
-    human_latency_ms = (
-        round((time.time() - hitl.created_at) * 1000, 1)
-        if getattr(hitl, "created_at", 0.0) > 0
-        else 0.0
-    )
-
-    def _decision(decision: str, *, reason: str, gate: str) -> dict[str, Any]:
-        return {
-            "decision": decision,
-            "approver": operator_id,
-            "channel": "feishu",
-            "identity_verified": True,
-            "gate": gate,
-            "bundle_hash": pending_hash,
-            "reason": reason,
-        }
-
-    async def _record_and_reply(
-        decision: str,
-        *,
-        reason: str,
-        gate: str,
-        message: str,
-    ) -> None:
-        stored = write_decision(
-            engine.session_store,
-            hitl_id,
-            _decision(decision, reason=reason, gate=gate),
-            ttl_s=ttl_s,
-        )
-        await log_request(
-            None,
-            200,
-            0.0,
-            session_id=session_id,
-            agent_name=hitl.agent_name,
-            intent=hitl.intent,
-            guard_action=(
-                f"push_approval_{reason or decision}"
-                if stored
-                else "push_approval_write_failed"
-            ),
-            input_text="",
-            output_text=json.dumps(payload, ensure_ascii=False)[:2000],
-            hitl_decision=decision if stored else "error",
-            hitl_duration_ms=human_latency_ms,
-            hitl_kind=hitl.hitl_kind,
-            hitl_operator=operator_id,
-        )
-        if not stored:
-            message = "审批决定未能写入共享存储（Redis 未连接），请检查后重试"
-        await _safe_send(reply_target, message, trace_id)
-
     if not shared_storage_available(engine.session_store):
-        await _safe_send(
-            reply_target,
-            "审批存储不可用（Redis 未连接），本次点击未记录",
-            trace_id,
-        )
-        return
+        if notify:
+            await _safe_send(
+                reply_target,
+                _DENIED_MESSAGES["storage_unavailable"],
+                trace_id,
+            )
+        return {"status": "storage_unavailable", "stored": False}
 
-    current_hash = ""
-    if run_id:
-        try:
-            run = delivery_run_store.load(run_id)
-        except Exception:  # noqa: BLE001 - run 缺失/损坏都按 bundle 不符处理，fail-closed
-            logger.exception("push approval run lookup failed run_id=%s", run_id)
-            run = None
-        if run is not None and getattr(run, "bundle", None) is not None:
-            current_hash = str(run.bundle.bundle_hash)
-    if not run_id or not pending_hash or current_hash != pending_hash:
-        await _record_and_reply(
-            "reject",
-            reason="bundle_mismatch",
-            gate=base_gate,
-            message="bundle 已变化或记录不存在，本次审批作废",
+    if verdict is None:
+        # 仅兼容旧内部调用；正常入口都会传入 evaluate_card_action 的 verdict。
+        base_gate = "allowlist" if settings.hitl_approver_ids else "insecure_allowlist_empty"
+        resolved = evaluate_card_action(
+            CardAction(
+                action=action,
+                hitl_id=hitl_id,
+                gate="push",
+                trace_id=trace_id,
+                session_id=session_id,
+                operator_id=operator_id,
+            ),
+            settings_obj=settings,
+            get_hitl=lambda _hitl_id: hitl,
+            run_lookup=_delivery_run_lookup,
         )
-        return
+        if not resolved.allowed:
+            desired = resolved.effective_decision or "reject"
+            stored = await _write_push_decision_only(
+                hitl=hitl,
+                hitl_id=hitl_id,
+                action=action,
+                decision=desired,
+                reason=resolved.reason,
+                gate=resolved.gate_mode or base_gate,
+                identity_verified=resolved.identity_verified,
+                operator_id=operator_id,
+                session_id=session_id,
+                trace_id=trace_id,
+                message=_DENIED_MESSAGES.get(resolved.reason, "该审批被拒绝"),
+                notify=notify,
+            )
+            return {
+                "status": resolved.reason,
+                "stored": stored,
+                "decision": desired if stored else "",
+            }
+        verdict = resolved
 
-    operator_open_id = (settings.feishu_operator_open_id or "").strip()
-    insecure = insecure_mode_enabled(settings.gateway_allow_insecure)
-    gate = base_gate
-    if operator_open_id:
-        if operator_id.strip() == operator_open_id:
-            if not insecure:
-                await _record_and_reply(
-                    "reject",
-                    reason="self_approval",
-                    gate=base_gate,
-                    message="不能批准自己发起的推送（self_approval）",
-                )
-                return
-            gate = "insecure_self_approval"
-    elif not insecure:
-        await _record_and_reply(
-            "reject",
-            reason="operator_unverified",
-            gate=base_gate,
-            message="FEISHU_OPERATOR_OPEN_ID 未配置，无法验证 approver ≠ operator",
-        )
-        return
-    else:
-        gate = "insecure_operator_unverified"
-
-    if action == "approve":
-        await _record_and_reply(
-            "approve",
-            reason="",
-            gate=gate,
-            message="✅ 已批准推送；操作者终端将继续执行",
-        )
-    else:
-        await _record_and_reply(
-            "reject",
-            reason="rejected_by_human",
-            gate=gate,
-            message="❌ 已拒绝推送",
-        )
+    effective = "approve" if action == "approve" else "reject"
+    reason = "" if effective == "approve" else "rejected_by_human"
+    message = (
+        "✅ 已批准推送；操作者终端将继续执行"
+        if effective == "approve"
+        else "❌ 已拒绝推送"
+    )
+    stored = await _write_push_decision_only(
+        hitl=hitl,
+        hitl_id=hitl_id,
+        action=action,
+        decision=effective,
+        reason=reason,
+        gate=verdict.gate_mode or ("allowlist" if settings.hitl_approver_ids else "fail_closed"),
+        identity_verified=verdict.identity_verified,
+        operator_id=operator_id,
+        session_id=session_id,
+        trace_id=trace_id,
+        message=message,
+        notify=notify,
+    )
+    return {
+        "status": "approved" if effective == "approve" else "rejected",
+        "stored": stored,
+        "decision": effective if stored else "",
+    }
 
 
 async def _process_review_card_action(
@@ -714,23 +1268,50 @@ async def feishu_event(request: Request):
         return JSONResponse({})
 
     parsed = parse_feishu_event(body)
-    logger.info("feishu_event_parsed event_type=%s body=%s", parsed["event_type"], json.dumps(body, ensure_ascii=False))
+    logger.info(
+        "feishu_event_parsed event_type=%s event_id=%s",
+        parsed["event_type"],
+        parsed.get("event_id") or event_id,
+    )
 
     if parsed["event_type"] == "url_verification":
         return JSONResponse({"challenge": parsed["challenge"]})
     if parsed["event_type"] == "card_action":
         action_value = parsed.get("action", {})
+        if not isinstance(action_value, dict):
+            action_value = {}
         action = action_value.get("action", "")
         trace_id = action_value.get("trace_id", "")
-        session_id = parsed.get("chat_id", "")
+        parsed_chat_id = parsed.get("chat_id", "")
+        session_id = action_value.get("session_id") or parsed_chat_id
         logger.info("card_action action=%s trace_id=%s chat_id=%s", action, trace_id, session_id)
 
         if action in ("approve", "reject"):
+            card_action = card_action_from_body(body, source="http_callback")
+            if card_action is None:
+                card_action = CardAction(
+                    action=action,
+                    hitl_id=(
+                        action_value.get("hitl_id")
+                        or trace_id
+                        or action_value.get("session_id")
+                        or ""
+                    ),
+                    gate=str(action_value.get("gate") or ""),
+                    trace_id=trace_id,
+                    session_id=session_id,
+                    operator_id=str(parsed.get("operator_id") or ""),
+                    message_id=str(parsed.get("message_id") or ""),
+                    chat_id=str(parsed_chat_id or ""),
+                    event_id=str(parsed.get("event_id") or event_id or ""),
+                    source="http_callback",
+                    value=dict(action_value),
+                )
             # 飞书卡片回调有 3 秒响应窗口：真正的 HITL 闭环（FSM 推进、输出
             # 送达、审计留痕）必须异步执行、响应先行——在响应前 await 飞书
             # API 发消息会撑爆窗口，客户端报 200341"出错了，请稍后重试"。
             task = asyncio.create_task(
-                _process_hitl_card(action, trace_id, session_id, parsed.get("operator_id") or "")
+                _process_card_action(card_action, reply_mode="feishu")
             )
             _background_tasks.add(task)
             task.add_done_callback(_background_tasks.discard)
@@ -811,6 +1392,9 @@ async def _handle_merge_approval(
     session_id: str,
     trace_id: str,
     created_at: float = 0.0,
+    verdict: GateVerdict | None = None,
+    card_action: CardAction | None = None,
+    notify: bool = True,
 ) -> JSONResponse:
     """ADR-021 合并审批回调：执行合并、写审计、**把结果回给发起人**。
 
@@ -837,11 +1421,16 @@ async def _handle_merge_approval(
         # 拒绝了动作），但用户看到的不该是"合并执行失败"的 500。这里只读状态、
         # 改卡和回话，绝不写决策审计，也不做任何状态迁移。
         return await _handle_stale_merge_approval(
-            exc, hitl_id=hitl_id, session_id=session_id, trace_id=trace_id
+            exc,
+            hitl_id=hitl_id,
+            session_id=session_id,
+            trace_id=trace_id,
+            notify=notify,
         )
     except Exception as exc:  # noqa: BLE001 - 合并执行：任意失败记录并回告用户，审批结果不能静默
         logger.exception("merge approval execution failed: %s", exc)
-        await _safe_send(session_id, f"⚠️ 合并执行失败：{exc}", trace_id)
+        if notify:
+            await _safe_send(session_id, f"⚠️ 合并执行失败：{exc}", trace_id)
         return JSONResponse(
             {"error": "merge_execution_failed", "message": str(exc)},
             status_code=500,
@@ -859,6 +1448,22 @@ async def _handle_merge_approval(
             operator=operator_id,
             decision=action,
             duration_ms=duration_ms,
+            run_id=str(getattr(verdict, "run_id", "") or ""),
+            trace_id=trace_id,
+            bundle_hash=str(getattr(verdict, "bundle_hash", "") or ""),
+            identity_verified=bool(getattr(verdict, "identity_verified", False)),
+            channel="feishu",
+            gate=str(getattr(verdict, "gate", "merge") or "merge"),
+            result="applied",
+            reason="",
+            approver_open_id=operator_id,
+            head_sha=str(getattr(verdict, "head_sha", "") or ""),
+            message_id=str(
+                getattr(verdict, "message_id", "")
+                or (getattr(card_action, "message_id", "") if card_action else "")
+            ),
+            event_id=str(getattr(card_action, "event_id", "") if card_action else ""),
+            hitl_id=hitl_id,
         )
     except Exception:  # noqa: BLE001 - 人工决策审计：审计旁路任意失败只记录，不影响合并结果
         logger.exception("failed to record human decision for %s", hitl_id)
@@ -867,11 +1472,12 @@ async def _handle_merge_approval(
 
     if outcome.merged:
         logger.info("merge approval done: %s merged as %s", hitl_id, outcome.sha)
-        await _safe_send(
-            session_id,
-            f"✅ 已批准，PR 已合并\n{hitl_id}\nmerge sha: {outcome.sha}",
-            trace_id,
-        )
+        if notify:
+            await _safe_send(
+                session_id,
+                f"✅ 已批准，PR 已合并\n{hitl_id}\nmerge sha: {outcome.sha}",
+                trace_id,
+            )
         return JSONResponse({
             "trace_id": trace_id,
             "status": "merged",
@@ -879,14 +1485,16 @@ async def _handle_merge_approval(
         })
     if outcome.status == "rejected":
         logger.info("merge approval done: %s rejected by %s", hitl_id, operator_id)
-        await _safe_send(session_id, f"❌ 已拒绝，未合并\n{hitl_id}", trace_id)
+        if notify:
+            await _safe_send(session_id, f"❌ 已拒绝，未合并\n{hitl_id}", trace_id)
     else:
         logger.warning("merge approval failed: %s status=%s", hitl_id, outcome.status)
-        await _safe_send(
-            session_id,
-            f"⚠️ 合并失败：{outcome.message or outcome.status}\n{hitl_id}",
-            trace_id,
-        )
+        if notify:
+            await _safe_send(
+                session_id,
+                f"⚠️ 合并失败：{outcome.message or outcome.status}\n{hitl_id}",
+                trace_id,
+            )
     return JSONResponse({
         "trace_id": trace_id,
         "status": outcome.status,
@@ -900,6 +1508,7 @@ async def _handle_stale_merge_approval(
     hitl_id: str,
     session_id: str,
     trace_id: str,
+    notify: bool = True,
 ) -> JSONResponse:
     """失效审批卡回调：回 409，并把卡片改成终态（展示层失败不影响结论）。
 
@@ -941,12 +1550,13 @@ async def _handle_stale_merge_approval(
                 "failed to resolve stale merge card for %s", hitl_id, exc_info=True
             )
 
-    try:
-        await _safe_send(session_id, message, trace_id)
-    except Exception:  # noqa: BLE001 - 回话失败只告警，不改变 409
-        logger.warning(
-            "failed to notify stale merge callback for %s", hitl_id, exc_info=True
-        )
+    if notify:
+        try:
+            await _safe_send(session_id, message, trace_id)
+        except Exception:  # noqa: BLE001 - 回话失败只告警，不改变 409
+            logger.warning(
+                "failed to notify stale merge callback for %s", hitl_id, exc_info=True
+            )
 
     logger.info("merge approval stale: %s state=%s", hitl_id, state)
     return JSONResponse({"status": "stale", "state": state}, status_code=409)
@@ -1011,3 +1621,67 @@ async def _resolve_merge_card(
         logger.warning(
             "failed to resolve merge card for %s", hitl_id, exc_info=True
         )
+
+
+async def _dispatch_long_connection_action(action: CardAction) -> None:
+    await _process_card_action(action, reply_mode="feishu")
+
+
+def long_connection_status() -> dict[str, Any]:
+    """Read-only status for health checks / live evidence (never exposes secrets)."""
+    if _long_connection is None:
+        return {
+            "enabled": bool(getattr(settings, "feishu_long_connection_enabled", False)),
+            "state": "disabled"
+            if not getattr(settings, "feishu_long_connection_enabled", False)
+            else "stopped",
+            "app_id_configured": bool(str(getattr(settings, "feishu_app_id", "") or "").strip()),
+            "app_secret_configured": bool(
+                str(getattr(settings, "feishu_app_secret", "") or "").strip()
+            ),
+            "mode": "official-sdk-ws",
+            "public_exposure": "none",
+        }
+    status = _long_connection.status()
+    status.update(
+        {
+            "app_id_configured": bool(str(getattr(settings, "feishu_app_id", "") or "").strip()),
+            "app_secret_configured": bool(
+                str(getattr(settings, "feishu_app_secret", "") or "").strip()
+            ),
+            "mode": "official-sdk-ws",
+            "public_exposure": "none",
+        }
+    )
+    return status
+
+
+async def _start_feishu_long_connection() -> None:
+    global _long_connection
+    if _long_connection is None or _long_connection.status().get("state") in (
+        "stopped",
+        "error",
+        "disabled",
+        "credentials_missing",
+        "sdk_unavailable",
+    ):
+        _long_connection = FeishuLongConnection(
+            app_id=settings.feishu_app_id,
+            app_secret=settings.feishu_app_secret,
+            enabled=bool(getattr(settings, "feishu_long_connection_enabled", False)),
+            dispatch=_dispatch_long_connection_action,
+        )
+    _long_connection.start()
+    logger.info(
+        "feishu long connection startup state=%s",
+        _long_connection.status().get("state"),
+    )
+
+
+async def _stop_feishu_long_connection() -> None:
+    if _long_connection is not None:
+        await _long_connection.stop()
+
+
+router.add_event_handler("startup", _start_feishu_long_connection)
+router.add_event_handler("shutdown", _stop_feishu_long_connection)
