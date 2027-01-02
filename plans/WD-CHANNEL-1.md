@@ -61,6 +61,35 @@ Warden 收窄为 **Agent 交付渠道审批层**：Agent 产出证据 → 推到
    负向用例允许「真实长连接事件 + 受控单据」组合实测；每条给出真实时间戳与审计回读。
 4. 若现场飞书应用缺少「长连接 + 卡片回传交互」能力或凭据不可用：**记录精确阻塞证据**（命令、报错原文、时间、缺失项），不得伪造、不得改为公网暴露；未真跑通不得宣称完成。
 
+## 契约补充 F（Shing 2027-01-02 批准；渠道统一接口 + 钉钉适配器 mock 验证）
+
+> 边界：不新增公网入口/入站端口；钉钉适配器 **mock-only**——不真接钉钉、不注册测试组织、不接公网回调、不申请/填写真实钉钉凭据（`.env.template` 仅写配置项说明）。不阻塞 v6 真单。
+
+### F.1 渠道层统一接口（渠道无关三件事）
+核心审批 / 闸门 / 审计 / 证据链只依赖统一渠道接口与适配器标识（`channel` 字段来自 adapter，不硬编码 `feishu`；旧 record / 旧调用缺省 `channel` 兼容为 `feishu`）：
+1. **发审批卡**：证据摘要（run_id、repo、branch/PR、完整 HEAD SHA、bundle_hash/patch_hash、verify exit / verifier 结论 / 测试摘要、变更文件数、operator、过期时间）+ 批准/拒绝按钮 + 终态更新（批准/拒绝/过期/作废）。
+2. **收回调/事件**：官方格式解析 + 验签/可信来源校验 + 归一化为统一决策动作（`CardAction`，带适配器 `channel`、hitl_id、gate、trace_id、operator_id、message_id、event_id、source）；同一 `event_id`/同一卡片重复投递或重复点击只生效一次，并做重放防护。
+3. **身份映射**：渠道用户 → 规范审批人/操作者身份（`<channel>:<user_id>` 或显式映射），支撑 approver≠operator（`self_approval` / `operator_unverified`）；白名单按适配器命名空间解析（飞书 `HITL_APPROVER_IDS`；钉钉 `DINGTALK_APPROVER_IDS`，未配置时回退 `HITL_APPROVER_IDS`）。
+
+### F.2 适配器与边界
+- **飞书**（第一个适配器，真接 + 活体真单）：`app/channels/feishu_adapter.py` 实现统一接口，复用既有 `feishu_cards` / `feishu_actions` / `feishu_signature` / 官方 SDK 长连接；`channel="feishu"`。
+- **钉钉**（mock-only）：`app/channels/dingtalk.py` 实现统一接口：
+  - 互动卡片模板（证据摘要 + 批准/拒绝按钮 + 终态模板；按钮只带单据标识 hitl_id/gate/trace_id，不携带可伪造的决策或身份）；
+  - 官方回调格式解析（`type=actionCallback`、`content` JSON 的 `cardPrivateData.actionIds/params`、`userId`、`cardInstanceId/outTrackId`、`spaceId`）；
+  - 验签（请求头 `timestamp` + `sign`：`sign = base64(HMAC-SHA256(secret, timestamp + "\n" + secret))`）+ 时间戳窗口（默认 ±300s）+ 重放账本（同一 timestamp+sign 只受理一次）；未配置 secret 时 fail-closed；
+  - 身份映射（`dingtalk:<userId>`，或 `DINGTALK_IDENTITY_MAP` 显式映射 `userId=canonical`）；
+  - 默认 outbound 关闭（`DINGTALK_OUTBOUND_ENABLED=0`，mock-only 不发任何钉钉网络请求）。
+
+### F.3 验收补充
+- 钉钉 mock 回调样本「批准 / 拒绝 / 自批拒绝」全部走统一接口 → `evaluate_card_action` 闸门 → `_process_card_action` → 审计链/证据链（审计 `channel=dingtalk`、`gate_mode=allowlist`，不得为 `insecure_*`）；自批拒绝写 `self_approval`、不产生通过决定。
+- 钉钉负向：验签失败（`bad_signature`）、缺少签名（`missing_signature`）、时间戳过期（`timestamp_expired`）、重放（`replay`）、缺 secret（`secret_missing`）均被拒且不产生决策/生效审计。
+- 飞书既有长连接/HTTP 回调/旧卡/旧记录不回归；`channel` 不再硬编码为 `feishu`。
+- 文档/ADR：ADR-047 增补统一接口与两适配器边界（飞书真接、钉钉 mock-only）；`.env.template` 增补钉钉配置项说明（空白/占位，无真实凭据）。
+- 验证命令：`.venv/Scripts/python.exe -m pytest tests/unit/test_channel_adapters.py -q`；回归/全量命令沿用上方列表。
+
+### F.4 允许路径
+沿用上方 Allowed paths：`app/channels/`、`app/routes/feishu.py`、`app/audit/`、`app/config.py`、`.env.template`、`docs/`、`plans/WD-CHANNEL-1.md`、`tests/`；不新增其它路径。
+
 ## 验收标准
 - A–D 实现 + 测试覆盖（含新增单测/路由/长连接事件处理测试、并发/重复/超时/自批/错配用例）。
 - E 真单跑通证据（Shing 本人飞书批准）+ 自批/超时/重复点击负向实测证据；证据包落本 item。
