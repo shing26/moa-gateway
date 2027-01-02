@@ -20,6 +20,7 @@ Warden 收窄为 **Agent 交付渠道审批层**：Agent 产出证据 → 推到
 - `scripts/`（新增只读现场验证/证据脚本）
 - `tests/`（新增/调整直接相关测试）
 - `plans/WD-CHANNEL-1.md`（本契约冻结）
+- `app/routes/product_surface.py`、`app/schemas/product_surface.py`、`app/services/product_surface.py`（经 item 296 契约修正案 am.1 批准：仅证据链投影渠道审批字段与按 `run_id`/`hitl_id` 只读查询所需的最小改动，不改其它行为）
 
 ## 冻结要求
 
@@ -88,7 +89,7 @@ Warden 收窄为 **Agent 交付渠道审批层**：Agent 产出证据 → 推到
 - 验证命令：`.venv/Scripts/python.exe -m pytest tests/unit/test_channel_adapters.py -q`；回归/全量命令沿用上方列表。
 
 ### F.4 允许路径
-沿用上方 Allowed paths：`app/channels/`、`app/routes/feishu.py`、`app/audit/`、`app/config.py`、`.env.template`、`docs/`、`plans/WD-CHANNEL-1.md`、`tests/`；不新增其它路径。
+沿用上方 Allowed paths：`app/channels/`、`app/routes/feishu.py`、`app/audit/`、`app/config.py`、`.env.template`、`docs/`、`plans/WD-CHANNEL-1.md`、`tests/`（含 am.1 批准的三个 `product_surface` 文件，仅证据链只读扩展）；不新增其它路径。
 
 ## 验收标准
 - A–D 实现 + 测试覆盖（含新增单测/路由/长连接事件处理测试、并发/重复/超时/自批/错配用例）。
