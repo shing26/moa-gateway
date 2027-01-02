@@ -1895,3 +1895,79 @@ async def test_long_connection_card_frame_handler_error_writes_500_ack() -> None
     reply.ParseFromString(written[0])
     body = json.loads(bytes(reply.payload).decode("utf-8"))
     assert body["code"] == http.HTTPStatus.INTERNAL_SERVER_ERROR
+
+
+@pytest.mark.asyncio
+async def test_long_connection_frame_log_records_metadata_not_payload(caplog) -> None:
+    from lark_oapi.event.callback.model.p2_card_action_trigger import (
+        CallBackToast,
+        P2CardActionTriggerResponse,
+    )
+    from lark_oapi.event.dispatcher_handler import EventDispatcherHandler
+
+    from app.channels.feishu_long_connection import _card_aware_ws_client_class
+
+    def on_card(_data: Any) -> Any:
+        response = P2CardActionTriggerResponse()
+        toast = CallBackToast()
+        toast.type = "info"
+        toast.content = "已受理"
+        response.toast = toast
+        return response
+
+    seen_events: list[Any] = []
+    handler = (
+        EventDispatcherHandler.builder("", "")
+        .register_p2_card_action_trigger(on_card)
+        .register_p2_customized_event("probe.event_v1", seen_events.append)
+        .build()
+    )
+    client = _card_aware_ws_client_class()(
+        "cli_test", "secret_test", event_handler=handler
+    )
+    written: list[bytes] = []
+
+    async def fake_write(data: bytes) -> None:
+        written.append(data)
+
+    client._write_message = fake_write
+    caplog.set_level("INFO", logger="moa.channels.feishu_long_connection")
+
+    await client._handle_data_frame(
+        _make_ws_frame("card", _card_action_callback_payload())
+    )
+    await client._handle_data_frame(
+        _make_ws_frame(
+            "event",
+            {
+                "schema": "2.0",
+                "header": {
+                    "event_id": "ev-probe-1",
+                    "event_type": "probe.event_v1",
+                    "token": "tok_probe_secret",
+                },
+                "event": {"detail": "payload_body_secret"},
+            },
+        )
+    )
+
+    logs = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "moa.channels.feishu_long_connection"
+    )
+    assert (
+        "frame_type=card event_type=card.action.trigger event_id=ev-card-frame-1 "
+        "message_id=msg-frame-1 trace_id=trace-frame-1"
+    ) in logs
+    assert (
+        "frame_type=event event_type=probe.event_v1 event_id=ev-probe-1 "
+        "message_id=msg-frame-1 trace_id=trace-frame-1"
+    ) in logs
+    assert "ack_code=200" in logs
+    assert "ou_operator" not in logs
+    assert "tok_frame" not in logs
+    assert "tok_probe_secret" not in logs
+    assert "payload_body_secret" not in logs
+    assert len(seen_events) == 1
+    assert len(written) == 2

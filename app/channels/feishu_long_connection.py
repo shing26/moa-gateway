@@ -56,6 +56,7 @@ def _card_aware_ws_client_class() -> Any:
 
     import base64
     import http
+    import json
     import time
 
     from lark_oapi.core.const import UTF_8
@@ -74,23 +75,63 @@ def _card_aware_ws_client_class() -> Any:
     from lark_oapi.ws.enum import MessageType
     from lark_oapi.ws.model import Response
 
+    def _frame_event_meta(payload: bytes) -> tuple[str, str]:
+        """Extract only header.event_type/event_id; never log payload bodies or tokens."""
+        try:
+            data = json.loads(payload.decode("utf-8"))
+        except Exception:  # noqa: BLE001 - 日志辅助：坏载荷只返回空元数据
+            return "", ""
+        if not isinstance(data, dict):
+            return "", ""
+        header = data.get("header")
+        if not isinstance(header, dict):
+            return "", ""
+        event_type = header.get("event_type")
+        event_id = header.get("event_id")
+        return (
+            event_type if isinstance(event_type, str) else "",
+            event_id if isinstance(event_id, str) else "",
+        )
+
     class _CardAwareWsClient(WsClient):
         async def _handle_data_frame(self, frame: Any) -> None:
             hs = frame.headers
-            if _get_by_key(hs, HEADER_TYPE) != MessageType.CARD.value:
-                await super()._handle_data_frame(frame)
-                return
+            frame_type = _get_by_key(hs, HEADER_TYPE)
             msg_id = _get_by_key(hs, HEADER_MESSAGE_ID)
             trace_id = _get_by_key(hs, HEADER_TRACE_ID)
             sum_ = _get_by_key(hs, HEADER_SUM)
             seq = _get_by_key(hs, HEADER_SEQ)
             pl = frame.payload
+            if frame_type != MessageType.CARD.value:
+                event_type = ""
+                event_id = ""
+                try:
+                    if int(sum_) <= 1:
+                        event_type, event_id = _frame_event_meta(pl)
+                except (TypeError, ValueError):
+                    pass
+                logger.info(
+                    "feishu long connection frame received frame_type=%s event_type=%s "
+                    "event_id=%s message_id=%s trace_id=%s",
+                    frame_type,
+                    event_type,
+                    event_id,
+                    msg_id,
+                    trace_id,
+                )
+                await super()._handle_data_frame(frame)
+                return
             if int(sum_) > 1:
                 pl = self._combine(msg_id, int(sum_), int(seq), pl)
                 if pl is None:
                     return
+            event_type, event_id = _frame_event_meta(pl)
             logger.info(
-                "feishu long connection card frame received message_id=%s trace_id=%s",
+                "feishu long connection card frame received frame_type=%s event_type=%s "
+                "event_id=%s message_id=%s trace_id=%s",
+                frame_type,
+                event_type,
+                event_id,
                 msg_id,
                 trace_id,
             )
@@ -115,6 +156,12 @@ def _card_aware_ws_client_class() -> Any:
                 )
                 resp = Response(code=http.HTTPStatus.INTERNAL_SERVER_ERROR)
             frame.payload = JSON.marshal(resp).encode(UTF_8)
+            logger.info(
+                "feishu long connection card frame ack message_id=%s event_id=%s ack_code=%s",
+                msg_id,
+                event_id,
+                resp.code,
+            )
             await self._write_message(frame.SerializeToString())
 
     _CARD_AWARE_WS_CLIENT_CLS = _CardAwareWsClient
