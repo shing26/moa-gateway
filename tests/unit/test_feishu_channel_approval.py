@@ -1727,3 +1727,171 @@ def test_legacy_hitl_request_without_channel_fields_still_deserializes() -> None
     restored = HitlRequest(**json.loads(json.dumps(legacy.__dict__)))
     assert restored.delivery_payload == {}
     assert restored.trace_id == "legacy-trace"
+
+
+# ── A（补）：SDK 1.12.0 WS 客户端丢弃 card 帧的桥接 ──────────────────────
+# 上游 issue #126：lark_oapi.ws.Client._handle_data_frame 对 MessageType.CARD
+# 直接 return（不派发 handler、不回写 ack），飞书客户端点击约 3s 后报 200671/
+# 200340。_card_aware_ws_client_class 继承官方客户端只补齐 CARD 帧的派发与响应。
+
+
+def _make_ws_frame(message_type: str, payload: dict[str, Any]) -> Any:
+    from lark_oapi.ws.pb.pbbp2_pb2 import Frame
+
+    frame = Frame()
+    frame.SeqID = 0
+    frame.LogID = 0
+    frame.service = 0
+    frame.method = 1
+    for key, value in (
+        ("type", message_type),
+        ("message_id", "msg-frame-1"),
+        ("trace_id", "trace-frame-1"),
+        ("sum", "1"),
+        ("seq", "0"),
+    ):
+        header = frame.headers.add()
+        header.key = key
+        header.value = value
+    frame.payload = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return frame
+
+
+def _card_action_callback_payload() -> dict[str, Any]:
+    return {
+        "schema": "2.0",
+        "header": {
+            "event_id": "ev-card-frame-1",
+            "event_type": "card.action.trigger",
+            "token": "tok_frame",
+            "create_time": "1798864194000",
+            "app_id": "cli_test",
+            "tenant_key": "tenant_test",
+        },
+        "event": {
+            "operator": {"open_id": "ou_operator", "user_id": ""},
+            "token": "cb_tok",
+            "action": {
+                "value": {
+                    "action": "approve",
+                    "hitl_id": "wdch1-live-633f08b824f6",
+                    "gate": "push",
+                },
+                "tag": "button",
+            },
+            "host": "im_message",
+            "context": {
+                "open_message_id": "om_card_1",
+                "open_chat_id": "oc_chat_1",
+            },
+        },
+    }
+
+
+def test_long_connection_client_is_card_aware_sdk_subclass() -> None:
+    from lark_oapi.ws import Client as SdkClient
+
+    from app.channels.feishu_long_connection import _card_aware_ws_client_class
+
+    client_cls = _card_aware_ws_client_class()
+    assert issubclass(client_cls, SdkClient)
+    assert client_cls._handle_data_frame is not SdkClient._handle_data_frame
+
+
+@pytest.mark.asyncio
+async def test_long_connection_card_frame_dispatches_and_writes_ok_ack() -> None:
+    import base64
+    import http
+
+    from lark_oapi.event.callback.model.p2_card_action_trigger import (
+        CallBackToast,
+        P2CardActionTriggerResponse,
+    )
+    from lark_oapi.event.dispatcher_handler import EventDispatcherHandler
+    from lark_oapi.ws.pb.pbbp2_pb2 import Frame
+
+    from app.channels.feishu_long_connection import _card_aware_ws_client_class
+
+    seen: list[Any] = []
+
+    def on_card(data: Any) -> Any:
+        seen.append(data)
+        response = P2CardActionTriggerResponse()
+        toast = CallBackToast()
+        toast.type = "info"
+        toast.content = "已受理，正在处理"
+        response.toast = toast
+        return response
+
+    handler = (
+        EventDispatcherHandler.builder("", "")
+        .register_p2_card_action_trigger(on_card)
+        .build()
+    )
+    client_cls = _card_aware_ws_client_class()
+    client = client_cls("cli_test", "secret_test", event_handler=handler)
+    written: list[bytes] = []
+
+    async def fake_write(data: bytes) -> None:
+        written.append(data)
+
+    client._write_message = fake_write
+
+    frame = _make_ws_frame("card", _card_action_callback_payload())
+    await client._handle_data_frame(frame)
+
+    assert len(seen) == 1
+    assert seen[0].header.event_id == "ev-card-frame-1"
+    assert seen[0].event.operator.open_id == "ou_operator"
+    assert seen[0].event.action.value["hitl_id"] == "wdch1-live-633f08b824f6"
+    assert seen[0].event.context.open_message_id == "om_card_1"
+
+    assert len(written) == 1
+    reply = Frame()
+    reply.ParseFromString(written[0])
+    headers = {header.key: header.value for header in reply.headers}
+    assert headers["type"] == "card"
+    assert headers["message_id"] == "msg-frame-1"
+    assert "biz_rt" in headers
+    body = json.loads(bytes(reply.payload).decode("utf-8"))
+    assert body["code"] == http.HTTPStatus.OK
+    encoded = json.loads(base64.b64decode(body["data"]).decode("utf-8"))
+    assert encoded["toast"]["type"] == "info"
+    assert encoded["toast"]["content"] == "已受理，正在处理"
+
+
+@pytest.mark.asyncio
+async def test_long_connection_card_frame_handler_error_writes_500_ack() -> None:
+    import http
+
+    from lark_oapi.event.dispatcher_handler import EventDispatcherHandler
+    from lark_oapi.ws.pb.pbbp2_pb2 import Frame
+
+    from app.channels.feishu_long_connection import _card_aware_ws_client_class
+
+    def on_card(_data: Any) -> Any:
+        raise RuntimeError("handler boom")
+
+    handler = (
+        EventDispatcherHandler.builder("", "")
+        .register_p2_card_action_trigger(on_card)
+        .build()
+    )
+    client_cls = _card_aware_ws_client_class()
+    client = client_cls("cli_test", "secret_test", event_handler=handler)
+    written: list[bytes] = []
+
+    async def fake_write(data: bytes) -> None:
+        written.append(data)
+
+    client._write_message = fake_write
+
+    await client._handle_data_frame(
+        _make_ws_frame("card", _card_action_callback_payload())
+    )
+
+    assert len(written) == 1
+    reply = Frame()
+    reply.ParseFromString(written[0])
+    body = json.loads(bytes(reply.payload).decode("utf-8"))
+    assert body["code"] == http.HTTPStatus.INTERNAL_SERVER_ERROR

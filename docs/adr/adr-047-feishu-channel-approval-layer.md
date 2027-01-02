@@ -18,6 +18,11 @@ Warden 的推送/合并审批分散在 HTTP 回调、飞书卡片与 Web 端点�
    `FEISHU_APP_SECRET` 或 SDK 不可用时状态为 `credentials_missing` /
    `sdk_unavailable`（fail-closed），日志只记录定位字段，不打印 secret/token。
    既有 `/feishu/event` 与 `/webhook/callback` HTTP 路径保留且不回归。
+   SDK 1.12.0 的 `ws.Client._handle_data_frame` 对 `card` 帧直接 `return`（不派发
+   `card.action.trigger`、不回写响应帧，点击约 3 秒后客户端报 200671/200340；
+   上游 larksuite/oapi-sdk-python issue #126）。实现继承官方 `ws.Client` 仅补齐
+   `card` 帧与 `event` 帧同路径的派发与响应帧（3 秒内返回 toast ack），连接、心跳、
+   重连仍完全由官方 SDK 承担。
 2. **一套共用处理逻辑与闸门**：长连接事件与 HTTP 回调都归一为 `CardAction`，
    经 `evaluate_card_action` 同一闸门后再进入 `_process_card_action`：
    - 来源必须可信（验签回调 / SDK 长连接）；身份缺失 fail-closed。

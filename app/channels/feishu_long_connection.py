@@ -9,6 +9,11 @@
 * 日志不含 app secret / token；只记录事件种类、event_id、message_id 等定位字段。
 * 收到的卡片动作归一成 :class:`CardAction` 后投递到网关主事件循环，与 HTTP
   回调走同一套 ``_process``/闸门（由 ``app.routes.feishu`` 注入 ``dispatch``）。
+* SDK 1.12.0（及上游 main）的 ``ws.Client._handle_data_frame`` 对
+  ``MessageType.CARD`` 直接 ``return``：``register_p2_card_action_trigger`` 注册的
+  回调永不触发、也不回写 ack，飞书客户端点击约 3 秒后报 200671/200340（上游
+  larksuite/oapi-sdk-python issue #126）。本模块继承官方客户端仅补齐 CARD 帧的
+  派发与响应帧（与 EVENT 同路径），连接/心跳/重连仍完全由 SDK 承担。
 """
 
 from __future__ import annotations
@@ -31,6 +36,89 @@ ActionDispatcher = Callable[[CardAction], Awaitable[Any]]
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_CARD_AWARE_WS_CLIENT_CLS: Any = None
+
+
+def _card_aware_ws_client_class() -> Any:
+    """Build (once) an official SDK WS client that also dispatches card frames.
+
+    Mirrors the SDK's own EVENT branch for ``message_type == card`` so
+    ``card.action.trigger`` payloads reach the registered callback and a
+    ``Response`` frame is written back within the 3-second callback window.
+    Everything else (connect URL, heartbeat, reconnect, frame combining) stays
+    in ``lark_oapi.ws.Client``.
+    """
+    global _CARD_AWARE_WS_CLIENT_CLS
+    if _CARD_AWARE_WS_CLIENT_CLS is not None:
+        return _CARD_AWARE_WS_CLIENT_CLS
+
+    import base64
+    import http
+    import time
+
+    from lark_oapi.core.const import UTF_8
+    from lark_oapi.core.json import JSON
+    from lark_oapi.core.log import logger as sdk_logger
+    from lark_oapi.ws.client import Client as WsClient
+    from lark_oapi.ws.client import _get_by_key
+    from lark_oapi.ws.const import (
+        HEADER_BIZ_RT,
+        HEADER_MESSAGE_ID,
+        HEADER_SEQ,
+        HEADER_SUM,
+        HEADER_TRACE_ID,
+        HEADER_TYPE,
+    )
+    from lark_oapi.ws.enum import MessageType
+    from lark_oapi.ws.model import Response
+
+    class _CardAwareWsClient(WsClient):
+        async def _handle_data_frame(self, frame: Any) -> None:
+            hs = frame.headers
+            if _get_by_key(hs, HEADER_TYPE) != MessageType.CARD.value:
+                await super()._handle_data_frame(frame)
+                return
+            msg_id = _get_by_key(hs, HEADER_MESSAGE_ID)
+            trace_id = _get_by_key(hs, HEADER_TRACE_ID)
+            sum_ = _get_by_key(hs, HEADER_SUM)
+            seq = _get_by_key(hs, HEADER_SEQ)
+            pl = frame.payload
+            if int(sum_) > 1:
+                pl = self._combine(msg_id, int(sum_), int(seq), pl)
+                if pl is None:
+                    return
+            logger.info(
+                "feishu long connection card frame received message_id=%s trace_id=%s",
+                msg_id,
+                trace_id,
+            )
+            resp = Response(code=http.HTTPStatus.OK)
+            try:
+                start = round(time.time() * 1000)
+                result = self._event_handler._do_without_validation(pl)
+                end = round(time.time() * 1000)
+                header = hs.add()
+                header.key = HEADER_BIZ_RT
+                header.value = str(end - start)
+                if result is not None:
+                    resp.data = base64.b64encode(JSON.marshal(result).encode(UTF_8))
+            except Exception as exc:  # noqa: BLE001 - 与 SDK 一致：回 500 ack，不让连接线程崩
+                sdk_logger.error(
+                    "feishu long connection card frame dispatch failed message_id=%s "
+                    "trace_id=%s err=%s: %s",
+                    msg_id,
+                    trace_id,
+                    type(exc).__name__,
+                    str(exc)[:200],
+                )
+                resp = Response(code=http.HTTPStatus.INTERNAL_SERVER_ERROR)
+            frame.payload = JSON.marshal(resp).encode(UTF_8)
+            await self._write_message(frame.SerializeToString())
+
+    _CARD_AWARE_WS_CLIENT_CLS = _CardAwareWsClient
+    return _CARD_AWARE_WS_CLIENT_CLS
 
 
 @dataclass
@@ -139,7 +227,6 @@ class FeishuLongConnection:
                 P2CardActionTriggerResponse,
             )
             from lark_oapi.event.dispatcher_handler import EventDispatcherHandler
-            from lark_oapi.ws import Client as WsClient
             import lark_oapi.ws.client as sdk_ws_client
 
             def _on_card_action(data: Any) -> Any:
@@ -159,7 +246,8 @@ class FeishuLongConnection:
             # The official SDK keeps its event loop in a module global. Bind it
             # to this thread's loop before constructing/starting the client.
             sdk_ws_client.loop = sdk_loop
-            client = WsClient(
+            ws_client_cls = _card_aware_ws_client_class()
+            client = ws_client_cls(
                 self._app_id,
                 self._app_secret,
                 event_handler=handler,
