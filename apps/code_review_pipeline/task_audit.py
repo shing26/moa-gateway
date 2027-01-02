@@ -116,6 +116,14 @@ async def record_human_decision(
     bundle_hash: str = "",
     identity_verified: bool = False,
     channel: str = "",
+    gate: str = "",
+    result: str = "",
+    reason: str = "",
+    approver_open_id: str = "",
+    head_sha: str = "",
+    message_id: str = "",
+    event_id: str = "",
+    hitl_id: str = "",
 ) -> None:
     """人工批准/拒绝写一行——这是"谁让这条 agent 结论生效"的唯一记录。
 
@@ -141,6 +149,13 @@ async def record_human_decision(
                 "bundle_hash": bundle_hash,
                 "identity_verified": identity_verified,
                 "channel": channel,
+                "gate": gate,
+                "result": result,
+                "approver_open_id": approver_open_id,
+                "head_sha": head_sha,
+                "message_id": message_id,
+                "event_id": event_id,
+                "hitl_id": hitl_id,
             },
         )
     )

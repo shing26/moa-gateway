@@ -116,8 +116,12 @@ async def run_detail_api(run_id: str) -> RunDetailResponse:
 
 
 @router.get("/dashboard/api/product/evidence", response_model=EvidenceChainResponse)
-async def evidence_api() -> EvidenceChainResponse:
-    return EvidenceChainResponse(**service.build_evidence_chain())
+async def evidence_api(
+    run_id: str = "", hitl_id: str = ""
+) -> EvidenceChainResponse:
+    return EvidenceChainResponse(
+        **service.build_evidence_chain(run_id=run_id, hitl_id=hitl_id)
+    )
 
 
 @router.get("/dashboard/api/product/pr-ci", response_model=PrCiResponse)

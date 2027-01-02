@@ -109,6 +109,24 @@ class ApprovalCard:
     # 摘要、PR 事件卡不需要内部代理/意图/追踪；审批与失败升级仍保留，供审计定位。
     show_meta: bool = True
     show_trace: bool = True
+    # 渠道审批单据标识（WD-CHANNEL-1）。为空时按钮 value 与旧版逐字一致；
+    # 非空时按钮只额外带上单据标识（hitl_id / gate），不携带决策或身份。
+    hitl_id: str = ""
+    gate: str = ""
+    # 证据摘要（WD-CHANNEL-1 B）：合并审批卡等使用；默认空 = 旧卡片载荷逐字不变。
+    evidence_lines: tuple[str, ...] = ()
+
+    def _button_value(self, action: str) -> dict[str, Any]:
+        value: dict[str, Any] = {
+            "action": action,
+            "session_id": self.session_id,
+            "trace_id": self.trace_id,
+        }
+        if self.hitl_id:
+            value["hitl_id"] = self.hitl_id
+        if self.gate:
+            value["gate"] = self.gate
+        return value
 
     def to_card_payload(self) -> dict[str, Any]:
         output = self.agent_output[:2000]
@@ -135,6 +153,9 @@ class ApprovalCard:
         else:
             body = f"**{label}**:\n```\n{output}\n```"
         elements += [{"tag": "hr"}, {"tag": "markdown", "content": body}]
+        for line in self.evidence_lines:
+            if line.strip():
+                elements.append({"tag": "markdown", "content": line})
         if self.hitl_kind not in _NO_ACTION_KINDS:
             elements += [
                 {"tag": "hr"},
@@ -144,13 +165,13 @@ class ApprovalCard:
                         {
                             "tag": "button",
                             "text": {"tag": "plain_text", "content": "批准"},
-                            "value": {"action": "approve", "session_id": self.session_id, "trace_id": self.trace_id},
+                            "value": self._button_value("approve"),
                             "type": "primary",
                         },
                         {
                             "tag": "button",
                             "text": {"tag": "plain_text", "content": "拒绝"},
-                            "value": {"action": "reject", "session_id": self.session_id, "trace_id": self.trace_id},
+                            "value": self._button_value("reject"),
                             "type": "danger",
                         },
                     ],

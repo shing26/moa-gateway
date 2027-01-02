@@ -532,6 +532,121 @@ def test_evidence_chain_reports_broken_chain(log_dir, run_dir):
     assert "第 2 行起无法证明连续" in data["files"][0]["state"]
 
 
+def test_evidence_chain_projects_channel_fields_and_filters(log_dir, run_dir):
+    audit_date = datetime.now(UTC).date().isoformat()
+    bundle_hash = "b" * 64
+    head_sha = "c" * 40
+    _write_chain(
+        log_dir / f"audit-{audit_date}.jsonl",
+        [
+            {
+                "timestamp": f"{audit_date}T10:00:00+00:00",
+                "agent_name": "legacy",
+                "intent": "delivery",
+                "run_id": "run-channel-a",
+            },
+            {
+                "timestamp": f"{audit_date}T10:00:05+00:00",
+                "agent_name": "channel_approval",
+                "intent": "channel_approval",
+                "guard_action": "channel_applied_approve",
+                "hitl_decision": "approve",
+                "run_id": "run-channel-a",
+                "hitl_id": "hitl-a",
+                "trace_id": "hitl-a",
+                "channel": "feishu",
+                "gate": "push",
+                "decision": "approve",
+                "reason": "",
+                "approver_open_id": "ou_approver",
+                "operator": "operator-1",
+                "message_id": "om_1",
+                "event_id": "ev_1",
+                "bundle_hash": bundle_hash,
+                "head_sha": head_sha,
+            },
+            {
+                "timestamp": f"{audit_date}T10:00:08+00:00",
+                "agent_name": "channel_approval",
+                "intent": "channel_approval",
+                "run_id": "run-channel-b",
+                "hitl_id": "hitl-b",
+                "trace_id": "hitl-b",
+                "channel": "feishu",
+                "gate": "merge",
+                "decision": "reject",
+                "reason": "self_approval",
+                "approver_open_id": "ou_same",
+                "operator": "ou_same",
+            },
+            {
+                "timestamp": f"{audit_date}T10:00:03+00:00",
+                "agent_name": "human_decision",
+                "intent": "human_decision",
+                "task_id": "hitl-legacy",
+                "trace_id": "hitl-legacy",
+                "run_id": "run-channel-a",
+                "decision": "approve",
+                "operator": "legacy-approver",
+            },
+        ],
+    )
+    _save(run_dir, _run("run-channel-a", DeliveryRunState.MERGED))
+    _save(run_dir, _run("run-channel-b", DeliveryRunState.MERGED))
+
+    with app_client(app) as client:
+        by_run = client.get(
+            "/dashboard/api/product/evidence", params={"run_id": "run-channel-a"}
+        ).json()
+        by_hitl = client.get(
+            "/dashboard/api/product/evidence", params={"hitl_id": "hitl-a"}
+        ).json()
+        legacy_hitl = client.get(
+            "/dashboard/api/product/evidence", params={"hitl_id": "hitl-legacy"}
+        ).json()
+        unfiltered = client.get("/dashboard/api/product/evidence").json()
+
+    assert by_run["event_count"] == 3
+    assert [event["agent_name"] for event in by_run["events"]] == [
+        "channel_approval",
+        "human_decision",
+        "legacy",
+    ]
+    channel = by_run["events"][0]
+    assert channel["channel"] == "feishu"
+    assert channel["gate"] == "push"
+    assert channel["decision"] == "approve"
+    assert channel["reason"] == ""
+    assert channel["approver"] == "ou_approver"
+    assert channel["operator"] == "operator-1"
+    assert channel["message_id"] == "om_1"
+    assert channel["event_id"] == "ev_1"
+    assert channel["bundle_hash"] == bundle_hash
+    assert channel["head_sha"] == head_sha
+    legacy = by_run["events"][-1]
+    assert legacy["channel"] == ""
+    assert legacy["gate"] == ""
+    assert legacy["decision"] == ""
+    assert legacy["bundle_hash"] == ""
+    assert by_run["run_count"] == 1
+    assert by_run["runs"][0]["run_id"] == "run-channel-a"
+
+    assert by_hitl["event_count"] == 1
+    assert by_hitl["events"][0]["event_id"] == "ev_1"
+    assert by_hitl["runs"][0]["run_id"] == "run-channel-a"
+
+    assert legacy_hitl["event_count"] == 1
+    assert legacy_hitl["events"][0]["operator"] == "legacy-approver"
+    assert legacy_hitl["events"][0]["channel"] == ""
+
+    assert unfiltered["event_count"] == 4
+    assert {event["agent_name"] for event in unfiltered["events"]} == {
+        "channel_approval",
+        "human_decision",
+        "legacy",
+    }
+
+
 # ── PR / CI 状态 ─────────────────────────────────────────────────────
 
 

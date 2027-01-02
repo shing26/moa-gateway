@@ -859,8 +859,71 @@ def _describe_chain(broken_line: int | None, chained: int) -> str:
     return f"第 {broken_line} 行起无法证明连续"
 
 
-def build_evidence_chain() -> dict[str, Any]:
-    """审计链校验结果 + 最近审计事件 + Run Record 链接。"""
+def _evidence_event(entry: dict[str, Any]) -> dict[str, Any]:
+    """投影单条审计记录；渠道审批字段缺失时按空串返回（旧记录兼容）。"""
+    return {
+        "timestamp": str(entry.get("timestamp") or ""),
+        "agent_name": str(entry.get("agent_name") or ""),
+        "intent": str(entry.get("intent") or ""),
+        "guard_action": str(entry.get("guard_action") or ""),
+        "hitl_decision": str(entry.get("hitl_decision") or ""),
+        "channel": str(entry.get("channel") or ""),
+        "gate": str(entry.get("gate") or ""),
+        "decision": str(
+            entry.get("decision")
+            or entry.get("effective_decision")
+            or entry.get("hitl_decision")
+            or ""
+        ),
+        "reason": str(entry.get("reason") or entry.get("guard_reason") or ""),
+        "approver": str(
+            entry.get("approver")
+            or entry.get("approver_open_id")
+            or entry.get("hitl_operator")
+            or ""
+        ),
+        "operator": str(entry.get("operator") or ""),
+        "message_id": str(entry.get("message_id") or ""),
+        "event_id": str(entry.get("event_id") or ""),
+        "bundle_hash": str(entry.get("bundle_hash") or ""),
+        "head_sha": str(entry.get("head_sha") or ""),
+    }
+
+
+def _hitl_id_matches(entry: dict[str, Any], hitl_id: str) -> bool:
+    return any(
+        str(entry.get(key) or "") == hitl_id
+        for key in ("hitl_id", "trace_id", "task_id", "session_id")
+    )
+
+
+def _evidence_audit_entries(
+    log_dir: Path,
+    *,
+    run_id: str,
+    hitl_id: str,
+) -> list[dict[str, Any]]:
+    if not run_id and not hitl_id:
+        return load_audit_entries(7)[:20]
+    from app.audit.channel_audit import evidence_records_for
+
+    entries = evidence_records_for(log_dir, run_id=run_id, hitl_id=hitl_id, limit=0)
+    matched = [
+        entry
+        for entry in entries
+        if (not run_id or str(entry.get("run_id") or "") == run_id)
+        and (not hitl_id or _hitl_id_matches(entry, hitl_id))
+    ]
+    matched.sort(key=lambda entry: str(entry.get("timestamp") or ""), reverse=True)
+    return matched[:200]
+
+
+def build_evidence_chain(
+    *, run_id: str = "", hitl_id: str = ""
+) -> dict[str, Any]:
+    """审计链校验结果 + 审计事件 + Run Record 链接；可按 run_id/hitl_id 过滤。"""
+    run_id = (run_id or "").strip()
+    hitl_id = (hitl_id or "").strip()
     log_dir = Path(settings.log_dir)
     try:
         report = verify_audit_dir(log_dir, limit=5)
@@ -880,18 +943,10 @@ def build_evidence_chain() -> dict[str, Any]:
         for name, (broken_line, chained) in report.items()
     ]
     broken_files = sum(1 for item in files if item["broken_line"] is not None)
-    events = [
-        {
-            "timestamp": str(entry.get("timestamp") or ""),
-            "agent_name": str(entry.get("agent_name") or ""),
-            "intent": str(entry.get("intent") or ""),
-            "guard_action": str(entry.get("guard_action") or ""),
-            "hitl_decision": str(entry.get("hitl_decision") or ""),
-        }
-        for entry in load_audit_entries(7)[:20]
-    ]
+    entries = _evidence_audit_entries(log_dir, run_id=run_id, hitl_id=hitl_id)
+    events = [_evidence_event(entry) for entry in entries]
     payloads, _run_note = _sorted_payloads()
-    runs = [
+    all_runs = [
         {
             "run_id": str(payload.get("run_id") or ""),
             "repo": _repo(payload),
@@ -899,6 +954,20 @@ def build_evidence_chain() -> dict[str, Any]:
         }
         for payload in payloads[:20]
     ]
+    resolved_run_id = run_id
+    if not resolved_run_id and hitl_id:
+        resolved_run_id = next(
+            (
+                str(entry.get("run_id") or "")
+                for entry in entries
+                if str(entry.get("run_id") or "")
+            ),
+            "",
+        )
+    if run_id or hitl_id:
+        runs = [item for item in all_runs if item["run_id"] == resolved_run_id]
+    else:
+        runs = all_runs
     return {
         "files": files,
         "file_count": len(files),

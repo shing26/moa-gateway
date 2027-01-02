@@ -18,6 +18,8 @@ dependencies = [
   "litellm>=1.96.2",
   "uvicorn>=0.52.3",
   "psycopg[binary,pool]>=3.2",
+  # 飞书官方 SDK：长连接（出站 WSS）与卡片事件模型（WD-CHANNEL-1 / ADR-047）。
+  "lark-oapi>=1.12.0",
 ]
 
 [dependency-groups]

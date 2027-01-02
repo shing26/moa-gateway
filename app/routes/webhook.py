@@ -4,6 +4,12 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from app.channels.feishu_actions import (
+    CardAction,
+    card_action_from_body,
+    evaluate_card_action,
+    ticket_gate,
+)
 from app.channels.feishu_cards import parse_card_callback
 from app.config import settings
 from app.deps import (
@@ -32,11 +38,27 @@ webhook_router = APIRouter()
 @webhook_router.post("/webhook/callback")
 async def webhook_callback(request: Request) -> JSONResponse:
     body = await request.json()
-    parsed = parse_card_callback(body)
-    if parsed is None:
-        logger.warning("unparseable card callback: %s", body)
+    card_action = card_action_from_body(body, source="http_callback")
+    if card_action is None:
+        parsed = parse_card_callback(body)
+        if parsed is None:
+            logger.warning("unparseable card callback")
+            return JSONResponse({"error": ErrorCode.INVALID_CALLBACK_PAYLOAD.value}, status_code=400)
+        session_id, trace_id, action = parsed
+        card_action = CardAction(
+            action=action,
+            hitl_id=trace_id or session_id,
+            trace_id=trace_id,
+            session_id=session_id,
+            source="http_callback",
+            value=dict((body.get("action") or {}).get("value") or {}),
+        )
+    if card_action is None:
+        logger.warning("unparseable card callback")
         return JSONResponse({"error": ErrorCode.INVALID_CALLBACK_PAYLOAD.value}, status_code=400)
-    session_id, trace_id, action = parsed
+    session_id = card_action.session_id or card_action.chat_id
+    trace_id = card_action.trace_id or card_action.hitl_id
+    action = card_action.action
     # 与 /feishu/event 同一道门（探索性验收 D3，2026-09-29）。此前这条路径的 token 校验
     # 只有"带了 X-Lark-Token 就必须对"（auth.py 中间件），**没带直接放行** ——公网可达时，
     # 知道 session/trace 的人可以伪造审批回调。两条回调路径必须同一姿态：配了 token
@@ -56,49 +78,64 @@ async def webhook_callback(request: Request) -> JSONResponse:
         logger.warning(
             "card callback 未携带 trace_id，本次决策无法按 trace 回流评测（hitl_id=%s）", hitl_id
         )
-    # **校验全部在认领之前**：非法 action 与无权限的点击都不该消耗挂起记录
-    # （消耗了就代表"这次审批没了"，别人再也批不了）。这条顺序是 2026-09-23 由
-    # test_webhook_callback_refuses_operator_outside_allowlist 逼出来的——
-    # 我最初把白名单校验插在 pop 之后，测试当场指出记录已被消耗。
     if action not in ("approve", "reject"):
         return JSONResponse({"error": f"unknown_action:{action}"}, status_code=400)
-    # 点击者：v1 在顶层 open_id/user_id；v2 卡片回调在 event.operator（探索性验收 D3：
-    # webhook 路径此前只读顶层，白名单模式下 v2 流量的**真**审批人会被 403）。
-    _event = body.get("event") if isinstance(body.get("event"), dict) else {}
-    _operator = _event.get("operator") if isinstance(_event.get("operator"), dict) else {}
-    operator_id = str(
-        body.get("open_id")
-        or body.get("user_id")
-        or _operator.get("open_id")
-        or _operator.get("user_id")
-        or ""
+    operator_id = card_action.operator_id
+
+    import app.routes.feishu as feishu_route
+
+    def _merge_lookup(candidate_hitl_id: str):
+        identity = feishu_route._parse_merge_identity(candidate_hitl_id)
+        if identity is None:
+            return None
+        return merge_store.get(identity)
+
+    existing_hitl = engine.session_store.get_hitl(hitl_id)
+    existing_gate = ticket_gate(existing_hitl) if existing_hitl is not None else ""
+    if existing_gate in ("push", "merge") or card_action.gate in ("push", "merge"):
+        # Push/merge have their own handlers and reply semantics; keep the same
+        # canonical pipeline as /feishu/event and the official SDK long connection.
+        card_action.session_id = session_id
+        card_action.trace_id = trace_id
+        return await feishu_route._process_card_action(card_action, reply_mode="http")
+
+    verdict = evaluate_card_action(
+        card_action,
+        settings_obj=settings,
+        get_hitl=engine.session_store.get_hitl,
+        run_lookup=delivery_run_store.load,
+        merge_lookup=_merge_lookup,
     )
-    gate_error = approver_gate_error(
-        operator_id,
-        settings.hitl_approver_ids,
-        raw_insecure=settings.gateway_allow_insecure,
-    )
-    if gate_error is not None:
-        logger.warning("card callback rejected: %s (hitl_id=%s)", gate_error, hitl_id)
+    if not verdict.allowed:
+        if verdict.reason not in ("already_claimed", "already_decided"):
+            await feishu_route.record_channel_action(
+                feishu_route._audit_for_action(card_action, verdict, result="denied")
+            )
+        if verdict.reason in ("already_claimed", "already_decided"):
+            return JSONResponse(
+                {"error": ErrorCode.HITL_REQUEST_NOT_FOUND.value},
+                status_code=404,
+            )
+        status_code = 403 if verdict.reason == "not_allowlisted" else 409
         return JSONResponse(
-            {"error": ErrorCode.UNAUTHORIZED.value, "message": "没有审批该请求的权限"},
-            status_code=403,
+            {
+                "error": (
+                    ErrorCode.UNAUTHORIZED.value
+                    if verdict.reason == "not_allowlisted"
+                    else verdict.reason
+                ),
+                "message": "没有审批该请求的权限"
+                if verdict.reason == "not_allowlisted"
+                else feishu_route._DENIED_MESSAGES.get(verdict.reason, "该审批被拒绝"),
+            },
+            status_code=status_code,
         )
     # 原子认领（取走即删除）：并发第二次点击拿不到 payload → 404，不再重复送达 + 双审计
     hitl = engine.session_store.pop_hitl(hitl_id)
     if hitl is None:
         logger.warning("hitl request not available hitl_id=%s session=%s", hitl_id, session_id)
         return JSONResponse({"error": ErrorCode.HITL_REQUEST_NOT_FOUND.value}, status_code=404)
-    # ADR-021 合并审批分叉：merge_approval 不走聊天 FSM，直接执行合并
-    if hitl.hitl_kind == "merge_approval":
-        return await _handle_merge_approval(
-            hitl_id=hitl_id,
-            action=action,
-            operator_id=operator_id,
-            session_id=session_id,
-            trace_id=trace_id,
-            created_at=hitl.created_at,
-        )
+    verdict.hitl = hitl
     session_context, expired = await engine.decide_hitl(
         session_id=session_id, trace_id=trace_id, approve=(action == "approve"),
     )
@@ -114,6 +151,10 @@ async def webhook_callback(request: Request) -> JSONResponse:
             output_text=hitl.agent_output[:2000], hitl_decision=action,
             hitl_duration_ms=hitl_duration_ms, hitl_kind=hitl.hitl_kind,
             hitl_operator=operator_id,
+        )
+        verdict.reason = "expired"
+        await feishu_route.record_channel_action(
+            feishu_route._audit_for_action(card_action, verdict, result="denied")
         )
         return JSONResponse({
             "trace_id": trace_id, "status": "expired",
@@ -142,6 +183,11 @@ async def webhook_callback(request: Request) -> JSONResponse:
             hitl_duration_ms=hitl_duration_ms, hitl_kind=hitl.hitl_kind,
             hitl_operator=operator_id,
         )
+        await feishu_route.record_channel_action(
+            feishu_route._audit_for_action(
+                card_action, verdict, result="applied", effective_decision="approve"
+            )
+        )
         return JSONResponse({
             "trace_id": trace_id, "state": session_context.state.value, "text": response.text, "status": "approved",
         })
@@ -163,6 +209,11 @@ async def webhook_callback(request: Request) -> JSONResponse:
             output_text=hitl.agent_output[:2000], hitl_decision=action,
             hitl_duration_ms=hitl_duration_ms, hitl_kind=hitl.hitl_kind,
             hitl_operator=operator_id,
+        )
+        await feishu_route.record_channel_action(
+            feishu_route._audit_for_action(
+                card_action, verdict, result="applied", effective_decision="reject"
+            )
         )
         return JSONResponse({
             "trace_id": trace_id, "state": session_context.state.value, "status": "rejected",
