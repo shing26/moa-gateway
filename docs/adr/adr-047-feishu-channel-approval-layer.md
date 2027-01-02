@@ -63,3 +63,52 @@ Warden 的推送/合并审批分散在 HTTP 回调、飞书卡片与 Web 端点�
 `GATEWAY_ALLOW_INSECURE=1` 仅保留给既有单测回归，真单与负向实测不得走 insecure 放行；
 审计 `gate_mode` 若为 `insecure_*` 不算通过证据。本层不做多渠道平台、不做公网回调、
 不改变交付状态机与合并闸门语义。
+
+## 补充 F（2027-01-02，Shing 批准）：统一渠道接口 + 钉钉适配器（mock-only）
+
+### 渠道层统一接口
+
+核心审批 / 闸门 / 审计 / 证据链只依赖渠道无关的三件事（`app/channels/contracts.py`
+的 `ChannelApprovalAdapter` 协议），`channel` 字段来自适配器标识而不是硬编码
+`feishu`（旧 record / 旧调用缺省兼容为 `feishu`）：
+
+1. **发审批卡**：证据摘要（run_id、repo、branch/PR、完整 HEAD SHA、bundle_hash/
+   patch_hash、verify/verifier/测试摘要、文件数、operator、过期时间）+ 批准/拒绝
+   按钮 + 终态更新（批准/拒绝/过期/作废）。
+2. **收回调/事件**：官方格式解析 + 验签/可信来源 + 归一化为统一 `CardAction`
+   （含适配器 `channel`、hitl_id、gate、trace_id、operator_id、message_id、
+   event_id、source）；事件/点击幂等与重放防护。
+3. **身份映射**：渠道用户 → 规范审批人/操作者身份（`<channel>:<user_id>` 或显式
+   映射），支撑 approver≠operator（`self_approval` / `operator_unverified`）；
+   审批人白名单按适配器命名空间解析（飞书 `HITL_APPROVER_IDS`；钉钉
+   `DINGTALK_APPROVER_IDS`，未配置时回退 `HITL_APPROVER_IDS`）。
+
+### 两个适配器的边界
+
+- **飞书**（`app/channels/feishu_adapter.py`，`channel="feishu"`）：第一个适配器，
+  真接 + 活体真单；复用既有 `feishu_cards` / `feishu_actions` / `feishu_signature`
+  与官方 SDK 长连接；`/feishu/event` 与 `/webhook/callback` 既有行为不变。
+- **钉钉**（`app/channels/dingtalk.py`，`channel="dingtalk"`）：**mock-only**——
+  不真接钉钉、不注册测试组织、不接公网回调、不申请/填写真实钉钉凭据、不发起任何
+  钉钉网络请求（`DINGTALK_OUTBOUND_ENABLED` 默认 0）。
+  - 互动卡片模板：证据摘要 + 批准/拒绝按钮（`actionId=approve/reject`，按钮
+    `params` 只带 hitl_id/gate/trace_id/session_id，不携带决策或身份）+ 终态模板；
+  - 官方回调格式解析：`type="actionCallback"`、`content` JSON 的
+    `cardPrivateData.actionIds` / `params`、`userId`、`cardInstanceId`/`outTrackId`、
+    `spaceId`；
+  - 验签：请求头 `timestamp`（毫秒）+ `sign`，`sign = base64(HMAC-SHA256(secret,
+    timestamp + "\n" + secret))`；时间戳窗口默认 ±300s；重放账本保证同一
+    `timestamp+sign` 只受理一次；未配置 secret 时 fail-closed（`secret_missing`）；
+  - 身份映射：`dingtalk:<userId>`，或 `DINGTALK_IDENTITY_MAP` 显式映射
+    `userId=canonical`。
+
+### 验证
+
+钉钉 mock 样本「批准 / 拒绝 / 自批拒绝」走统一接口 → `evaluate_card_action` →
+`_process_card_action` → 审计链（审计 `channel=dingtalk`、`gate_mode=allowlist`），
+另覆盖验签失败 / 缺签名 / 时间戳过期 / 重放 / 缺 secret 与重复点击负向
+（`tests/unit/test_channel_adapters.py`）。同批测试还断言飞书旧行为不回归、
+缺省 `channel` 兼容为 `feishu`、不支持的渠道 `unsupported_channel` fail-closed。
+
+配置项（`.env.template` 仅说明，不填真实凭据）：`DINGTALK_OUTBOUND_ENABLED`（默认 0）、
+`DINGTALK_CALLBACK_SECRET`、`DINGTALK_APPROVER_IDS`、`DINGTALK_IDENTITY_MAP`。

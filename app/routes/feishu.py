@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from app.audit.channel_audit import ChannelActionAudit, record_channel_action
 from app.channels.base import ChannelMessage
+from app.channels.contracts import get_channel_adapter, normalize_channel
 from app.channels.feishu import FeishuChannelAdapter, FeishuConfig
 from app.channels.feishu_actions import (
     CardAction,
@@ -227,6 +228,9 @@ def _audit_for_action(
     effective_decision: str = "",
 ) -> ChannelActionAudit:
     duration_ms = max(0.0, round((time.time() - action.received_at) * 1000, 1))
+    channel = normalize_channel(
+        getattr(action, "channel", "") or getattr(verdict, "channel", "")
+    )
     return ChannelActionAudit(
         hitl_id=verdict.hitl_id or action.hitl_id,
         trace_id=verdict.trace_id or action.trace_id or action.hitl_id,
@@ -242,7 +246,7 @@ def _audit_for_action(
         operator=verdict.operator,
         operator_kind=verdict.operator_kind,
         identity_verified=verdict.identity_verified,
-        channel="feishu",
+        channel=channel,
         bundle_hash=verdict.bundle_hash,
         head_sha=verdict.head_sha,
         message_id=verdict.message_id or action.message_id,
@@ -261,6 +265,22 @@ def _feishu_card_sender() -> FeishuCardSender | None:
     return FeishuCardSender(auth)
 
 
+def _card_sender_for_channel(channel: str) -> Any:
+    """Resolve the terminal-card sender for a channel adapter.
+
+    Feishu keeps the historical ``_feishu_card_sender()`` hook (tests monkeypatch
+    it); other adapters expose their injected/mock-only sender via ``get_sender``.
+    """
+    key = normalize_channel(channel)
+    if key == "feishu":
+        return _feishu_card_sender()
+    adapter_obj = get_channel_adapter(key)
+    if adapter_obj is None:
+        return None
+    getter = getattr(adapter_obj, "get_sender", None)
+    return getter() if callable(getter) else None
+
+
 async def _update_push_terminal_card(
     hitl: Any,
     verdict: GateVerdict,
@@ -276,7 +296,10 @@ async def _update_push_terminal_card(
     )
     if not message_id:
         return
-    sender = _feishu_card_sender()
+    channel = normalize_channel(
+        getattr(verdict, "channel", "") or getattr(hitl, "channel", "")
+    )
+    sender = _card_sender_for_channel(channel)
     if sender is None:
         return
     card = ApprovalCard(
@@ -285,7 +308,7 @@ async def _update_push_terminal_card(
         agent_name=str(getattr(hitl, "agent_name", "") or "delivery_push_gate"),
         intent=str(getattr(hitl, "intent", "") or PUSH_APPROVAL_KIND),
         agent_output=text,
-        channel="feishu",
+        channel=channel,
         target=verdict.target,
         hitl_kind=kind,
         show_meta=False,
@@ -344,6 +367,7 @@ async def _write_push_decision_only(
     trace_id: str,
     message: str,
     notify: bool = True,
+    channel: str = "feishu",
 ) -> bool:
     payload = dict(getattr(hitl, "delivery_payload", None) or {})
     ttl_s = max(60, int(settings.feishu_push_approval_timeout_s) + 60)
@@ -355,7 +379,7 @@ async def _write_push_decision_only(
     decision_payload = {
         "decision": decision,
         "approver": operator_id,
-        "channel": "feishu",
+        "channel": normalize_channel(channel),
         "identity_verified": bool(identity_verified),
         "gate": gate,
         "bundle_hash": str(payload.get("bundle_hash", "")),
@@ -540,6 +564,7 @@ async def _process_card_action(
                     trace_id=trace_id,
                     message=message,
                     notify=notify,
+                    channel=card_action.channel,
                 )
                 await _update_push_terminal_card(
                     consumed,
@@ -671,6 +696,7 @@ async def _process_card_action(
                 verdict=verdict,
                 card_action=card_action,
                 notify=notify,
+                channel=card_action.channel,
             )
             effective = "approve" if card_action.action == "approve" else "reject"
             if result.get("stored"):
@@ -876,6 +902,7 @@ async def _handle_push_approval_decision(
     verdict: GateVerdict | None = None,
     card_action: CardAction | None = None,
     notify: bool = True,
+    channel: str = "feishu",
 ) -> dict[str, Any]:
     """A1 推送审批回调：只写 decision，不执行推送。
 
@@ -904,6 +931,7 @@ async def _handle_push_approval_decision(
                 trace_id=trace_id,
                 session_id=session_id,
                 operator_id=operator_id,
+                channel=channel,
             ),
             settings_obj=settings,
             get_hitl=lambda _hitl_id: hitl,
@@ -924,6 +952,7 @@ async def _handle_push_approval_decision(
                 trace_id=trace_id,
                 message=_DENIED_MESSAGES.get(resolved.reason, "该审批被拒绝"),
                 notify=notify,
+                channel=channel,
             )
             return {
                 "status": resolved.reason,
@@ -952,6 +981,7 @@ async def _handle_push_approval_decision(
         trace_id=trace_id,
         message=message,
         notify=notify,
+        channel=channel,
     )
     return {
         "status": "approved" if effective == "approve" else "rejected",

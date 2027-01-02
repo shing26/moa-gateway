@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable
 
+from app.channels.contracts import get_channel_adapter, normalize_channel
 from app.middleware.auth import approver_gate_error, insecure_mode_enabled
 
 logger = logging.getLogger("moa.channels.feishu_actions")
@@ -36,7 +37,7 @@ CARD_ACTIONS = frozenset({"approve", "reject"})
 
 @dataclass
 class CardAction:
-    """归一化后的飞书卡片动作。身份/决策永远不取自卡片回传值。"""
+    """归一化后的渠道卡片动作（渠道无关；``channel`` 来自适配器）。身份/决策永远不取自卡片回传值。"""
 
     action: str = ""
     hitl_id: str = ""
@@ -50,6 +51,7 @@ class CardAction:
     source: str = "http_callback"
     value: dict[str, Any] = field(default_factory=dict)
     received_at: float = field(default_factory=time.time)
+    channel: str = "feishu"
 
 
 def _first_str(*values: Any) -> str:
@@ -71,7 +73,7 @@ def parse_card_action_value(value: Any) -> dict[str, str]:
 
 
 def card_action_from_body(
-    body: Any, *, source: str = "http_callback"
+    body: Any, *, source: str = "http_callback", channel: str = "feishu"
 ) -> CardAction | None:
     """Parse v1/v2 Feishu card callback JSON into a :class:`CardAction`."""
     if not isinstance(body, dict):
@@ -126,6 +128,7 @@ def card_action_from_body(
         event_id=event_id,
         source=source,
         value=dict(value),
+        channel=channel,
     )
 
 
@@ -173,6 +176,7 @@ def card_action_from_sdk_event(data: Any) -> CardAction | None:
         ),
         source="long_connection",
         value=value,
+        channel="feishu",
     )
 
 
@@ -237,6 +241,8 @@ class OperatorIdentity:
     feishu_open_id: str = ""
     github_login: str = ""
     source: str = "ticket"
+    channel: str = ""
+    channel_user_id: str = ""
 
 
 @dataclass
@@ -259,6 +265,7 @@ class GateVerdict:
     consume_for_denial: bool = False
     expired: bool = False
     effective_decision: str = ""
+    channel: str = "feishu"
 
 
 def hitl_payload(hitl: Any) -> dict[str, Any]:
@@ -355,6 +362,7 @@ def resolve_ticket_operator(
     kind = kind or str(payload.get("operator_kind") or "").strip()
     operator_login = str(payload.get("operator_login") or "").strip()
     operator_open_id = str(payload.get("operator_open_id") or "").strip()
+    operator_user_id = str(payload.get("operator_user_id") or "").strip()
     applicant = str(getattr(hitl, "applicant", "") or "").strip()
     config_open_id = str(getattr(settings_obj, "feishu_operator_open_id", "") or "").strip()
 
@@ -380,15 +388,34 @@ def resolve_ticket_operator(
     if kind == "agent":
         # Agent 没有飞书个人身份；不能把配置里的操作者 open_id 当作 Agent 本人。
         operator_open_id = ""
+        operator_user_id = ""
     if not operator_open_id and config_open_id and not explicit and kind == "human":
         # 旧口径：FEISHU_OPERATOR_OPEN_ID 是 push 操作者本人的飞书身份声明。
         operator_open_id = config_open_id
+    channel = ""
+    channel_user_id = ""
+    if operator_open_id:
+        channel = "feishu"
+        channel_user_id = operator_open_id
+    elif operator_user_id:
+        channel = "dingtalk"
+        channel_user_id = operator_user_id
+    elif identity.startswith("feishu:"):
+        channel = "feishu"
+        channel_user_id = identity[len("feishu:") :]
+    elif identity.startswith("dingtalk:"):
+        channel = "dingtalk"
+        channel_user_id = identity[len("dingtalk:") :]
+    elif operator_login or identity.startswith("github:"):
+        channel = "github"
     return OperatorIdentity(
         identity=identity,
         kind=kind,
         feishu_open_id=operator_open_id,
         github_login=operator_login,
         source=source,
+        channel=channel,
+        channel_user_id=channel_user_id,
     )
 
 
@@ -448,17 +475,24 @@ def evaluate_card_action(
     merge_lookup: Callable[[str], Any] | None = None,
     decision_exists: Callable[[str], bool] | None = None,
     now: float | None = None,
+    adapter: Any | None = None,
 ) -> GateVerdict:
-    """Evaluate all approval gates without consuming the ticket."""
+    """Evaluate all approval gates without consuming the ticket.
+
+    The gate is channel-agnostic: allowlist and approver identity mapping come
+    from the channel adapter (``feishu`` by default for old records).
+    """
     now = time.time() if now is None else float(now)
     ref_gate = (action.gate or "").strip().lower()
     hitl_id = action.hitl_id or action.trace_id or action.session_id
+    channel = normalize_channel(getattr(action, "channel", ""))
     verdict = GateVerdict(
         allowed=False,
         gate=ref_gate or "chat",
         hitl_id=hitl_id,
         trace_id=action.trace_id or hitl_id,
         message_id=action.message_id,
+        channel=channel,
     )
     if action.source not in TRUSTED_SOURCES:
         return _deny(verdict, "untrusted_source")
@@ -466,6 +500,9 @@ def evaluate_card_action(
         return _deny(verdict, "unknown_action")
     if not hitl_id:
         return _deny(verdict, "invalid_ticket")
+    resolved_adapter = adapter if adapter is not None else get_channel_adapter(channel)
+    if resolved_adapter is None:
+        return _deny(verdict, "unsupported_channel")
 
     hitl = get_hitl(hitl_id) if get_hitl is not None else None
     if hitl is None:
@@ -495,7 +532,11 @@ def evaluate_card_action(
     if ref_gate and ref_gate != gate:
         return _deny(verdict, "wrong_gate")
 
-    allowlist = tuple(getattr(settings_obj, "hitl_approver_ids", ()) or ())
+    allowlist_fn = getattr(resolved_adapter, "allowlist", None)
+    if callable(allowlist_fn):
+        allowlist = tuple(allowlist_fn(settings_obj) or ())
+    else:
+        allowlist = tuple(getattr(settings_obj, "hitl_approver_ids", ()) or ())
     raw_insecure = str(getattr(settings_obj, "gateway_allow_insecure", "") or "")
     gate_error = approver_gate_error(
         action.operator_id, allowlist, raw_insecure=raw_insecure
@@ -523,9 +564,10 @@ def evaluate_card_action(
 
     if gate in ("push", "merge"):
         operator = resolve_ticket_operator(hitl, settings_obj)
-        mapping = getattr(settings_obj, "feishu_identity_map", None) or {}
-        mapped_approver = str(mapping.get(action.operator_id, "") or "").strip()
-        approver_canonical = mapped_approver or f"feishu:{action.operator_id}"
+        approver = resolved_adapter.map_identity(action.operator_id, settings_obj)
+        approver_canonical = approver.identity
+        mapped_approver = approver.identity if approver.mapped else ""
+        raw_identity = resolved_adapter.raw_identity(action.operator_id)
 
         def _self_approval() -> GateVerdict:
             if insecure:
@@ -545,6 +587,7 @@ def evaluate_card_action(
                     head_sha=verdict.head_sha,
                     message_id=verdict.message_id,
                     target=verdict.target,
+                    channel=verdict.channel,
                 )
             return _deny(
                 verdict,
@@ -571,6 +614,7 @@ def evaluate_card_action(
                     head_sha=verdict.head_sha,
                     message_id=verdict.message_id,
                     target=verdict.target,
+                    channel=verdict.channel,
                 )
             return _deny(
                 verdict,
@@ -586,9 +630,19 @@ def evaluate_card_action(
         verdict.operator_kind = operator.kind
 
         same_person = False
-        if operator.identity in (approver_canonical, f"feishu:{action.operator_id}"):
+        if operator.identity in (approver_canonical, raw_identity):
             same_person = True
-        if operator.feishu_open_id and operator.feishu_open_id == action.operator_id:
+        if (
+            channel == "feishu"
+            and operator.feishu_open_id
+            and operator.feishu_open_id == action.operator_id
+        ):
+            same_person = True
+        if (
+            operator.channel_user_id
+            and operator.channel == channel
+            and operator.channel_user_id == action.operator_id
+        ):
             same_person = True
         if operator.github_login and mapped_approver.startswith("github:"):
             if mapped_approver[7:].lower() == operator.github_login.lower():
@@ -602,15 +656,29 @@ def evaluate_card_action(
             verified = False
             if operator.kind == "agent":
                 verified = True
-            if operator.feishu_open_id and operator.feishu_open_id != action.operator_id:
+            if (
+                channel == "feishu"
+                and operator.feishu_open_id
+                and operator.feishu_open_id != action.operator_id
+            ):
+                verified = True
+            if (
+                operator.channel_user_id
+                and operator.channel == channel
+                and operator.channel_user_id != action.operator_id
+            ):
                 verified = True
             if mapped_approver and mapped_approver != operator.identity:
                 verified = True
             if (
                 operator.identity
                 and operator.identity != approver_canonical
-                and operator.identity != f"feishu:{action.operator_id}"
-                and (mapped_approver or operator.feishu_open_id)
+                and operator.identity != raw_identity
+                and (
+                    mapped_approver
+                    or (channel == "feishu" and operator.feishu_open_id)
+                    or (operator.channel == channel and operator.channel_user_id)
+                )
             ):
                 verified = True
             if not verified:

@@ -59,8 +59,10 @@ def _parse_es_hosts(value: str | None) -> list[str]:
     return hosts
 
 
-def _parse_identity_map(value: str | None) -> dict[str, str]:
-    """Parse an explicit ``open_id=canonical`` list (comma separated).
+def _parse_identity_map(
+    value: str | None, *, name: str = "FEISHU_IDENTITY_MAP"
+) -> dict[str, str]:
+    """Parse an explicit ``user_id=canonical`` list (comma separated).
 
     Unknown/malformed entries are ignored with a warning rather than guessed.
     """
@@ -75,7 +77,7 @@ def _parse_identity_map(value: str | None) -> dict[str, str]:
         open_id = open_id.strip()
         canonical = canonical.strip()
         if not sep or not open_id or not canonical:
-            logger.warning("FEISHU_IDENTITY_MAP 条目 %r 缺少 open_id=canonical，已忽略", item)
+            logger.warning("%s 条目 %r 缺少 user_id=canonical，已忽略", name, item)
             continue
         result[open_id] = canonical
     return result
@@ -413,6 +415,23 @@ class Settings:
         # 一律不猜：approver 与 operator 无法证明不同人时 fail-closed。
         self.feishu_identity_map: dict[str, str] = _parse_identity_map(
             os.getenv("FEISHU_IDENTITY_MAP", "")
+        )
+        # ── 钉钉渠道适配器（WD-CHANNEL-1 契约补充 F；mock-only）──────────────
+        # 仅用于 mock 回调样本验证：默认不启用外发（不会发起任何钉钉网络请求）、
+        # 不填真实凭据；配置项仅在 .env.template 里说明。
+        self.dingtalk_outbound_enabled: bool = _parse_bool(
+            os.getenv("DINGTALK_OUTBOUND_ENABLED"), False
+        )
+        self.dingtalk_callback_secret: str = (
+            os.getenv("DINGTALK_CALLBACK_SECRET", "") or ""
+        ).strip()
+        self.dingtalk_approver_ids: tuple[str, ...] = tuple(
+            item.strip()
+            for item in os.getenv("DINGTALK_APPROVER_IDS", "").split(",")
+            if item.strip()
+        )
+        self.dingtalk_identity_map: dict[str, str] = _parse_identity_map(
+            os.getenv("DINGTALK_IDENTITY_MAP", ""), name="DINGTALK_IDENTITY_MAP"
         )
         # 合并审批卡的有效期（秒）。过期后点击被拒（expired）并置卡失效。
         self.feishu_merge_approval_ttl_s: int = _parse_int(

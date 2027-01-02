@@ -1,7 +1,8 @@
-"""渠道审批审计记录与只读回读（WD-CHANNEL-1 D）。
+"""渠道审批审计记录与只读回读（WD-CHANNEL-1 D；契约补充 F 起渠道无关）。
 
-每次飞书卡片动作（生效 / 拒绝 / 过期 / 重复）都通过 ``app.audit.recorder``
-写入既有哈希链，字段包含：channel、gate、decision/effective_decision、result、
+每次渠道卡片动作（生效 / 拒绝 / 过期 / 重复）都通过 ``app.audit.recorder``
+写入既有哈希链；``channel`` 来自渠道适配器标识（飞书 ``feishu``、钉钉
+``dingtalk`` 等，旧记录缺省兼容为 ``feishu``）。字段包含：channel、gate、decision/effective_decision、result、
 reason、approver_open_id、operator、run_id、trace_id、hitl_id、bundle_hash、
 head_sha、message_id、event_id、identity_verified、gate_mode、时间戳。
 
