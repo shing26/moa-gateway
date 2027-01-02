@@ -1517,6 +1517,97 @@ async def test_route_duplicate_event_and_double_click_apply_once(
 
 
 @pytest.mark.asyncio
+async def test_http_duplicate_card_event_writes_duplicate_denied_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from httpx import ASGITransport, AsyncClient
+
+    from app.main import app
+
+    store = SessionStore(storage=FakeStorage())
+    store.store_hitl("hitl-push-1", _push_hitl())
+    audits = _route_env(
+        monkeypatch,
+        store,
+        feishu_verification_token="test-verification-token",
+    )
+    feishu_route._seen_events.clear()
+    body = {
+        "schema": "2.0",
+        "header": {
+            "event_type": "card.action.trigger",
+            "event_id": "ev-http-dup-1",
+            "token": "test-verification-token",
+        },
+        "event": {
+            "operator": {"open_id": "ou_shing"},
+            "action": {
+                "value": {
+                    "action": "approve",
+                    "hitl_id": "hitl-push-1",
+                    "gate": "push",
+                    "trace_id": "hitl-push-1",
+                }
+            },
+            "context": {
+                "open_chat_id": "oc_chat",
+                "open_message_id": "om_http_card",
+            },
+        },
+    }
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        first = await client.post("/feishu/event", json=body)
+        assert first.status_code == 200
+        assert first.json() == {}
+        if feishu_route._background_tasks:
+            await asyncio.gather(*list(feishu_route._background_tasks))
+        assert len([a for a in audits if a.result == "applied"]) == 1
+
+        second = await client.post("/feishu/event", json=body)
+        assert second.status_code == 200
+        assert second.json() == {}
+
+        non_card = {
+            "schema": "2.0",
+            "header": {
+                "event_type": "unknown.event",
+                "event_id": "ev-http-noncard-dup",
+                "token": "test-verification-token",
+            },
+            "event": {},
+        }
+        first_non_card = await client.post("/feishu/event", json=non_card)
+        assert first_non_card.status_code == 200
+        assert first_non_card.json() == {"msg": "ignored"}
+        replay_non_card = await client.post("/feishu/event", json=non_card)
+        assert replay_non_card.status_code == 200
+        assert replay_non_card.json() == {}
+
+    duplicates = [
+        audit
+        for audit in audits
+        if audit.result == "denied" and audit.reason == "duplicate"
+    ]
+    assert len(duplicates) == 1
+    duplicate = duplicates[0]
+    assert duplicate.channel == "feishu"
+    assert duplicate.gate == "push"
+    assert duplicate.gate_mode == "allowlist"
+    assert duplicate.decision == "approve"
+    assert duplicate.result == "denied"
+    assert duplicate.reason == "duplicate"
+    assert duplicate.hitl_id == "hitl-push-1"
+    assert duplicate.trace_id == "hitl-push-1"
+    assert "run_id" in duplicate.to_entry().extra
+    assert duplicate.event_id == "ev-http-dup-1"
+    assert duplicate.message_id == "om_http_card"
+    assert duplicate.event_source == "http_callback"
+    assert duplicate.identity_verified is False
+    assert len([a for a in audits if a.result == "applied"]) == 1
+
+
+@pytest.mark.asyncio
 async def test_route_concurrent_clicks_write_single_decision(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

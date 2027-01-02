@@ -34,8 +34,11 @@ Warden 的推送/合并审批分散在 HTTP 回调、飞书卡片与 Web 端点�
      `FEISHU_IDENTITY_MAP` 显式声明 `open_id=canonical`，同一人 `self_approval`，
      无法证明不同人 `operator_unverified`（fail-closed）。
    - 过期 `expired`（不改状态为通过、不执行推送/合并）；原子 `pop_hitl` 认领，
-     并发/重复得到 `already_claimed` / `already_decided`，只生效一次、不重复审计。
-   - `event_id` 去重账本拦住重投；无 event_id 时按卡片+动作+操作者去重。
+     并发/重复点击得到 `already_claimed` / `already_decided`，只生效一次、不写第二条
+     生效决定审计，但这些拒绝尝试仍各写一条 `denied` 审计。
+   - `event_id` 去重账本拦住重投；同一 `event_id` 的卡片事件（长连接或 HTTP 重投）
+     写一条 `duplicate` `denied` 审计且不产生第二条生效决定，HTTP 仍回 `{}`；
+     非卡片事件重投仍忽略回 `{}`；无 event_id 时按卡片+动作+操作者去重。
 3. **证据摘要卡片**：推送与合并卡片分别标记 `gate=push` / `gate=merge`，
    证据摘要从 run / MergeRecord / PR 只读数据派生（run_id、repo、branch/PR、完整
    HEAD SHA、bundle_hash/patch_hash、验证退出码与 verifier 结论、测试摘要、变更文件数、

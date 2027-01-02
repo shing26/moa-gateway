@@ -450,6 +450,72 @@ async def _process_hitl_card(
     return await _process_card_action(card_action, reply_mode=reply_mode)
 
 
+def _card_action_from_http_event(
+    body: dict[str, Any], parsed: dict[str, Any], event_id: str = ""
+) -> CardAction:
+    """Build the canonical CardAction for an HTTP card callback body."""
+    action_value = parsed.get("action", {})
+    if not isinstance(action_value, dict):
+        action_value = {}
+    action = action_value.get("action", "")
+    trace_id = action_value.get("trace_id", "")
+    parsed_chat_id = parsed.get("chat_id", "")
+    session_id = action_value.get("session_id") or parsed_chat_id
+    card_action = card_action_from_body(body, source="http_callback")
+    if card_action is not None:
+        return card_action
+    return CardAction(
+        action=action,
+        hitl_id=(
+            action_value.get("hitl_id")
+            or trace_id
+            or action_value.get("session_id")
+            or ""
+        ),
+        gate=str(action_value.get("gate") or ""),
+        trace_id=trace_id,
+        session_id=session_id,
+        operator_id=str(parsed.get("operator_id") or ""),
+        message_id=str(parsed.get("message_id") or ""),
+        chat_id=str(parsed_chat_id or ""),
+        event_id=str(parsed.get("event_id") or event_id or ""),
+        source="http_callback",
+        value=dict(action_value),
+    )
+
+
+async def _record_duplicate_card_action(card_action: CardAction) -> None:
+    """Write the same duplicate-denied audit for long connection and HTTP replays."""
+    trace_id = card_action.trace_id or card_action.hitl_id or card_action.session_id
+    hitl_id = card_action.hitl_id or trace_id
+    logger.info(
+        "card_action duplicate event_id=%s hitl_id=%s ignored",
+        card_action.event_id,
+        hitl_id,
+    )
+    existing = None
+    try:
+        existing = engine.session_store.get_hitl(hitl_id)
+    except Exception:  # noqa: BLE001 - 重复事件降级审计只补定位字段
+        existing = None
+    duplicate_verdict = GateVerdict(
+        allowed=False,
+        reason="duplicate",
+        gate=(card_action.gate or "").strip().lower()
+        or (ticket_gate(existing) if existing is not None else "chat"),
+        hitl=existing,
+        hitl_id=hitl_id,
+        trace_id=trace_id,
+        run_id=str((getattr(existing, "delivery_payload", None) or {}).get("run_id", ""))
+        if existing is not None
+        else "",
+        message_id=card_action.message_id,
+    )
+    await record_channel_action(
+        _audit_for_action(card_action, duplicate_verdict, result="denied")
+    )
+
+
 async def _process_card_action(
     card_action: CardAction, *, reply_mode: str = "feishu"
 ) -> JSONResponse:
@@ -467,32 +533,7 @@ async def _process_card_action(
             hitl_id,
         )
     if card_action.event_id and not EVENT_LEDGER.mark_action(card_action):
-        logger.info(
-            "card_action duplicate event_id=%s hitl_id=%s ignored",
-            card_action.event_id,
-            hitl_id,
-        )
-        existing = None
-        try:
-            existing = engine.session_store.get_hitl(hitl_id)
-        except Exception:  # noqa: BLE001 - 重复事件降级审计只补定位字段
-            existing = None
-        duplicate_verdict = GateVerdict(
-            allowed=False,
-            reason="duplicate",
-            gate=(card_action.gate or "").strip().lower()
-            or (ticket_gate(existing) if existing is not None else "chat"),
-            hitl=existing,
-            hitl_id=hitl_id,
-            trace_id=trace_id,
-            run_id=str((getattr(existing, "delivery_payload", None) or {}).get("run_id", ""))
-            if existing is not None
-            else "",
-            message_id=card_action.message_id,
-        )
-        await record_channel_action(
-            _audit_for_action(card_action, duplicate_verdict, result="denied")
-        )
+        await _record_duplicate_card_action(card_action)
         return JSONResponse({"status": "duplicate"}, status_code=409)
     try:
         verdict = evaluate_card_action(
@@ -1292,8 +1333,15 @@ async def feishu_event(request: Request):
     if event_id and not _dedup(event_id):
         # 卡片回调必须回**空对象**（2026-09-29 修）：返回 {"msg": ...} 会被客户端当成
         # 卡片更新去解析、解析失败即报 200341。而重投很容易走到这里——第一次响应慢、
-        # 平台重投同一条，第二投就命中本分支。此处事件类型还没解析，但对消息类事件
-        # 回 {} 同样无害（客户端不看 body）。
+        # 平台重投同一条，第二投就命中本分支。重复的卡片动作与长连接路径同口径写
+        # duplicate denied 审计；非卡片事件重投仍按原行为忽略并回 {}。
+        duplicate_parsed = parse_feishu_event(body)
+        if duplicate_parsed.get("event_type") == "card_action":
+            duplicate_action = _card_action_from_http_event(
+                body, duplicate_parsed, str(event_id)
+            )
+            if duplicate_action.action and duplicate_action.hitl_id:
+                await _record_duplicate_card_action(duplicate_action)
         logger.info("feishu_event duplicate event_id=%s（重投，已忽略）", event_id)
         return JSONResponse({})
 
@@ -1317,26 +1365,7 @@ async def feishu_event(request: Request):
         logger.info("card_action action=%s trace_id=%s chat_id=%s", action, trace_id, session_id)
 
         if action in ("approve", "reject"):
-            card_action = card_action_from_body(body, source="http_callback")
-            if card_action is None:
-                card_action = CardAction(
-                    action=action,
-                    hitl_id=(
-                        action_value.get("hitl_id")
-                        or trace_id
-                        or action_value.get("session_id")
-                        or ""
-                    ),
-                    gate=str(action_value.get("gate") or ""),
-                    trace_id=trace_id,
-                    session_id=session_id,
-                    operator_id=str(parsed.get("operator_id") or ""),
-                    message_id=str(parsed.get("message_id") or ""),
-                    chat_id=str(parsed_chat_id or ""),
-                    event_id=str(parsed.get("event_id") or event_id or ""),
-                    source="http_callback",
-                    value=dict(action_value),
-                )
+            card_action = _card_action_from_http_event(body, parsed, str(event_id or ""))
             # 飞书卡片回调有 3 秒响应窗口：真正的 HITL 闭环（FSM 推进、输出
             # 送达、审计留痕）必须异步执行、响应先行——在响应前 await 飞书
             # API 发消息会撑爆窗口，客户端报 200341"出错了，请稍后重试"。
